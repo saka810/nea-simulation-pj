@@ -190,6 +190,8 @@ def test_backtrace():
               f"{float(pulses.distance[m0][0]):.9f} / {direct:.9f}")
         check("直接音のエネルギーが 1.0（無反射）",
               np.allclose(pulses.energy[m0][0], 1.0))
+        check("直接音の放射方向は音源→受音点",
+              np.allclose(pulses.emission_direction[m0][0], (rec - src) / direct))
         check("直接音の到来方向が受音点→音源",
               np.allclose(pulses.direction[m0][0], (src - rec) / direct, atol=1e-12))
 
@@ -225,6 +227,8 @@ def test_backtrace():
     sel = np.where((pulses.reflection_count == 1)
                    & (np.abs(pulses.distance - dist) < 1e-9))[0]
     if len(sel):
+        check("床反射の放射方向は音源→床の反射点",
+              np.allclose(pulses.emission_direction[sel[0]], (node - src) / np.linalg.norm(node - src)))
         check("1 次反射のエネルギーが手計算の |R(θ)|^2 と一致",
               np.abs(pulses.energy[sel[0]] - hand).max() < 1e-12,
               f"最大誤差 {np.abs(pulses.energy[sel[0]] - hand).max():.2e}")
@@ -2390,6 +2394,8 @@ def test_shared_trace_and_batch_backtrace():
               f"最大差 {worst:.3e}")
         check("到来時刻が一致",
               max(abs(x["time"] - y["time"]) for x, y in zip(a, b)) == 0.0)
+        check("単体・束の放射方向が一致", all(np.allclose(x["emission_direction"], y["emission_direction"])
+                                          for x, y in zip(a, b)))
         check("到来方向が一致",
               max(float(np.max(np.abs(x["direction"] - y["direction"])))
                   for x, y in zip(a, b)) == 0.0)
@@ -3319,6 +3325,7 @@ def test_path_reuse():
           f"{0 if back is None else len(back)} / {len(pulses)} 本")
     order = np.argsort(pulses.time, kind="stable")
     check("到来時刻が一致", np.allclose(back.time, pulses.time[order]))
+    check("経路の放射方向を往復", np.array_equal(back.emission_direction, pulses.emission_direction[order]))
     check("到来方向が一致", np.allclose(back.direction, pulses.direction[order]))
     check("★エネルギーが一致（吸音率を当て直したもの）",
           np.allclose(back.energy, pulses.energy[order], rtol=1e-10),
@@ -7655,6 +7662,132 @@ def test_reflection_models():
         book.close()
 
 
+def test_source_attributes():
+    from contextlib import redirect_stdout
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from openpyxl import load_workbook
+
+    import path_cache as pc
+    import project as pj
+    import run_project as rp
+    import source_attributes as sa
+    import source_mix as sx
+
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        pattern = sa.Directivity(Path(ROOT) / "data/directivity_sample.csv")
+        emitter = sa.SourceAttributes("src1", azimuth=90, pattern=pattern)
+        dirs = np.array([[0, 1, 0], [0, -1, 0], [1, 1, 0]])
+        weight = emitter.energy_weight(dirs, [500], surface_q=2)
+        check("面上の指向性音源は Q を重ねず、向きと帯域で補間",
+              np.allclose(weight[:, 0], 10 ** (np.array([0, -12, -3]) / 10)))
+        omni = sa.read_attributes(folder, ["src1"])["src1"]
+        check("属性表なしは自由空間で等倍、面上で従来の Q",
+              omni.energy_weight(dirs, [500]) == 1 and omni.energy_weight(dirs, [500], 2) == 2)
+        np.savez(root / "旧.npz", version=2)
+        log = io.StringIO()
+        with redirect_stdout(log):
+            old = pc.load(root / "旧.npz")
+        check("旧キャッシュを放射方向欠落の理由付きで棄却",
+              old is None and "放射方向" in log.getvalue())
+
+        # 同位置の2音源。入力順を逆転しても名前で識別し、片方だけを増幅・遅延する。
+        raw = Path(TEST_DXF).read_bytes()
+        raw = raw.replace(b"\r\n", b"\n")
+        begin = raw.index(b"POINT\n")
+        end = raw.index(b"POINT\n", begin + 1)
+        (root / "box.dxf").write_bytes(raw[:end] + raw[begin:end].replace(b"315\n", b"FFE\n", 1) + raw[end:])
+        project = pj.Project(folder, dxf="box.dxf", rays=400, nref=3, radius=0.3,
+                             band_number=8, max_time=0.15, source_combination=sx.MIX_ALL,
+                             source_power_db=80, noise_level_db=65)
+        def calculate():
+            with redirect_stdout(io.StringIO()):
+                return rp.run(project, make_figures=False, verbose=False, save_settings=False)
+        baseline = calculate()["source_results"][0]
+        baseline_mix = sx.tagged(project, tag=sx.FOLDERS[sx.MIX_SUM], receiver_index=1)
+        saved_mix = np.loadtxt(baseline_mix.result_path("ir"), delimiter=",", skiprows=1)[:, 1]
+        legacy = sx.merge_pulses(sx.read_pulses(project, ["src1", "src2"], 1))
+        _, legacy_wave = ip.impulse_response(legacy.time, legacy.energy,
+            octave_frequencies=baseline["frequencies"], atmosphere=baseline["atmosphere"],
+            max_time=project.max_time, verbose=False)
+        check("属性表なしの2音源は従来の同時放射と一致",
+              np.max(np.abs(saved_mix - legacy_wave)) < 1e-10 * np.max(np.abs(legacy_wave)))
+        path = sa.create_template(folder, ["src2", "src1", "余分"])
+        book = load_workbook(path)
+        sheet = book.active
+        sheet["B3"], sheet["C3"] = 6, 80
+        book.save(path)
+        book.close()
+        log = io.StringIO()
+        with redirect_stdout(log):
+            attrs = sa.read_attributes(folder, ["src1", "src2", "src3"])
+        check("未知の行と欠けた行は名前を表示", all(k in log.getvalue() for k in ("余分", "src3")))
+        one, two = calculate()["source_results"]
+        gain = 10 ** 0.6
+        check("利得 +6 dB は該当する音源だけエネルギー約4倍",
+              np.allclose(one["pulses"].energy, baseline["pulses"].energy * gain)
+              and np.allclose(two["pulses"].energy, baseline["pulses"].energy, rtol=1e-14, atol=0))
+        shift = round(0.08 * ip.SAMPLING_FREQUENCY)
+        base = baseline["impulse"][1]
+        check("個別波形を80 ms遅延しても距離減衰は一定",
+              np.array_equal(one["pulses"].time, baseline["pulses"].time)
+              and np.allclose(one["impulse"][1], np.pad(base * np.sqrt(gain), (shift, 0))))
+        sub = sx.tagged(project, tag=sx.FOLDERS[sx.MIX_SUM], receiver_index=1)
+        mixed = np.loadtxt(sub.result_path("ir"), delimiter=",", skiprows=1)[:, 1]
+        check("合成波形は個別波形を遅延後に加算",
+              np.allclose(mixed, np.pad(base, (0, shift)) + one["impulse"][1]))
+        def level(tag):
+            rows = sx._read_csv(sx.tagged(project, tag=tag, receiver_index=1).result_path("spl"))
+            return float(next(r for r in rows if r[1] == "Lp_dB")[3])
+        aligned = sx.tagged(project, tag=sx.FOLDERS[sx.MIX_SUM_ALIGNED], receiver_index=1)
+        aligned_wave = np.loadtxt(aligned.result_path("ir"), delimiter=",", skiprows=1)[:, 1]
+        advance = round(min(two["pulses"].time) * ip.SAMPLING_FREQUENCY)
+        ref = np.pad(base[advance:], (0, advance))
+        expected_aligned = np.pad(ref, (0, shift)) + np.pad(ref*np.sqrt(gain), (shift, 0))
+        check("時間差なしでも電気遅延を保つ", np.allclose(aligned_wave, expected_aligned))
+        reference = level("src2")
+        check("平均と重ね合わせの帯域レベルは利得込みのエネルギー平均・和",
+              np.allclose([level(sx.FOLDERS[sx.MIX_AVERAGE]), level(sx.FOLDERS[sx.MIX_SUM])],
+                          reference + 10*np.log10(np.array([0.5, 1]) * (1 + gain)), atol=0.01))
+        merged = sx.merge_pulses([one["pulses"], two["pulses"]], delays=[0.08, 0])
+        import sound_level as sl
+        from atmosphere import Atmosphere
+        freq = one["frequencies"]
+        levels = sl.band_levels(merged.time, merged.energy, merged.distance, Atmosphere(), freq,
+                                source_power_db=80, verbose=False)
+        check("80 ms 遅い音源は初期50 ms の区間外",
+              np.allclose(levels["early"], two["level"]["early"]))
+        check("暗騒音一定なら利得を上げた音源の STI が改善", one["sti"]["sti"] > two["sti"]["sti"])
+        sti_rows = sx._read_csv(sub.result_path("sti"))
+        expected_sti = sl.speech_transmission_index(merged.time, merged.energy, merged.distance,
+                                                    Atmosphere(), freq, source_power_db=80,
+                                                    noise_level_db=65, verbose=False)["sti"]
+        check("相対遅延を含む STI は単独の音源より低下",
+              expected_sti < two["sti"]["sti"] and
+              abs(float(next(row[2] for row in sti_rows if row[1] == "STI")) - expected_sti) <= 0.00051)
+        check("結果 CSV に計算時の属性を記録", sa.saved_delays(project) == {"src1": .08, "src2": 0})
+        check("音源属性は project.json に書き戻さない", not (root / "project.json").exists())
+        # 仰角を含む CSV を Excel から読み、同じ経路キャッシュに別の指向性を当てる。
+        book = load_workbook(path)
+        book.active["F3"] = str(Path(ROOT) / "data/directivity_sample.csv")
+        book.save(path)
+        book.close()
+        directed = calculate()["source_results"][0]["pulses"]
+        expected_weight = pattern.levels(directed.emission_direction, freq, 0, 0)
+        with np.load(sx.tagged(project, tag="src1").result_path("raylog")) as log:
+            ray_levels = pattern.levels(log["directions"], freq, 0, 0)
+            check("間引き音線の初期方向と帯域重みも条件変更を反映",
+                  np.allclose(log["energies"][log["node_offsets"][:-1]], gain * 10 ** (ray_levels/10)))
+        check("属性変更後に経路を再利用しても指向性を再評価",
+              np.allclose(directed.energy, one["pulses"].energy * 10 ** (expected_weight/10)))
+        t = np.arange(1024)
+        wave = np.exp(-((t-450)/32)**2)
+        shifted = ip.delay_waveform(wave, 4.5)
+        expected = np.exp(-((np.arange(len(shifted))-454.5)/32)**2)
+        check("端数遅延の振幅と位相を解析波形で確認", np.max(np.abs(shifted-expected)) < 1e-6)
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -7687,7 +7820,8 @@ def main():
                test_reports_19_to_22, test_html_viewer_patches,
                test_auralize, test_result_viewer, test_dialog_dirs,
                test_reflection_filter_and_contribution, test_plane_matching,
-               test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models):
+               test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models,
+               test_source_attributes):
         fn()
 
     failed = [name for name, ok in _results if not ok]

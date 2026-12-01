@@ -30,14 +30,9 @@
     重ねる。伝搬距離の違いによる到達時刻のずれを消した形。
     ★**大きさ（距離減衰・空気吸収）はそのまま**で、時刻だけ揃える
 
-★★**重ね合わせは「エネルギーを足す」のではなく、パルス列を 1 本にまとめてから
-  いつもの合成に通す**。インパルス応答は位相ごと重ねる複素和（式(2)）なので、
-  パルス列を並べた時点で干渉は正しく入る（`CLAUDE.md`「プログラムの足し方」）。
-
-★**音源のパワーレベル（PWL）は音源ごとに変えられない**。パルスのエネルギーは
-  「音源パワー 1 あたり」の値で、`Lw` は最後に 1 回足すためである
-  （重ね合わせは**同じ PWL の音源が複数**という扱いになる）。
-  音源ごとに出力を変えたいときは別途重みが要る（TODO F-7b）。
+音源.xlsx の利得・指向性は各棚のパルスエネルギーに織り込み済み。
+個別に波形を合成し、計算時に保存した電気遅延を適用して重ねる。
+レベル・STI の集計用パルスは距離を保持したまま時刻をずらす。
 
 使い方（計算のあとで見方を足したくなったとき。計算はやり直さない）:
 
@@ -117,6 +112,11 @@ def tagged(project, tag=None, index=None, receiver_index=None):
 
 def source_tags(project):
     """`結果/` にある**音源ごと**の棚（`src1` `src2` …）。合成の棚は含まない。"""
+    from source_attributes import saved_delays
+    snapshot = saved_delays(project)
+    if snapshot is not None:
+        # 音源数を減らして再実行した場合、前回の棚を平均に含めない。
+        return list(snapshot) if len(snapshot) > 1 else []
     return [name for name in project.source_folders()
             if not name.startswith(pj.MIX_PREFIX)]
 
@@ -154,7 +154,7 @@ def receiver_count(project, tag):
 # ① パルス列を重ねる
 # ------------------------------------------------------------------------------
 
-def merge_pulses(lists, aligned=False):
+def merge_pulses(lists, aligned=False, delays=None):
     """パルス列を 1 本にまとめる。→ `PulseList`
 
     `aligned=True` なら**音源ごとに自分の最初の到来を 0 s に揃えて**から重ねる
@@ -164,7 +164,10 @@ def merge_pulses(lists, aligned=False):
     ★最初の到来 = 最短経路 = 直接音（遮られていればいちばん早い反射）。
     `argmin` で拾うので、直接音が無い配置でも破綻しない。
     """
-    lists = [p for p in lists if p is not None and len(p)]
+    if delays is None:
+        delays = [0.0] * len(lists)
+    pairs = [(p, d) for p, d in zip(lists, delays, strict=True) if p is not None and len(p)]
+    lists = [p for p, _ in pairs]
     if not lists:
         return None
     bands = {p.energy.shape[1] for p in lists}
@@ -172,9 +175,9 @@ def merge_pulses(lists, aligned=False):
         raise ValueError(f"音源によってバンド数が違います: {sorted(bands)}")
 
     times = []
-    for p in lists:
+    for p, delay in pairs:
         shift = float(p.time.min()) if aligned else 0.0
-        times.append(p.time - shift)
+        times.append(p.time - shift + delay)
 
     out = ln.PulseList(lists[0].energy.shape[1], lists[0].sound_velocity)
     out.reflection_count = np.concatenate([p.reflection_count for p in lists])
@@ -197,7 +200,7 @@ def read_pulses(project, tags, receiver_index):
     return lists
 
 
-def aligned_impulse(project, lists, frequencies, air, band_width):
+def aligned_impulse(project, lists, frequencies, air, band_width, aligned=True, delays=None):
     """音源ごとにインパルス応答を作り、**それぞれの直接音を 0 s に寄せて**足す。
 
     ★★**時刻をずらしたパルス列を 1 本にまとめて合成してはいけない。**
@@ -215,20 +218,31 @@ def aligned_impulse(project, lists, frequencies, air, band_width):
 
     fs = ir.SAMPLING_FREQUENCY
     method = getattr(project, "impulse_method", "fast")
-    time_axis, total = None, None
-    for one in lists:
-        t, y = ir.impulse_response(one.time, one.energy,
+    if delays is None:
+        delays = [0.0] * len(lists)
+    total = None
+    for one, delay in zip(lists, delays, strict=True):
+        if not len(one) or np.all(one.time >= project.max_time):
+            continue
+        _, y = ir.impulse_response(one.time, one.energy,
                                    octave_frequencies=frequencies,
                                    atmosphere=air, band_width=band_width,
                                    max_time=project.max_time, method=method,
                                    verbose=False)
-        shift = int(round(float(one.time.min()) * fs))
+        shift = int(round(float(one.time.min()) * fs)) if aligned else 0
         if shift > 0:
             y = np.roll(y, -shift)
             y[-shift:] = 0.0
-        time_axis = t
-        total = y if total is None else total + y
-    return time_axis, total
+        y = ir.delay_waveform(y, delay * fs)
+        if total is None:
+            total = y
+        else:
+            if len(y) > len(total):
+                total = np.pad(total, (0, len(y) - len(total)))
+            total[:len(y)] += y
+    if total is None:
+        raise ValueError("応答時間内に届く音源がありません")
+    return np.arange(len(total)) / fs, total
 
 
 def _atmosphere(project):
@@ -247,6 +261,10 @@ def write_superposed(project, tags, mode, verbose=True):
     import impulse as ir
     import sound_level as sl
 
+    from source_attributes import saved_delays
+
+    snapshot = saved_delays(project)
+    delays = [snapshot[tag] for tag in tags] if snapshot is not None else [0.0] * len(tags)
     aligned = (mode == MIX_SUM_ALIGNED)
     folder_tag = FOLDERS[mode]
     frequencies = ab.frequency_bands(project.band_number,
@@ -262,7 +280,7 @@ def write_superposed(project, tags, mode, verbose=True):
             if verbose:
                 print(f"[合成] 受音点 {index}: パルス列がそろっていないので飛ばします")
             continue
-        pulses = merge_pulses(lists, aligned=aligned)
+        pulses = merge_pulses(lists, aligned=aligned, delays=delays)
         if pulses is None or not len(pulses):
             continue
 
@@ -273,15 +291,8 @@ def write_superposed(project, tags, mode, verbose=True):
         sub.clear_results(verbose=False)
         pulses.save_csv(sub.result_path("pulses"))
 
-        if aligned:
-            # ★音源ごとに合成してから波形をずらして足す（`aligned_impulse` 参照）
-            impulse = aligned_impulse(project, lists, frequencies, air, band_width)
-            ir.write_impulse_response(sub.result_path("ir"), impulse[0], impulse[1])
-        else:
-            impulse = ir.impulse_response_from_pulses(
-                sub.result_path("ir"), pulses, octave_frequencies=frequencies,
-                atmosphere=air, band_width=band_width, max_time=project.max_time,
-                method=getattr(project, "impulse_method", "fast"), verbose=False)
+        impulse = aligned_impulse(project, lists, frequencies, air, band_width, aligned, delays)
+        ir.write_impulse_response(sub.result_path("ir"), *impulse)
         rt = rv.reverberation_time(
             impulse[0], impulse[1], rt_filename=sub.result_path("rt"),
             decay_filename=sub.result_path("decay"), frequencies=frequencies,
@@ -306,8 +317,12 @@ def write_superposed(project, tags, mode, verbose=True):
             coherent = sl.coherent_levels(pulses.time, pulses.energy,
                                           pulses.distance, air, frequencies,
                                           band_width=band_width,
-                                          source_power_db=project.source_power_db)
+                                          source_power_db=project.source_power_db,
+                                          use_arrival_phase=any(delays))
             level["coherent"] = coherent["levels"]
+            if str(project.level_method).lower() == "coherent":
+                level.update(coherent)
+                level["excess"] = level["levels"] - level["freefield"]
         sl.write_levels(sub.result_path("spl"), level)
 
         if not ab.is_third_octave(band_width):
@@ -361,7 +376,8 @@ def _average_rows(tables, energy=False):
             if not values:
                 continue        # 文字（項目名・評価など）はそのまま
             if use_energy:
-                mean = 10.0 * np.log10(np.mean(np.power(10.0, np.array(values) / 10.0)))
+                power = np.mean(np.power(10.0, np.array(values) / 10.0))
+                mean = -np.inf if power == 0 else 10.0 * np.log10(power)
             else:
                 mean = float(np.mean(values))
             base[r][c] = "%.12g" % mean

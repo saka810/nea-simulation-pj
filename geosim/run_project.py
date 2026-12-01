@@ -251,13 +251,19 @@ def run(project, verbose=True, make_figures=True, progress=None,
     project = copy(project)
     project._reflection_model = ct.reflection_model(project)
     write_run_info(project, verbose=verbose, reflection_model=project._reflection_model)
+    import source_attributes as sa
     sources = _sources(project)
+    names = [f"src{k + 1}" for k in range(len(sources))]
+    project._source_attributes = sa.read_attributes(project.folder, names)
     if len(sources) > 1:
         return _run_sources(project, sources, verbose=verbose,
                             make_figures=make_figures, progress=progress,
                             reuse_paths=reuse_paths)
-    return _run_source(project, verbose=verbose, make_figures=make_figures,
-                       progress=progress, reuse_paths=reuse_paths)
+    project._emitter = project._source_attributes.get("src1")
+    result = _run_source(project, verbose=verbose, make_figures=make_figures,
+                         progress=progress, reuse_paths=reuse_paths)
+    sa.write_snapshot(project.result_path("source_attributes"), project._source_attributes)
+    return result
 
 
 def _sources(project, model=None):
@@ -333,6 +339,8 @@ def _run_sources(project, sources, verbose=True, make_figures=True,
 
     _write_points(project, model=results[0].get("model"), sources=sources,
                   verbose=verbose)
+    import source_attributes as sa
+    sa.write_snapshot(project.result_path("source_attributes"), project._source_attributes)
     try:
         sx.write_all(project, verbose=verbose)
     except Exception as error:      # 合成が作れなくても音源ごとの結果は残る
@@ -347,6 +355,7 @@ def _sub_source(project, order, point):
                      **{k: getattr(project, k) for k in pj.DEFAULTS})
     sub._reflection_model = getattr(project, "_reflection_model", None)
     sub.source = np.asarray(point, dtype=float).tolist()
+    sub._emitter = getattr(project, "_source_attributes", {}).get(f"src{order + 1}")
     sub.source_index = order + 1
     return sub
 
@@ -923,7 +932,10 @@ def _trace_once(project, receivers, verbose=True, progress=None):
             import source_placement as spl
             rays = spl.hemisphere(rays, placement.normal)
             source = placement.point
+        emitter = getattr(project, "_emitter", None)
+        frequencies = ab.frequency_bands(project.band_number, project.band_width, project.band_start)
         recorder = RayRecorder(total_rays=project.rays,
+                               emission_weight=emitter.ray_weight(frequencies) if emitter else None,
                                model=ct.reflection_model(project),
                                max_rays=project.raylog_max_rays,
                                sound_velocity=Atmosphere(
@@ -1029,6 +1041,7 @@ def _sub_project(project, index):
     sub = pj.Project(project.folder,
                      **{k: getattr(project, k) for k in pj.DEFAULTS})
     sub._reflection_model = getattr(project, "_reflection_model", None)
+    sub._emitter = getattr(project, "_emitter", None)
     sub.head_azimuth = project.head_azimuth_for(index)
     sub.receiver_index = index + 1
     # ★音源の棚（`結果/srcM/`）は引き継ぐ（不具合報告 ⑨）。
@@ -1102,6 +1115,7 @@ def _run_one(project, receiver, verbose=True, make_figures=True,
                               humidity=project.humidity,
                               pressure=project.pressure),
         raylog_filename=project.result_path("raylog") if project.receiver_index in (None, 1) else None,
+        emitter=getattr(project, "_emitter", None),
         previous_raylog=project.existing_result_path("raylog"),
         raylog_max_rays=project.raylog_max_rays,
         pulse_filename=project.result_path("pulses"),

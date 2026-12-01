@@ -57,7 +57,8 @@ FINGERPRINT_KEYS = ("geometry", "patches", "source", "receiver",
 
 # ★2 … 2026-10-21。経路の照合をパッチから平面に替えた（同じ平面の別レイヤに当たる
 #   経路を捨てなくなった）。版 1 の経路はその分が欠けているので使わずに作り直す
-CACHE_VERSION = 2
+# 版3から音源→最初の反射点（直接音は受音点）の単位方向を持つ。
+CACHE_VERSION = 3
 
 
 def _digest(*arrays):
@@ -169,6 +170,7 @@ def save(filename, pulses, mark, verbose=True, raylog=None):
         "reflection_count": np.asarray(pulses.reflection_count, dtype=np.int32),
         "distance": np.asarray(pulses.distance, dtype=np.float64),
         "direction": np.asarray(pulses.direction, dtype=np.float64),
+        "emission_direction": pulses.emission_direction,
         "walls": np.asarray(pulses.walls, dtype=np.int32),
         "cos_theta": np.asarray(pulses.cos_theta, dtype=np.float64),
     }
@@ -201,7 +203,10 @@ def load(filename, mark=None, sound_velocity=None, verbose=True, points=None):
         return None
     version = int(data.get("version", 0))
     if version != CACHE_VERSION:
-        if version == 1:
+        data.close()
+        if version == 2:
+            print(f"[経路] 版2には放射方向がないため追跡から作り直します: {filename}")
+        elif version == 1:
             print("[経路] 2026-10-21 の修正（同じ平面の別レイヤに当たる経路を捨てない）より前の"
                   f"経路なので使いません。音線追跡からやり直します: {filename}")
         else:
@@ -227,6 +232,7 @@ def load(filename, mark=None, sound_velocity=None, verbose=True, points=None):
     pulses.reflection_count = data["reflection_count"].astype(int)
     pulses.distance = data["distance"].astype(float)
     pulses.direction = data["direction"].astype(float)
+    pulses.emission_direction = data["emission_direction"].astype(float)
     pulses.walls = data["walls"].astype(np.int32)
     pulses.cos_theta = data["cos_theta"].astype(float)
     pulses.raylog_name = os.path.basename(str(data.get("raylog", "")))
@@ -234,6 +240,7 @@ def load(filename, mark=None, sound_velocity=None, verbose=True, points=None):
     pulses.energy = np.zeros((len(pulses.distance), 0))
     if verbose:
         print(f"[経路] 保存した経路を使います（{len(pulses.distance)} 本）: {filename}")
+    data.close()
     return pulses
 
 

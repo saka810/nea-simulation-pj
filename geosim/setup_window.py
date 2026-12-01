@@ -428,6 +428,7 @@ class SetupWindow:
         items = [
             ("条件だけ保存", self._on_save),
             # ★測定点の並び（`結果/recN/` の N をどの点にするか。2026-09-15 ユーザー要望）
+            ("音源属性表を作成", self._on_source_attributes),
             ("測定点の並び…", self._on_point_order),
             ("面を確認…（法線・吸音材）", self._on_normals),
             ("前回の結果を見る", self._on_view),
@@ -623,6 +624,25 @@ class SetupWindow:
             self.vars[key].set(os.path.normpath(path))
             if key == "condition_csv":
                 self._refresh_sheets()      # 選んだ表の条件シートを並べ直す
+
+    def _on_source_attributes(self):
+        from source_attributes import create_template
+        from run_project import _sources
+
+        try:
+            error = self._collect()
+            if error:
+                raise ValueError(error)
+            names = [f"src{i + 1}" for i, _ in enumerate(_sources(self.project))]
+            if not names:
+                raise ValueError("音源が見つかりません。DXF または音源座標を確認してください")
+            path = create_template(self.project.folder, names)
+        except FileExistsError:
+            messagebox.showinfo("音源属性表", "プロジェクト直下の既存の音源.xlsxを編集してください")
+        except Exception as error:
+            messagebox.showerror("音源属性表を作成できません", str(error))
+        else:
+            messagebox.showinfo("音源属性表", f"作成しました: {path}")
 
     def _on_point_order(self):
         """**測定点の並び**を直す窓を開く（`測定点順.json`）。

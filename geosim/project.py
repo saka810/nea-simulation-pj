@@ -89,6 +89,7 @@ RESULT_FILES = {
     "room": "吸音率と理論値.csv",
     # 音源と受音点の位置・向きの一覧（2026-08-23 ユーザー要望。どれがどの点か分かるように）
     "points": "測定点.csv",
+    "source_attributes": "音源属性.csv",
     "raylog": "raylog.npz",
     # 経路の幾何（反射面の並びと入射角）。**吸音材を変えた再計算に使う**（F-9）
     "paths": PATHS_FILE,
@@ -108,7 +109,7 @@ CLOSED_CHOICES = (CLOSED_AUTO, CLOSED_YES, CLOSED_NO)
 # **受音点に依らない**結果。受音点ごとのフォルダではなく `結果/` 直下に置く。
 #   室の吸音と理論値 … 室形状と材料だけで決まる
 #   音線軌跡         … 音源から出た音線の形。受音点をまたいで共有している（F-6）
-SHARED_RESULTS = {"room", "raylog", "points", "open_edges"}
+SHARED_RESULTS = {"source_attributes", "room", "raylog", "points", "open_edges"}
 
 # **音源に依らない**結果。音源が複数あっても `結果/` 直下に置く（`結果/srcM/` に入れない）。
 #   室の吸音と理論値 … 室形状と材料だけで決まる
@@ -116,7 +117,7 @@ SHARED_RESULTS = {"room", "raylog", "points", "open_edges"}
 #   開いた辺         … 形だけで決まる
 # ★**音線軌跡（raylog）と経路（paths）は音源に依る**ので入れない。
 #   軌跡は音源から出た音線そのもの、経路は音源→受音点の反射の並びである
-SOURCE_SHARED_RESULTS = {"room", "points", "open_edges"}
+SOURCE_SHARED_RESULTS = {"source_attributes", "room", "points", "open_edges"}
 
 # **条件（吸音材）に依らない**結果。ファイル名に条件名を付けず、対象室名だけにする。
 #   経路の幾何 … 吸音に依らない（それを使い回すのがこの仕組みの目的）

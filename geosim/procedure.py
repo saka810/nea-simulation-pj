@@ -69,7 +69,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             level_method="both", source_placement=None, source_on_surface=True,
             source_surface_tolerance=0.0, source_direction=None,
             closed_expected=None,
-            progress=None, reflection_model="impedance", previous_raylog=None):
+            progress=None, reflection_model="impedance", previous_raylog=None, emitter=None):
     """
     閉じた室でも、一面だけの壁のような**開いた形状**でも計算できる
     （当たる壁がなくなった音線はそこで打ち切られる）。
@@ -218,7 +218,10 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
 
     # オクターブバンドの中心周波数。既定は 8 バンド（63〜8k Hz）。
     # ★帯域の**幅**（オクターブ / 1/3 オクターブ）と**下端**で決める（2026-08-26）
+    from source_attributes import SourceAttributes
+    emitter = emitter or SourceAttributes("src1")
     frequencies = ab.frequency_bands(band_number, band_width, band_start)
+    ray_weight = emitter.ray_weight(frequencies)
 
     if reflection_model not in ("impedance", "random"):
         raise ValueError(f"未対応の反射方式 {reflection_model!r}")
@@ -358,7 +361,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         source = (os.path.join(os.path.dirname(raylog_filename), reused.raylog_name)
                   if reused.raylog_name else previous_raylog or raylog_filename)
         if os.path.isfile(source):
-            reweight_log(source, raylog_filename, mesh, reflection_model, sound_velocity)
+            reweight_log(source, raylog_filename, mesh, reflection_model, sound_velocity, ray_weight)
         else:
             print(f"[経路] 記録元の音線軌跡が見つからないため追跡します: {source}")
             reused = None
@@ -367,9 +370,6 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         report("保存した経路から再開")
         pulses = reused
         recorder = None
-        if pulse_filename is not None:
-            pulses.save_csv(pulse_filename)
-            print(f"[procedure] パルス列を書き出しました: {pulse_filename}")
     elif traced_history is None:
         # 音線ベクトルを作成
         report("音線を生成中")
@@ -386,7 +386,8 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         if raylog_filename is not None:
             recorder = RayRecorder(total_rays=soundray_number, max_rays=raylog_max_rays,
                                    sound_velocity=sound_velocity,
-                                   band_number=len(frequencies), model=reflection_model)
+                                   band_number=len(frequencies), model=reflection_model,
+                                   emission_weight=ray_weight)
 
         # 音線ループで反射面のIDを履歴として記録します
         # 元コード524行目に対応
@@ -421,7 +422,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         # 吸音率は Mesh が面ごとに持っているので、ここで別途渡す必要はない。
         pulses = ln.loop(soundsource_point, receiver_point, reflection_history, mesh,
                          sound_velocity=sound_velocity, band_number=len(frequencies),
-                         filename=pulse_filename, two_sided=two_sided, model=reflection_model,
+                         filename=None, two_sided=two_sided, model=reflection_model,
                          progress=lambda f: report("バックトレース", f))
 
         # ★経路の幾何を保存する。**吸音材だけ変えた次の計算はここから再開できる**（F-9）
@@ -435,14 +436,15 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     #   （＝ +3 dB）。載っている面の 1 次反射を落としたぶんがこれで戻る
     #   （床の上の音源は「直接音とその鏡像」が重なって 2 倍になる、という形）。
     #   ★剛な取り付け面を仮定している（ISO 3744/3745 の半自由音場と同じ扱い）
-    if source_placement is not None and source_placement.on_surface and len(pulses):
-        factor = 4.0 * np.pi / source_placement.solid_angle
-        pulses.energy = pulses.energy * factor
-        print(f"[procedure] 面上の音源なので指向係数 Q = {factor:.1f}"
-              f"（{10.0 * np.log10(factor):+.1f} dB）を掛けました")
-        if pulse_filename is not None:
-            # 掛ける前の値で保存済みなので、**書き直す**（表と中身を合わせる）
-            pulses.save_csv(pulse_filename)
+    surface_q = 1.0
+    if source_placement is not None and source_placement.on_surface:
+        surface_q = 4.0 * np.pi / source_placement.solid_angle
+        if emitter.pattern is None:
+            print(f"[procedure] 面上音源の指向係数 Q = {surface_q:.1f} を掛けます")
+    if len(pulses):
+        pulses.energy *= emitter.energy_weight(pulses.emission_direction, frequencies, surface_q)
+    if pulse_filename is not None:
+        pulses.save_csv(pulse_filename)
 
     # 後部残響が nref で切れていないかの確認。
     # 残響時間は「エネルギーが 35 dB 減衰するまで」を見るので、
@@ -479,7 +481,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                 impulse_filename, pulses, octave_frequencies=frequencies,
                 atmosphere=atmosphere, band_width=band_width,
                 sampling_frequency=sampling_frequency,
-                max_time=max_time, method=impulse_method)
+                max_time=max_time, method=impulse_method, delay_s=emitter.delay_ms / 1000)
 
     # 残響時間の算出。元コード ipls2rt_fortran.f90 に対応
     reverberation = None

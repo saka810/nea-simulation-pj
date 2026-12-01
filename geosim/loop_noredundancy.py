@@ -52,6 +52,7 @@ class PulseList:
         time             : (n,)  float 到来時刻 [s]（元 rtime）
         distance         : (n,)  float 経路長 [m]（= time * 音速）
         direction        : (n,3) float 到来方向の単位ベクトル（受音点 → 虚音源）
+        emission_direction : (n,3) 音源から最初の反射点または受音点へ向かう単位ベクトル
         energy           : (n,b) float バンド別エネルギー（元 enertmp）
     """
 
@@ -62,6 +63,7 @@ class PulseList:
         self.time = np.zeros(0)
         self.distance = np.zeros(0)
         self.direction = np.zeros((0, 3))
+        self.emission_direction = np.zeros((0, 3))
         self.energy = np.zeros((0, band_number))
         # 反射の幾何。**吸音率を変えるだけなら再計算に使える**（`energy_from_geometry`）。
         # 古い CSV から読み戻した場合は空のまま（幾何は CSV に入らない）
@@ -80,6 +82,7 @@ class PulseList:
         self.time = np.array([r["time"] for r in records], dtype=float)
         self.distance = np.array([r["distance"] for r in records], dtype=float)
         self.direction = np.array([r["direction"] for r in records], dtype=float)
+        self.emission_direction = np.array([r["emission_direction"] for r in records])
         self.energy = np.array([r["energy"] for r in records], dtype=float)
         self.walls, self.cos_theta = _geometry_arrays(records)
         return self
@@ -114,6 +117,8 @@ class PulseList:
         self.time = self.time[order]
         self.distance = self.distance[order]
         self.direction = self.direction[order]
+        if len(self.emission_direction) == len(order):
+            self.emission_direction = self.emission_direction[order]
         self.energy = self.energy[order]
         if len(self.walls) == len(order):
             self.walls = self.walls[order]
@@ -326,6 +331,7 @@ def backtrace_path(soundsource_point, receiver_point, wall_ids, mesh,
         "distance": distance,
         # 元コードの -vtgt。受音点から虚音源を見込む向き＝音が到来する方向
         "direction": (-vtgt) / distance,
+        "emission_direction": -vray.copy(),
         "energy": energy.copy(),
         "wall_ids": [int(w) for w in actual],
     }
@@ -548,6 +554,7 @@ def backtrace_batch(soundsource_point, receiver_point, histories, mesh, faces,
             "time": distance / sound_velocity,
             "distance": distance,
             "direction": (-vtgt) / distance,
+            "emission_direction": -ray[i].copy(),
             "energy": energy[i].copy(),
             # ★実際に当たったパッチの並び（記録した並びと同じ平面で、レイヤは違いうる）
             "wall_ids": actual[i, :lengths[i]].tolist(),

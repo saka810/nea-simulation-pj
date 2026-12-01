@@ -39,7 +39,7 @@ SOUND_VELOCITY_DEFAULT = 343.0
 MAX_RAYS_DEFAULT = 2000
 
 
-def reweight_log(source, destination, mesh, model, sound_velocity):
+def reweight_log(source, destination, mesh, model, sound_velocity, emission_weight=None):
     """各音線の記録済み交点を使い、現在の条件で節点エネルギーだけを作り直す。"""
     with np.load(source, allow_pickle=False) as archive:
         data = dict(archive)
@@ -55,6 +55,9 @@ def reweight_log(source, destination, mesh, model, sound_velocity):
         cosine = np.abs(np.einsum("ij,ij->i", segments, normals[walls])) / lengths
         ratios = sr.reflection_energy(cosine[:, None], alpha[walls], model)
         energies[start + 1:stop] = np.cumprod(ratios, axis=0)
+    if emission_weight is not None:
+        weights = np.broadcast_to(emission_weight(data["directions"]), (len(data["directions"]), alpha.shape[1]))
+        energies *= np.repeat(weights, np.diff(data["node_offsets"]), axis=0)
     data.update(energies=energies, reflection_model=np.array(model), sound_velocity=sound_velocity)
     # 同じ条件の再実行でも、書き込み途中に元の軌跡を壊さない。
     with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(destination)),
@@ -139,7 +142,7 @@ class RayRecorder:
 
     def __init__(self, total_rays, max_rays=MAX_RAYS_DEFAULT,
                  sound_velocity=SOUND_VELOCITY_DEFAULT,
-                 band_number=8, record_energy=True, model="impedance"):
+                 band_number=8, record_energy=True, model="impedance", emission_weight=None):
         """
         total_rays     : 飛ばす音線の総数
         max_rays       : 記録する音線の本数の上限。None なら全記録
@@ -151,6 +154,7 @@ class RayRecorder:
         self.max_rays = max_rays
         self.sound_velocity = float(sound_velocity)
         self.band_number = int(band_number)
+        self.emission_weight = emission_weight
         self.record_energy = bool(record_energy)
         self.model = model
 
@@ -184,6 +188,9 @@ class RayRecorder:
         if not self.is_recording(ray_index):
             return
         initial_energy = np.ones(self.band_number) if self.record_energy else None
+        if self.record_energy and self.emission_weight is not None:
+            initial_energy *= np.broadcast_to(self.emission_weight(np.asarray(direction)[None, :]),
+                                              (1, self.band_number))[0]
         self._open[ray_index] = RayTrajectory(ray_index, direction, origin,
                                               initial_energy)
 

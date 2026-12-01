@@ -315,7 +315,7 @@ COHERENT_LINES = 129
 def coherent_band_levels(times, energies, distances=None, atmosphere=None,
                          frequencies=None, band_width="1/1",
                          lines=COHERENT_LINES, source_power_db=None,
-                         subset=None):
+                         subset=None, use_arrival_phase=False):
     """**位相ごと重ねた**バンド別の音圧レベル [dB]（複素和）。
 
         p(f) = Σ_n √(A_n · e^{-m d_n} / 4π) / d_n · e^{-j 2π f d_n / c}
@@ -351,6 +351,7 @@ def coherent_band_levels(times, energies, distances=None, atmosphere=None,
 
     if subset is not None:
         subset = np.asarray(subset, dtype=bool)
+        times = times[subset]
         distances = distances[subset]
         energies = energies[subset]
 
@@ -369,8 +370,8 @@ def coherent_band_levels(times, energies, distances=None, atmosphere=None,
         amplitude = np.sqrt(np.maximum(energies[:, band], 0.0) * air
                             / (4.0 * np.pi)) / distances
         line = np.linspace(lower[band], upper[band], lines)
-        wave = 2.0 * np.pi * line / velocity
-        pressure = np.exp(-1j * wave[:, None] * distances[None, :]) @ amplitude
+        phase_time = times if use_arrival_phase else distances / velocity
+        pressure = np.exp(-2j * np.pi * line[:, None] * phase_time[None, :]) @ amplitude
         mean_square = float(np.mean(np.abs(pressure) ** 2))
         levels[band] = (-np.inf if mean_square <= 0.0
                         else power[band] + 10.0 * np.log10(mean_square) + impedance)
@@ -379,7 +380,7 @@ def coherent_band_levels(times, energies, distances=None, atmosphere=None,
 
 def coherent_levels(times, energies, distances=None, atmosphere=None,
                     frequencies=None, band_width="1/1", lines=COHERENT_LINES,
-                    source_power_db=None, early_limit=None):
+                    source_power_db=None, early_limit=None, use_arrival_phase=False):
     """複素和で **`band_levels()` と同じ内訳**を出す（2026-09-05 に追加）。
 
     戻り値は `band_levels()` と同じ鍵を持つ dict:
@@ -405,7 +406,7 @@ def coherent_levels(times, energies, distances=None, atmosphere=None,
         return coherent_band_levels(times, energies, distances, atmosphere,
                                     frequencies, band_width=band_width,
                                     lines=lines, source_power_db=source_power_db,
-                                    subset=subset)
+                                    subset=subset, use_arrival_phase=use_arrival_phase)
 
     # 区切り方は `band_levels()` とそろえる（直接音＝いちばん早く届くパルス）
     direct_index = int(np.argmin(times))

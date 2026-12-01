@@ -385,6 +385,28 @@ def impulse_response(time, energy, octave_frequencies=None, atmosphere=None,
     return t, ir
 
 
+def delay_waveform(wave, samples, taps=FRACTIONAL_TAPS):
+    """非負の電気遅延 [sample]。末尾を延ばし、先頭に折り返さない。"""
+    if samples == 0:
+        return wave
+    whole = int(np.floor(samples))
+    fraction = samples - whole
+    if fraction == 0:
+        return np.pad(wave, (whole, 0))
+    half = taps // 2
+    offsets = np.arange(1 - half, half + 1)
+    x = offsets - fraction
+    kernel = np.sinc(x) * (0.5 + 0.5 * np.cos(np.pi * x / half))
+    filtered = np.convolve(wave, kernel / kernel.sum())
+    # 畳み込みの先頭は whole + 1 - half サンプル目に対応する。
+    start = whole + 1 - half
+    result = np.zeros(len(wave) + whole + 1)
+    first = max(start, 0)
+    count = min(len(filtered) + min(start, 0), len(result) - first)
+    result[first:first + count] = filtered[first-start:first-start+count]
+    return result
+
+
 def write_impulse_response(filename, t, ir):
     """インパルス応答を CSV に保存する。元コード 232〜235 行。"""
     np.savetxt(filename, np.column_stack([t, ir]), delimiter=",",
@@ -396,7 +418,7 @@ def impulse_response_from_pulses(filename, pulses, octave_frequencies=None,
                                  atmosphere=None, band_width="1/1",
                      sampling_frequency=SAMPLING_FREQUENCY, max_time=MAX_TIME,
                      numtaps=NUMTAPS, verbose=True, method="fast",
-                     taps=FRACTIONAL_TAPS):
+                     taps=FRACTIONAL_TAPS, delay_s=0.0):
     """パルス列 → インパルス応答 → CSV 保存までの一括処理。
 
     pulses : loop_noredundancy.PulseList（`.time` と `.energy` を使う）
@@ -412,6 +434,9 @@ def impulse_response_from_pulses(filename, pulses, octave_frequencies=None,
                              sampling_frequency=sampling_frequency,
                              max_time=max_time, numtaps=numtaps, verbose=verbose,
                              method=method, taps=taps)
+    if delay_s:
+        ir = delay_waveform(ir, delay_s * sampling_frequency)
+        t = np.arange(len(ir)) / sampling_frequency
     write_impulse_response(filename, t, ir)
     if verbose:
         print(f"[impulse] インパルス応答を書き出しました: {filename}")
