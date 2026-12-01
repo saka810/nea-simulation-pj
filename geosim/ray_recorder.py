@@ -248,7 +248,7 @@ class RayRecorder:
                          / self.sound_velocity) if self.trajectories else 0.0,
         }
 
-    def save_npz(self, filename):
+    def save_npz(self, filename, original_faces=None):
         """音線ごとに長さが違う可変長データなので、連結＋オフセット方式で保存する。
 
         読み出し側は offsets[i]:offsets[i+1] でスライスすれば i 本目の軌跡が取れる。
@@ -285,4 +285,6 @@ class RayRecorder:
         if self.trajectories[0].energies is not None:
             payload["energies"] = np.concatenate([t.energies for t in self.trajectories])
 
+        if original_faces is not None:
+            payload["original_faces"] = np.asarray(original_faces, dtype=np.int64)
         np.savez_compressed(filename, **payload)

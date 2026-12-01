@@ -160,7 +160,7 @@ def _order_hint(key, saved, points):
     return ""
 
 
-def save(filename, pulses, mark, verbose=True, raylog=None):
+def save(filename, pulses, mark, verbose=True, raylog=None, original_faces=None):
     """経路の幾何を npz に保存する。エネルギーは**入れない**（吸音に依るので）。"""
     if not len(pulses) or not len(pulses.walls):
         return None
@@ -176,6 +176,8 @@ def save(filename, pulses, mark, verbose=True, raylog=None):
     }
     if raylog:
         payload["raylog"] = os.path.basename(raylog)
+    if original_faces is not None:
+        payload["original_faces"] = np.asarray(original_faces, dtype=np.int64)
     for key in FINGERPRINT_KEYS:
         payload[f"fp_{key}"] = np.asarray(mark[key])
     np.savez_compressed(filename, **payload)
@@ -234,6 +236,7 @@ def load(filename, mark=None, sound_velocity=None, verbose=True, points=None):
     pulses.direction = data["direction"].astype(float)
     pulses.emission_direction = data["emission_direction"].astype(float)
     pulses.walls = data["walls"].astype(np.int32)
+    pulses.original_faces = data.get("original_faces")
     pulses.cos_theta = data["cos_theta"].astype(float)
     pulses.raylog_name = os.path.basename(str(data.get("raylog", "")))
     pulses.time = pulses.distance / (sound_velocity or ln.SOUND_VELOCITY)

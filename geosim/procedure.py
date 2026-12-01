@@ -72,7 +72,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             source_surface_tolerance=0.0, source_direction=None,
             closed_expected=None,
             progress=None, reflection_model="impedance", previous_raylog=None, emitter=None,
-            direct_only=False, timing=None):
+            direct_only=False, timing=None, openings=None, opening_faces=None):
     """
     閉じた室でも、一面だけの壁のような**開いた形状**でも計算できる
     （当たる壁がなくなった音線はそこで打ち切られる）。
@@ -281,17 +281,20 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                               orient_normals=orient_normals,
                               band_number=band_number,
                               flip_faces=flip_faces, face_materials=face_materials)
-    else:
+    elif opening_faces is None:
         report("モデルを使い回し中（吸音率だけ貼り直します）")
         rd.apply_absorption(model, absorption_table, band_number=band_number)
-    mesh = model.mesh
+    mesh = model.mesh if openings is None else openings.mesh(model)
+    if not model.mesh:
+        raise ValueError("メッシュが空です")
 
     # 作図ミスの洗い出し（TODO B-10）。計算に入る前に指摘するほうが早い
     # ★「閉じた室を想定しているか」は利用者にしか決められない（2026-08-28）
-    issues = rd.check_model(model, absorption_table=absorption_table,
-                            closed_expected=closed_expected)
-    if any(i["level"] == "error" for i in issues):
-        print("[procedure] ★ エラーがあります。結果は当てになりません")
+    if opening_faces is None:
+        issues = rd.check_model(model, absorption_table=absorption_table,
+                                closed_expected=closed_expected)
+        if any(i["level"] == "error" for i in issues):
+            print("[procedure] ★ エラーがあります。結果は当てになりません")
 
     if soundsource_point is None:
         if not model.source_points:
@@ -331,7 +334,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             print(f"[統計残響] 容積は指定値 {volume:.2f} m3 を使います"
                   f"（DXF からの自動算出はしません）")
             statistical_result = timing.call("指標", rv.statistical_reverberation,
-                mesh, volume, frequencies=frequencies, atmosphere=atmosphere,
+                model.mesh, volume, frequencies=frequencies, atmosphere=atmosphere,
                 convert_to_random=reflection_model == "impedance")
         else:
             statistical_result = timing.call("指標", rv.statistical_reverberation_from_model,
@@ -344,7 +347,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             # ★★**音線追跡が実際に使った垂直入射吸音率**も残す（不具合報告 ㉑）。
             #   モデルの面から取るので、計算そのものの値と食い違わない
             normal = {}
-            for face in mesh:
+            for face in model.mesh:
                 normal.setdefault(face.material,
                                   np.asarray(face.absorption_coefficient, dtype=float))
             pj.write_room_csv(room_filename, statistical_result, frequencies,
@@ -419,7 +422,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
 
         if recorder is not None:
             print("音線軌跡:", recorder.summary())
-            recorder.save_npz(raylog_filename)
+            recorder.save_npz(raylog_filename, original_faces=openings.retained if openings else None)
     else:
         # ★受音点が複数あるとき、追跡は**呼び出し側で 1 回だけ**済ませてある
         #   （追跡は受音点に依らない。`loop_reflectionmesh.loop` の受音判定を参照）
@@ -440,11 +443,13 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         pulses = timing.call("バックトレース", ln.loop, soundsource_point, receiver_point, reflection_history, mesh,
                          sound_velocity=sound_velocity, band_number=len(frequencies),
                          filename=None, two_sided=two_sided, model=reflection_model,
+                         faces=opening_faces,
                          progress=lambda f: report("バックトレース", f))
 
         # ★経路の幾何を保存する。**吸音材だけ変えた次の計算はここから再開できる**（F-9）
         if paths_filename is not None and len(pulses):
-            pc.save(paths_filename, pulses, mark, raylog=raylog_filename)
+            pc.save(paths_filename, pulses, mark, raylog=raylog_filename,
+                    original_faces=openings.retained if openings else None)
 
     # ★★**面の上に置いた音源は半球ぶんのパワーを出す**（2026-08-24）。
     #   パルスの大きさは虚音源の理屈（1/(4πd²)）で解いているので、音線の本数や
@@ -489,7 +494,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     # 離散的なパルス列を、バンドパスフィルタを通して自然なインパルス応答に変換する
     # 元コード make_ipls_freq_monaural_fortran.f90 に対応
     impulse = None
-    if impulse_filename is not None:
+    if impulse_filename is not None or opening_faces is not None:
         if len(pulses) == 0:
             print("[procedure] 受音した経路が無いのでインパルス応答は作れません")
         else:
@@ -533,7 +538,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     # どちらも「受音点で受け取るエネルギー」から決まるので、
     # 帯域フィルタを通した波形を積分するより素直で速い（`sound_level.py` 参照）
     level_result, sti_result = None, None
-    if len(pulses):
+    if len(pulses) and opening_faces is None:
         import sound_level as sl
         report("音圧レベルと STI")
         source_distance = float(np.linalg.norm(

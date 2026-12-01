@@ -13,6 +13,7 @@ class StageTimes:
         self.seconds = dict.fromkeys(STAGES, 0.0)
         self.calls = dict.fromkeys(STAGES, 0)
         self.cache_hits = 0
+        self.opening_seconds = 0.0
         self.pairs = 0
         self.start = perf_counter()
 

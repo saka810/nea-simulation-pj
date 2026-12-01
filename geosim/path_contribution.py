@@ -120,12 +120,18 @@ def check_geometry(paths_file, mesh):
     """npz を保存したときのモデルと、いまのモデルが同じ形か。→ 理由（同じなら ""）"""
     import path_cache as pc
 
-    data = np.load(paths_file, allow_pickle=False)
-    if "fp_geometry" not in data:
-        return ""
+    with np.load(paths_file, allow_pickle=False) as data:
+        if "fp_geometry" not in data:
+            return ""
+        geometry = str(data["fp_geometry"].item())
+        if "original_faces" in data:
+            indices = data["original_faces"]
+            if np.any(indices < 0) or np.any(indices >= len(mesh)):
+                return "開口を除いた面の番号が現在のモデルと対応しません"
+            mesh = [mesh[i] for i in indices]
     vertices = np.array([np.asarray(m.vertexes, dtype=float) for m in mesh])
     normals = np.array([np.asarray(m.normal, dtype=float) for m in mesh])
-    if str(data["fp_geometry"].item()) != pc._digest(vertices, normals):
+    if geometry != pc._digest(vertices, normals):
         return ("モデル（DXF の形か法線の向き）が、経路を保存したときと違います。"
                 "壁の番号が対応しないので寄与は出せません（計算し直してください）")
     return ""
@@ -390,6 +396,9 @@ def evaluate(project, frequencies=None, receivers=None, reflections=None,
             print(f"[寄与] {name}: {reason}")
             continue
         paths = pc.load(paths_file, sound_velocity=air.sound_velocity, verbose=False)
+        if paths is not None and paths.original_faces is not None:
+            hit = paths.walls >= 0
+            paths.walls[hit] = paths.original_faces[paths.walls[hit]]
         everything = ln.PulseList.from_csv(pulse_file)
         try:
             everything = attach_geometry(everything, paths)

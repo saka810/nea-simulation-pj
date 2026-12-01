@@ -11,6 +11,7 @@ GUI（`app.py`）とコマンドラインの両方からここを呼ぶので、
 import os
 from time import perf_counter
 import receiver_grid
+import opening_flux
 from run_timing import StageTimes, estimate, saved_info
 from copy import copy
 
@@ -191,7 +192,8 @@ def _freeze_reflection_limit(project, verbose=True):
         directions.append(rays)
     if not points:
         raise ValueError("音源が無いので反射回数の上限を決められません")
-    key = (_geometry_key(project), repr([p.round(9).tolist() for p in points]),
+    key = (_geometry_key(project), tuple(getattr(project, "_opening_layers", ())),
+           repr([p.round(9).tolist() for p in points]),
            round(max_length, 9), float(project.radius), bool(project.two_sided))
     sample = _REFLECTION_SAMPLES.get(key)
     if sample is None:
@@ -200,7 +202,7 @@ def _freeze_reflection_limit(project, verbose=True):
                   f"音源 {len(points)} 点、応答の長さ {project.max_time:g} s まで）")
         sample = {"max": 0, "mean": 0.0, "escaped": 0, "capped": 0}
         for point, rays in zip(points, directions):
-            got = lr.sample_reflections(point, rays, model.mesh, max_length,
+            got = lr.sample_reflections(point, rays, _tracing_mesh(project, model), max_length,
                                         sphere_radius=project.radius,
                                         cap=rc.NREF_CAP, two_sided=project.two_sided)
             sample["max"] = max(sample["max"], got["max"])
@@ -237,9 +239,10 @@ def run(project, verbose=True, make_figures=True, progress=None,
     """
     project.ensure_dirs()
     grid_enabled = receiver_grid.enabled(project)
+    opening_spec = opening_flux.read(project)
     if save_settings:
-        # 実行した条件を必ず残す（あとで再現できるように）。格子でも残す
-        # （受音点を格子に差し替えるのは下の複製だけなので project.json は変わらない）
+        # 実行した条件を必ず残す（あとで再現できるように）。格子・開口でも残す
+        # （格子・開口の点は複製と `_openings` に持つだけなので、受音点は書き換わらない）
         project.save()
     if grid_enabled and verbose:
         print(f"[run] 警告: {receiver_grid.FILENAME} があるので受音点は格子を使います。"
@@ -262,6 +265,16 @@ def run(project, verbose=True, make_figures=True, progress=None,
     dxf = project.dxf_path
     if not dxf or not os.path.exists(dxf):
         raise FileNotFoundError(f"DXF が見つかりません: {project.dxf!r}")
+    if opening_spec is not None:
+        model = _model_for(project)
+        project._openings = opening_flux.prepare(model, opening_spec, _assignment_for(project))
+        project._opening_layers = opening_spec[0]
+        sources = _sources(project, model)
+        if not sources:
+            raise ValueError("開口の流出方向を決めるため音源を指定してください")
+        for source in sources:
+            for patch in project._openings.patches:
+                patch.outward(source)
     if not project.direct_only:
         _freeze_reflection_limit(project, verbose=verbose)
 
@@ -277,8 +290,12 @@ def run(project, verbose=True, make_figures=True, progress=None,
             raise ValueError("格子計算の音源を指定するか DXF に src 点を置いてください")
         project._grid = receiver_grid.load(project, _model_for(project), sources)
         pairs = len(sources) * len(project._grid)
-        message = (f"受音点格子 {len(project._grid)} 点 × 音源 {len(sources)} 点。"
-                   + estimate(project, len(sources), pairs, RUN_INFO_FILE))
+        message = f"受音点格子 {len(project._grid)} 点 × 音源 {len(sources)} 点。"
+        if opening_spec is not None:
+            extra = sum(len(patch.points) for patch in project._openings.patches)
+            pairs += len(sources) * extra
+            message += f"各音源の開口点 {extra} 点を含めて"
+        message += estimate(project, len(sources), pairs, RUN_INFO_FILE)
         print("[run] " + message)
         if progress:
             progress(message, None)
@@ -298,6 +315,9 @@ def run(project, verbose=True, make_figures=True, progress=None,
             receiver_grid.write_results(shelf, item, make_figures)
     elapsed = perf_counter() - timing.start
     rows = timing.rows(project, len(sources), elapsed)
+    if opening_spec is not None:
+        rows.append(("音源あたりの開口点数", sum(len(p.points) for p in project._openings.patches)))
+        rows.append(("開口点の計算・集計 [s]", timing.opening_seconds))
     rows.extend((tag + " 受音点数", count) for tag, count in project._receiver_counts.items())
     rows.extend([("実測合計 [s]", elapsed), ("本計算の音線数", 0 if project.direct_only else project.rays)])
     write_run_info(project, elapsed, verbose=verbose, reflection_model=project._reflection_model,
@@ -402,6 +422,7 @@ def _sub_source(project, order, point):
                      **{k: getattr(project, k) for k in pj.DEFAULTS})
     sub._timing = getattr(project, "_timing", None)
     sub._grid = getattr(project, "_grid", None)
+    sub._openings = getattr(project, "_openings", None)
     sub._workbooks = getattr(project, "_workbooks", None)
     sub._receiver_counts = getattr(project, "_receiver_counts", None)
     sub._reflection_model = getattr(project, "_reflection_model", None)
@@ -415,8 +436,14 @@ def _run_source(project, verbose=True, make_figures=True, progress=None,
                 reuse_paths=True, write_points=True):
     """**音源 1 点ぶん**の計算（受音点は全部）。従来の `run()` の中身。"""
     receivers = _receivers(project)
+    openings = getattr(project, "_openings", None)
+    if openings is not None:
+        project.ensure_dirs()
+        if not receivers:
+            project.clear_results(verbose=verbose)
     if getattr(project, "_receiver_counts", None) is not None:
-        project._receiver_counts[project.source_folder or "src1"] = max(1, len(receivers))
+        count = len(receivers) if openings is not None else max(1, len(receivers))
+        project._receiver_counts[project.source_folder or "src1"] = count
     model = _model_for(project)
     source = _source_of(project, model)
     if source is not None:
@@ -425,7 +452,7 @@ def _run_source(project, verbose=True, make_figures=True, progress=None,
                            project.prefixed("格子音圧分布.png"))
     if os.path.isfile(old_map):
         os.remove(old_map)
-    if len(receivers) <= 1:
+    if openings is None and len(receivers) <= 1:
         # 1 点でも `結果/rec1/` に入れる（点数によって置き場が変わらないように）
         result = _run_one(_sub_project(project, 0),
                           receivers[0] if receivers else None,
@@ -440,7 +467,8 @@ def _run_source(project, verbose=True, make_figures=True, progress=None,
 
     # ★保存した経路が全受音点ぶんそろっていれば、音線追跡そのものを省く（F-9）。
     #   吸音材だけ変えた計算はここで終わり（あとはエネルギーの掛け算だけ）
-    if project.direct_only or (reuse_paths and _paths_ready(project, receivers, verbose=verbose)):
+    if openings is None and (project.direct_only or
+                             (reuse_paths and _paths_ready(project, receivers, verbose=verbose))):
         results, shared_statistical = [], getattr(project, "_statistical", None)
         for k, point in enumerate(receivers):
             sub = _sub_project(project, k)
@@ -467,10 +495,15 @@ def _run_source(project, verbose=True, make_figures=True, progress=None,
     # ★音線追跡は**受音点に依らない**ので 1 回だけ回し、受音点ごとに配る（F-6）。
     #   受音しても音線は打ち切られないため、受音球をいくつ置いても追跡は同じ。
     #   受音点ごとに追い直していたときは、その回数だけ全部やり直していた
-    if verbose:
-        print(f"[run] 受音点が {len(receivers)} 点あります。"
-              f"音線追跡は 1 回で済ませ、受音判定だけ {len(receivers)} 点ぶん行います")
-    traced, recorder = _trace_once(project, receivers, verbose=verbose, progress=progress)
+    trace_points = list(receivers)
+    if openings is not None:
+        for patch in openings.patches:
+            trace_points.extend(patch.points)
+    traced, recorder = None, None
+    if not project.direct_only:
+        if verbose:
+            print(f"[run] 受音判定 {len(trace_points)} 点ぶんの音線追跡を1回で行います")
+        traced, recorder = _trace_once(project, trace_points, verbose=verbose, progress=progress)
 
     results, shared_statistical = [], getattr(project, "_statistical", None)
     for k, point in enumerate(receivers):
@@ -494,11 +527,64 @@ def _run_source(project, verbose=True, make_figures=True, progress=None,
     if recorder is not None:
         # 軌跡は受音点に依らないので `結果/` 直下に 1 つだけ置く。
         # `clear_results` のあとに置かないと消される
-        recorder.save_npz(project.result_path("raylog"))
+        recorder.save_npz(project.result_path("raylog"), original_faces=openings.retained if openings else None)
+    if openings is not None:
+        started = perf_counter()
+        opening_statistics = _opening_results(project, model, source, traced, len(receivers), progress)
+        project._timing.opening_seconds += perf_counter() - started
     if write_points:
-        _write_points(project, receivers, results[0].get("model"), verbose=verbose)
+        _write_points(project, receivers, model, verbose=verbose)
     _write_summaries(project, verbose=verbose)
+    if not results:
+        return {"model": model, "receivers": [], "results": [], "statistical": opening_statistics,
+                "reflection_model": project._reflection_model}
     return {"receivers": receivers, "results": results, **results[0]}
+
+
+def _tracing_mesh(project, model):
+    openings = getattr(project, "_openings", None)
+    return model.mesh if openings is None else openings.mesh(model)
+
+
+def _opening_results(project, model, source, traced, offset, progress):
+    import absorption as ab
+    import mesh_method as mm
+    import read_dxffile as rd
+
+    openings = project._openings
+    air = Atmosphere(temperature=project.temperature, humidity=project.humidity, pressure=project.pressure)
+    frequencies = ab.frequency_bands(project.band_number, project.band_width, project.band_start)
+    table = _absorption_table_for(project, calculation=True)
+    rd.apply_absorption(model, table, band_number=project.band_number, verbose=False)
+    if not offset:
+        rd.check_model(model, absorption_table=table, closed_expected=_closed_expected(project))
+    faces = mm.collision_arrays(openings.mesh(model), two_sided=project.two_sided)
+    count = sum(len(patch.points) for patch in openings.patches)
+    statistics = getattr(project, "_statistical", None)
+
+    def calculate(index, point):
+        nonlocal statistics
+        first = offset == 0 and index == 0
+        if progress:
+            progress(f"開口点 {index + 1}/{count}", index / count)
+        result = procedure.process(
+            source, point, project.dxf_path, project.radius, project.nref, project.rays,
+            model=model, openings=openings, opening_faces=faces,
+            band_number=project.band_number, band_start=project.band_start, band_width=project.band_width,
+            reflection_model=project._reflection_model, absorption_table=table, atmosphere=air,
+            two_sided=project.two_sided, source_placement=project._placement, emitter=project._emitter,
+            traced_history=None if traced is None else traced[offset + index],
+            direct_only=project.direct_only, impulse_method=project.impulse_method, max_time=project.max_time,
+            statistical=first and project.statistical, statistical_result=statistics, volume=project.volume,
+            room_filename=project.result_path("room") if first else None,
+            clarity=False, reuse_paths=False, timing=project._timing)
+        if first:
+            statistics = result["statistical"]
+            _update_condition_table(project, model)
+        return result["pulses"]
+
+    opening_flux.write(project, openings, source, calculate, frequencies, air)
+    return statistics
 
 
 def _paths_ready(project, receivers, verbose=True):
@@ -526,7 +612,8 @@ def _paths_ready(project, receivers, verbose=True):
         source = _source_of(project, model)
         if source is None:
             return False
-        faces = mm.collision_arrays(model.mesh, two_sided=project.two_sided)
+        mesh = _tracing_mesh(project, model)
+        faces = mm.collision_arrays(mesh, two_sided=project.two_sided)
         # ★**面の上に置いた音源は置き直した位置で指紋を取る**（2026-08-24）。
         #   `procedure` 側は置き直してから指紋を取るので、ここで合わせないと
         #   「経路が無い」と判断してしまい、条件を変えるたびに追跡し直しになる
@@ -535,7 +622,7 @@ def _paths_ready(project, receivers, verbose=True):
             source = placement.point
         for index, point in enumerate(receivers):
             sub = _sub_project(project, index)
-            mark = pc.fingerprint(model.mesh, faces, source, point, project.rays,
+            mark = pc.fingerprint(mesh, faces, source, point, project.rays,
                                   project.nref, project.radius, project.two_sided)
             # ★測定点を全部渡す。位置が合わないとき「並びが入れ替わっただけ」
             #   かどうかを見て対処法を添えてもらう（2026-09-20。不具合報告 ⑯）
@@ -1025,7 +1112,7 @@ def _trace_once(project, receivers, verbose=True, progress=None):
         trace_stats = {}
         histories = timing.call("追跡", lr.loop, np.asarray(source, dtype=float),
                             np.asarray(receivers, dtype=float), rays,
-                            project.nref, model.mesh, project.radius,
+                            project.nref, _tracing_mesh(project, model), project.radius,
                             recorder=recorder, two_sided=project.two_sided,
                             progress=(lambda f: progress("音線追跡（共有）", f))
                             if progress else None,
@@ -1051,7 +1138,7 @@ def placement_for(project, model, source, verbose=True):
         return project._placement
     import source_placement as spl
 
-    place = spl.detect(np.asarray(source, dtype=float), model.mesh,
+    place = spl.detect(np.asarray(source, dtype=float), _tracing_mesh(project, model),
                        tolerance=getattr(project, "source_surface_tolerance",
                                          spl.DEFAULT_TOLERANCE),
                        direction=getattr(project, "source_direction", None),
@@ -1123,6 +1210,7 @@ def _sub_project(project, index):
     sub._receiver_counts = getattr(project, "_receiver_counts", None)
     sub._reflection_model = getattr(project, "_reflection_model", None)
     sub._emitter = getattr(project, "_emitter", None)
+    sub._openings = getattr(project, "_openings", None)
     sub._placement = getattr(project, "_placement", None)
     sub.head_azimuth = project.head_azimuth_for(index)
     sub.receiver_index = index + 1
@@ -1175,6 +1263,7 @@ def _run_one(project, receiver, verbose=True, make_figures=True,
         # ★★**読み込み済みのモデルを渡す**（2026-09-20。高速化の提案 ①）。
         #   渡さないと受音点ごと・音源ごとに DXF を読み直す（実案件で 1 回 1.74 秒）
         model=_model_for(project, verbose=False),
+        openings=getattr(project, "_openings", None),
         # ★吸音率の各段（カタログ値・安全率・丸め）を結果に残す（不具合報告 ㉑）
         absorption_stages=_absorption_stages_for(project),
         band_number=project.band_number,

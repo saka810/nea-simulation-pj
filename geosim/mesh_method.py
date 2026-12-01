@@ -310,7 +310,24 @@ def anchor_faces(triangles, labels):
 # 三角形版に戻したいときはここを FaceArrays にする
 def collision_arrays(mesh, two_sided=False):
     """本番で使う交差判定の入れ物を作る。既定は同一平面パッチ単位。"""
+    if not mesh:
+        return _FreeSpace(two_sided)
     return PatchArrays(mesh, two_sided=two_sided)
+
+
+class _FreeSpace:
+    """全ての面を透明にしたとき、どの音線にも衝突はない。"""
+    normal = np.empty((0, 3))
+    count = face_count = 0
+    patch_of_face = np.empty(0, dtype=np.int64)
+    face_of_patch = patch_of_face
+
+    def __init__(self, two_sided):
+        self.two_sided = two_sided
+
+    def nearest_hit(self, origins, directions, ignore=None):
+        origins = np.atleast_2d(origins)
+        return np.full(len(origins), -1, dtype=int), np.full(len(origins), np.inf), origins.copy()
 
 
 class PatchArrays:
@@ -430,7 +447,7 @@ class PatchArrays:
 
     # ---- 判定 ------------------------------------------------------------
 
-    def inside(self, points, patch_index, chunk_elements=4_000_000):
+    def inside(self, points, patch_index, chunk_elements=4_000_000, strict=False):
         """交点がそのパッチの多角形の内側か（交差数の偶奇）。"""
         points = np.atleast_2d(np.asarray(points, dtype=float))
         patch_index = np.asarray(patch_index, dtype=np.int64)
@@ -444,10 +461,10 @@ class PatchArrays:
         for start in range(0, len(points), step):
             stop = min(start + step, len(points))
             result[start:stop] = self._inside_block(points[start:stop],
-                                                    patch_index[start:stop])
+                                                    patch_index[start:stop], strict)
         return result
 
-    def _inside_block(self, points, patch_index):
+    def _inside_block(self, points, patch_index, strict=False):
         rel = points - self.origin[patch_index]
         x = np.einsum("ij,ij->i", rel, self.u[patch_index])
         y = np.einsum("ij,ij->i", rel, self.v[patch_index])
@@ -471,7 +488,16 @@ class PatchArrays:
         counted = straddle & (xx < crossing_x)
         odd = np.bincount(which, weights=counted.astype(np.int64),
                           minlength=len(points)).astype(np.int64)
-        return (odd % 2) == 1
+        inside = (odd % 2) == 1
+        if strict:
+            # 格子点が開口の縁・穴の縁と重なったら除く。三角形の内部の辺は含まない。
+            dx, dy = ex1 - ex0, ey1 - ey0
+            tol = 1e-9
+            edge_hit = (abs((xx - ex0) * dy - (yy - ey0) * dx) <= tol * np.hypot(dx, dy))
+            edge_hit &= (xx >= np.minimum(ex0, ex1) - tol) & (xx <= np.maximum(ex0, ex1) + tol)
+            edge_hit &= (yy >= np.minimum(ey0, ey1) - tol) & (yy <= np.maximum(ey0, ey1) + tol)
+            inside[which[edge_hit]] = False
+        return inside
 
     def nearest_hit(self, origins, directions, chunk_elements=4_000_000, ignore=None):
         """`FaceArrays.nearest_hit` と同じ引数・戻り値。中身がパッチ単位になっただけ。"""

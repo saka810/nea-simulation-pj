@@ -95,6 +95,9 @@ RESULT_FILES = {
     "paths": PATHS_FILE,
     # 開いた辺（自由端 / T字接合）の一覧。★形だけで決まるので条件にも受音点にも依らない
     "grid_levels": "受音点格子音圧.csv",
+    "opening_flux": "開口収支.csv",
+    "opening_book": "開口収支.xlsx",
+    "opening_points": "開口点別収支.csv",
     "open_edges": "開いた辺.csv",
 }
 
@@ -110,7 +113,8 @@ CLOSED_CHOICES = (CLOSED_AUTO, CLOSED_YES, CLOSED_NO)
 # **受音点に依らない**結果。受音点ごとのフォルダではなく `結果/` 直下に置く。
 #   室の吸音と理論値 … 室形状と材料だけで決まる
 #   音線軌跡         … 音源から出た音線の形。受音点をまたいで共有している（F-6）
-SHARED_RESULTS = {"grid_levels", "source_attributes", "room", "raylog", "points", "open_edges"}
+SHARED_RESULTS = {"grid_levels", "source_attributes", "room", "raylog", "points", "open_edges",
+                  "opening_flux", "opening_book", "opening_points"}
 
 # **音源に依らない**結果。音源が複数あっても `結果/` 直下に置く（`結果/srcM/` に入れない）。
 #   室の吸音と理論値 … 室形状と材料だけで決まる

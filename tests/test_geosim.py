@@ -7908,6 +7908,160 @@ def test_grid_and_direct():
         check("格子縮小後の再集計は今回の2点だけ", len(summary.receiver_folders(project)) == 2)
 
 
+def test_opening_flux():
+    """[73] 開口の立体角・方向・実行入口からの片面開放。"""
+    import csv
+    import io
+    import json
+    import shutil
+    import tempfile
+    from contextlib import redirect_stdout
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from openpyxl import load_workbook
+    from atmosphere import Atmosphere
+    from mesh import Mesh
+    import mesh_method as mm
+    import opening_flux as op
+    import path_cache as pc
+    import project as pj
+    import run_project as rp
+
+    print("\n[73] 開口の流出・戻り")
+    corners = np.array([[-.5, -.5, 1], [.5, -.5, 1], [.5, .5, 1], [-.5, .5, 1]])
+    faces = [Mesh(*corners[ids], np.array([0., 0., 1.]), "材料", [.2])
+             for ids in ([0, 1, 2], [0, 2, 3])]
+    model = SimpleNamespace(mesh=faces, face_layers=["窓", "窓"])
+    windows = [[0, None]]
+    opening = op.prepare(model, (["窓"], .05, windows), None)
+    p = opening.patches[0]
+    source = np.zeros(3)
+    outward = p.outward(source)
+    air = Atmosphere()
+    frequencies = [125.]
+    total = np.zeros((1, 2, 1))
+    with patch.object(air, "absorption_coefficient", return_value=np.zeros(1)):
+        for point in p.points:
+            pulses = ln.loop(source, point, [[]], opening.mesh(model), band_number=1,
+                             sound_velocity=air.sound_velocity, verbose=False)
+            total += op.flux(pulses, outward, p.point_area, windows, frequencies, air)
+    exact = 4 * np.arctan(.25 / np.sqrt(1.5)) / (4 * np.pi)
+    check("正方形開口の直接音が立体角の解析解に1%以内で一致",
+          abs(total[0, 0, 0] / exact - 1) < .01 and total[0, 1, 0] == 0)
+    check("開口面積を点へ等分", len(p.points) == 400 and np.isclose(len(p.points) * p.point_area, 1))
+    check("格子が入らない面は重心に1点", np.allclose(
+        op.prepare(model, (["窓"], 3, windows), None).patches[0].points, [[0, 0, 1]]))
+    check("音源の反対側を流出にする", np.array_equal(p.outward([0, 0, 2]), -outward))
+    pulses = ln.PulseList(1, air.sound_velocity)
+    pulses.distance = np.array([1., 1., 1.])
+    pulses.time = pulses.distance / air.sound_velocity
+    pulses.direction = np.array([[0, 0, -1], [0, 0, 1], [1, 0, 0]])
+    pulses.energy = np.array([[1.], [2.], [100.]])
+    edge = 1000 / air.sound_velocity
+    bins = [[0, edge], [edge, None]]
+    values = op.flux(pulses, outward, 1, bins, frequencies, air)
+    rows = list(op.summary_rows({"窓": values}, bins))
+    check("時間窓の境界・接線・負の収支", not values[0].any() and rows[-1][-1] == -1)
+    check("流出ゼロは空欄と備考", rows[2][-2:] == ["流出なし", None])
+    # 開口より奥に剛な壁を置く。鏡像からの到来は戻り、距離は直接音の3倍。
+    mirror = [Mesh(*(corners[ids] + [0, 0, 1]), np.array([0., 0., -1.]), "壁", [0.])
+              for ids in ([0, 1, 2], [0, 2, 3])]
+    reflected = ln.loop(source, [0, 0, 1], [[], [0]], mirror, band_number=1,
+                        sound_velocity=air.sound_velocity, verbose=False)
+    with patch.object(air, "absorption_coefficient", return_value=np.zeros(1)):
+        net = op.flux(reflected, outward, 1, windows, frequencies, air)
+    check("開口の先の剛壁から戻る鏡像経路", np.allclose(net[0, :, 0], np.array([1, 1/9]) / (4*np.pi)))
+
+    def rejected(fn, message):
+        try:
+            fn()
+        except ValueError as error:
+            return message in str(error)
+        return False
+
+    check("音源が開口平面上なら止める", rejected(lambda: p.outward([0, 0, 1]), "平面上"))
+    check("存在しない面レイヤなら止める", rejected(
+        lambda: op.prepare(model, (["未登録"], .5, windows), None), "未登録"))
+    def fingerprint(mesh):
+        return pc.fingerprint(mesh, mm.collision_arrays(mesh), source, p.points[0], 10, 2, .3, False)
+    check("透明化は計算用だけ・経路の指紋も変わる", not opening.mesh(model) and
+          len(model.mesh) == 2 and fingerprint(model.mesh) != fingerprint(opening.mesh(model)))
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        shutil.copy(TEST_DXF, root / "箱.dxf")
+        project = pj.Project(folder, dxf="箱.dxf", source=[1, 1, .6], receiver=[1, 2, .5],
+                             condition_csv="条件A.csv", rays=1200, nref=6, radius=.4, max_time=.05)
+        (root / "条件A.csv").write_text("レイヤー名,材料番号\n1,7\n", encoding="utf-8-sig")
+        spec = root / op.FILENAME
+        spec.write_text('{"enabled": 1}', encoding="utf-8")
+        check("開口の enabled は真偽値のみ", rejected(lambda: op.read(project), "true / false"))
+        spec.write_text('{"enabled": false}', encoding="utf-8")
+        check("開口をファイルのまま無効化", op.read(project) is None)
+        spec.write_text(json.dumps(dict(layers=["1"], spacing=1, windows_ms=[
+            [0, 4], [4, 8], [8, None], [0, None]])), encoding="utf-8")
+        project.save()
+        setting = root / pj.PROJECT_FILE
+        saved = setting.read_bytes()
+        log = io.StringIO()
+        with redirect_stdout(log), patch.object(lr, "loop", wraps=lr.loop) as trace:
+            result = rp.run(project, make_figures=False)
+        check("箱の閉じ判定は元のモデル・開口点と追跡を共有",
+              result["model"].is_closed and trace.call_count == 1)
+        check("条件表の透明レイヤの材料を警告", "開口.json で透明にしたレイヤ 1 の材料は使いません" in log.getvalue())
+        import path_contribution as contribution
+        paths = rp._sub_project(project, 0).paths_cache()
+        saved_paths = pc.load(paths, verbose=False)
+        check("開口を抜いた反射面番号を元モデルへ対応づける",
+              np.array_equal(saved_paths.original_faces, np.arange(2, 12)) and
+              not contribution.check_geometry(paths, result["model"].mesh))
+        with next(root.rglob("*開口収支.csv")).open(encoding="utf-8-sig") as stream:
+            rows = list(csv.DictReader(stream))
+        check("屋外に抜ける箱で全窓・全帯域の戻り0、実効吸音率1", len(rows) == 12 and all(
+            float(value) == (1 if row["区分"] == "α_eff" else 0)
+            for row in rows if row["区分"] != "流出" for key, value in row.items() if key.startswith("band_")))
+        book = load_workbook(next(root.rglob("*開口収支.xlsx")), read_only=True)
+        check("開口集計Excelは数値、点別はCSV", book.active["F2"].data_type == "n"
+              and next(root.rglob("*開口点別収支.csv")).is_file())
+        book.close()
+        project.direct_only = True
+        with redirect_stdout(log), patch.object(lr, "loop", side_effect=AssertionError):
+            rp.run(project, make_figures=False)
+        stored = json.loads(setting.read_text(encoding="utf-8-sig"))
+        check("開口があっても設定は保存し、受音点は開口点に書き換えない",
+              setting.read_bytes() != saved and stored.get("direct_only") is True
+              and np.allclose(stored.get("receiver"), [1, 2, .5]))
+        import receiver_grid
+        (root / receiver_grid.FILENAME).write_text(json.dumps(
+            dict(x=[0, 1], y=[0, 1], height=.3)), encoding="utf-8")
+        # 試験用DXFの src 点を開口の反対側にも置く（DXF の単位は mm）。
+        dxf = root / "箱.dxf"
+        lines = dxf.read_bytes().splitlines()
+        at = next(i for i, line in enumerate(lines) if line.strip() == b"POINT") - 1
+        lines[at:at] = b"0 POINT 8 src 10 1000 20 500 30 -500".split()
+        dxf.write_bytes(b"\n".join(lines) + b"\n")
+        project.source = None
+        import source_attributes as sa
+        attributes = sa.create_template(root, ["src1", "src2"])
+        book = load_workbook(attributes)
+        book.active["B3"] = 10 * np.log10(2)
+        book.active["C3"] = 100   # 電気遅延があっても開口の時間窓は伝搬時間で選ぶ
+        book.save(attributes)
+        book.close()
+        with redirect_stdout(log):
+            rp.run(project, make_figures=False)
+        shelves = [root / pj.RESULT_DIR / name for name in ("src1", "src2")]
+        outgoing = []
+        for shelf in shelves:
+            with next(shelf.glob("*開口収支.csv")).open(encoding="utf-8-sig") as stream:
+                outgoing.append([float(row["band_125Hz"]) for row in csv.DictReader(stream)
+                                 if row["区分"] == "流出"])
+        check("両側の音源・利得・伝搬時間の窓と通常格子の併用",
+              all(list(shelf.glob("*受音点格子音圧.csv")) for shelf in shelves)
+              and outgoing[0][0] > 0 and np.allclose(outgoing[1], 2 * np.array(outgoing[0])))
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -7941,7 +8095,7 @@ def main():
                test_auralize, test_result_viewer, test_dialog_dirs,
                test_reflection_filter_and_contribution, test_plane_matching,
                test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models,
-               test_source_attributes, test_grid_and_direct):
+               test_source_attributes, test_grid_and_direct, test_opening_flux):
         fn()
 
     failed = [name for name, ok in _results if not ok]

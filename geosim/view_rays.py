@@ -125,6 +125,8 @@ class RayLog:
         self.distances = data["distances"]             # (N,)
         self.node_offsets = data["node_offsets"]       # (R+1,)
         self.mesh_ids = data["mesh_ids"]
+        if "original_faces" in data:
+            self.mesh_ids = data["original_faces"][self.mesh_ids]
         self.mesh_offsets = data["mesh_offsets"]
         self.receive_steps = data["receive_steps"]
         self.recv_offsets = data["recv_offsets"]

@@ -437,7 +437,8 @@ def impulse_response_from_pulses(filename, pulses, octave_frequencies=None,
     if delay_s:
         ir = delay_waveform(ir, delay_s * sampling_frequency)
         t = np.arange(len(ir)) / sampling_frequency
-    write_impulse_response(filename, t, ir)
-    if verbose:
-        print(f"[impulse] インパルス応答を書き出しました: {filename}")
+    if filename is not None:
+        write_impulse_response(filename, t, ir)
+        if verbose:
+            print(f"[impulse] インパルス応答を書き出しました: {filename}")
     return t, ir

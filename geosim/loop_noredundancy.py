@@ -566,7 +566,8 @@ def backtrace_batch(soundsource_point, receiver_point, histories, mesh, faces,
 
 def loop(soundsource_point, receiver_point, reflectionmeshid_history, mesh,
          sound_velocity=SOUND_VELOCITY, band_number=None, filename=None,
-         verbose=True, two_sided=False, progress=None, path_chunk=20000, model="impedance"):
+         verbose=True, two_sided=False, progress=None, path_chunk=20000, model="impedance",
+         faces=None):
     """非重複経路ループ。元コード 878 行 `do i = 1, countred`。
 
     引数:
@@ -600,7 +601,8 @@ def loop(soundsource_point, receiver_point, reflectionmeshid_history, mesh,
             raise ValueError("メッシュが空です")
         band_number = len(np.atleast_1d(mesh[0].absorption_coefficient))
 
-    faces = mm.collision_arrays(mesh, two_sided=two_sided)
+    if faces is None:
+        faces = mm.collision_arrays(mesh, two_sided=two_sided)
     records = []
 
     # ★履歴を平面の番号に直して重複を除く（照合を平面で行うため。`plane_histories`）
