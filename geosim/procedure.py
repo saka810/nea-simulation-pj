@@ -20,6 +20,8 @@ GUI（`app.py` → `run_project.py`）もコマンドラインもここを通る
 
 
 import os
+from time import perf_counter
+from run_timing import StageTimes
 
 import numpy as np
 import read_dxffile as rd
@@ -69,7 +71,8 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             level_method="both", source_placement=None, source_on_surface=True,
             source_surface_tolerance=0.0, source_direction=None,
             closed_expected=None,
-            progress=None, reflection_model="impedance", previous_raylog=None, emitter=None):
+            progress=None, reflection_model="impedance", previous_raylog=None, emitter=None,
+            direct_only=False, timing=None):
     """
     閉じた室でも、一面だけの壁のような**開いた形状**でも計算できる
     （当たる壁がなくなった音線はそこで打ち切られる）。
@@ -212,6 +215,15 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                / 'clarity' / 'level'（音圧レベル）/ 'sti'
                （計算しなかったものは None）
     """
+    timing = timing or StageTimes()
+    if not direct_only and nref == 0:
+        print("[procedure] 警告: nref=0 は直接音のみで計算します。direct_only を指定してください")
+        direct_only = True
+    if direct_only:
+        print("[procedure] 残響時間・明瞭度は直接音のみのため出さない")
+        statistical_result = None
+        statistical = clarity = reuse_paths = False
+        reverberation_filename = decay_filename = paths_filename = None
     def report(stage, fraction=None):
         if progress is not None:
             progress(stage, fraction)
@@ -264,7 +276,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     #   実案件では 1 回 1.74 秒 × 17 回 ＝ 30 秒がここに消えていた
     if model is None:
         report("モデルを読み込み中")
-        model = rd.read_model(dxf_filename, unit=unit,
+        model = timing.call("DXF読込", rd.read_model, dxf_filename, unit=unit,
                               absorption_table=absorption_table,
                               orient_normals=orient_normals,
                               band_number=band_number,
@@ -318,11 +330,11 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         if volume is not None:
             print(f"[統計残響] 容積は指定値 {volume:.2f} m3 を使います"
                   f"（DXF からの自動算出はしません）")
-            statistical_result = rv.statistical_reverberation(
+            statistical_result = timing.call("指標", rv.statistical_reverberation,
                 mesh, volume, frequencies=frequencies, atmosphere=atmosphere,
                 convert_to_random=reflection_model == "impedance")
         else:
-            statistical_result = rv.statistical_reverberation_from_model(
+            statistical_result = timing.call("指標", rv.statistical_reverberation_from_model,
                 model, frequencies=frequencies, atmosphere=atmosphere,
                 convert_to_random=reflection_model == "impedance")
         if statistical_result is not None and room_filename is not None:
@@ -366,14 +378,17 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             print(f"[経路] 記録元の音線軌跡が見つからないため追跡します: {source}")
             reused = None
 
-    if reused is not None:
+    if direct_only:
+        reflection_history = [[]]  # 反射面のない経路だけを遮蔽判定へ渡す
+    elif reused is not None:
+        timing.cache_hits += 1
         report("保存した経路から再開")
         pulses = reused
         recorder = None
     elif traced_history is None:
         # 音線ベクトルを作成
         report("音線を生成中")
-        soundray_list = sr.soundray_generator(soundray_number)
+        soundray_list = timing.call("音線生成", sr.soundray_generator, soundray_number)
         # ★面の上に置いた音源なら**半球に折り返す**（2026-08-24）。
         #   音源の位置も面の上へ置き直してある（`Placement.point`）
         if source_placement is not None and source_placement.on_surface:
@@ -393,7 +408,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         # 元コード524行目に対応
         report("音線追跡", 0.0)
         trace_stats = {}
-        reflection_history = lr.loop(soundsource_point, receiver_point, soundray_list,
+        reflection_history = timing.call("追跡", lr.loop, soundsource_point, receiver_point, soundray_list,
                                      nref, mesh, sphere_radius, recorder=recorder,
                                      two_sided=two_sided,
                                      progress=lambda f: report("音線追跡", f),
@@ -414,13 +429,15 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     if reused is None:
         # 重複経路の削除
         # 元コード721行目に対応
-        report("重複経路の削除")
-        reflection_history = ld.delete(reflection_history)
+        if not direct_only:
+            report("重複経路の削除")
+            reflection_history = timing.call("重複削除", ld.delete, reflection_history)
 
         # 非重複経路　バックトレース（虚音源法）
         # 元コード876行目に対応。
         # 吸音率は Mesh が面ごとに持っているので、ここで別途渡す必要はない。
-        pulses = ln.loop(soundsource_point, receiver_point, reflection_history, mesh,
+        report("直接音の遮蔽判定" if direct_only else "バックトレース")
+        pulses = timing.call("バックトレース", ln.loop, soundsource_point, receiver_point, reflection_history, mesh,
                          sound_velocity=sound_velocity, band_number=len(frequencies),
                          filename=None, two_sided=two_sided, model=reflection_model,
                          progress=lambda f: report("バックトレース", f))
@@ -454,7 +471,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     # たいてい十分弱まっているからである。そこで**受音点に届くエネルギー**
     # （バンド別エネルギー / 距離^2。インパルス応答の振幅の 2 乗に比例する量）で見て、
     # 打ち切り時点の音がまだ大きいときだけ警告する。
-    if len(pulses):
+    if len(pulses) and not direct_only:
         top = int(pulses.reflection_count.max())
         received = pulses.energy.max(axis=1) / pulses.distance ** 2
         at_limit = received[pulses.reflection_count == top].max()
@@ -477,13 +494,14 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             print("[procedure] 受音した経路が無いのでインパルス応答は作れません")
         else:
             report("インパルス応答の合成")
-            impulse = ir.impulse_response_from_pulses(
+            impulse = timing.call("インパルス応答", ir.impulse_response_from_pulses,
                 impulse_filename, pulses, octave_frequencies=frequencies,
                 atmosphere=atmosphere, band_width=band_width,
                 sampling_frequency=sampling_frequency,
                 max_time=max_time, method=impulse_method, delay_s=emitter.delay_ms / 1000)
 
     # 残響時間の算出。元コード ipls2rt_fortran.f90 に対応
+    metric_start = perf_counter()
     reverberation = None
     if reverberation_filename is not None or decay_filename is not None:
         if impulse is None:
@@ -581,6 +599,8 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                   + "".join("       ---" if np.isnan(v) else f"{v:10.3f}"
                             for v in values))
 
+    timing.record("指標", metric_start)
+    timing.pairs += 1
     return {"reflection_model": reflection_model, "model": model, "pulses": pulses, "impulse": impulse,
             "reverberation": reverberation, "statistical": statistical_result,
             "clarity": clarity_result, "level": level_result, "sti": sti_result,
@@ -615,6 +635,7 @@ def main():
                    help="周波数バンド数（8=63〜8kHz / 6=125〜4kHz）")
     p.add_argument("--out", default=".", help="出力先フォルダ（既定: カレント）")
     p.add_argument("--rays", type=int, default=20000, help="音線の本数")
+    p.add_argument("--direct-only", action="store_true", help="直接音のみを計算")
     p.add_argument("--nref", type=int, default=8, help="最大反射回数")
     p.add_argument("--radius", type=float, default=0.15, help="受音球の半径 [m]")
     p.add_argument("--temperature", type=float, default=None, help="気温 [℃]（既定 20）")
@@ -660,7 +681,7 @@ def main():
 
     process(soundsource_point=a.source, receiver_point=a.receiver,
             dxf_filename=a.dxf, sphere_radius=a.radius, nref=a.nref,
-            soundray_number=a.rays, absorption_csv=a.absorption,
+            direct_only=a.direct_only, soundray_number=a.rays, absorption_csv=a.absorption,
             absorption_kind=a.absorption_kind, layer_assignment=assignment,
             band_number=a.bands, unit=a.unit, orient_normals=a.orient_normals,
             two_sided=a.two_sided, volume=a.volume,

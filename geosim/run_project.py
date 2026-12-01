@@ -9,6 +9,9 @@ GUI（`app.py`）とコマンドラインの両方からここを呼ぶので、
 """
 
 import os
+from time import perf_counter
+import receiver_grid
+from run_timing import StageTimes, estimate, saved_info
 from copy import copy
 
 import numpy as np
@@ -233,36 +236,79 @@ def run(project, verbose=True, make_figures=True, progress=None,
     **音源が 1 点だけなら置き場は従来どおり**（`結果/recN/`）。
     """
     project.ensure_dirs()
+    grid_enabled = receiver_grid.enabled(project)
     if save_settings:
-        project.save()  # 実行した条件を必ず残す（あとで再現できるように）
+        # 実行した条件を必ず残す（あとで再現できるように）。格子でも残す
+        # （受音点を格子に差し替えるのは下の複製だけなので project.json は変わらない）
+        project.save()
+    if grid_enabled and verbose:
+        print(f"[run] 警告: {receiver_grid.FILENAME} があるので受音点は格子を使います。"
+              "通常の受音点は今回は計算しません"
+              f"（やめるときは {receiver_grid.FILENAME} に \"enabled\": false）")
     _freeze_condition_name(project, verbose=verbose)
+    project = copy(project)
+    timing = project._timing = StageTimes()
+    project._workbooks = []
+    project._receiver_counts = {}
+    if grid_enabled:
+        project.receiver = None  # この実行の受音点は格子。元の設定は親が保持する。
     _warn_stale_points(project, verbose=verbose)
-    _freeze_ray_count(project, verbose=verbose)
+    if project.nref_mode == "manual" and project.nref == 0 and not project.direct_only:
+        print("[run] 警告: nref=0 は直接音のみで計算します。direct_only を指定してください")
+        project.direct_only = True
+    if not project.direct_only:
+        _freeze_ray_count(project, verbose=verbose)
 
     dxf = project.dxf_path
     if not dxf or not os.path.exists(dxf):
         raise FileNotFoundError(f"DXF が見つかりません: {project.dxf!r}")
-    _freeze_reflection_limit(project, verbose=verbose)
+    if not project.direct_only:
+        _freeze_reflection_limit(project, verbose=verbose)
 
     # ★★**音源が複数あれば 1 点ずつ回す**（2026-09-15 ユーザー要望。不具合報告 ⑨）。
     #   それまでは `model.source_points[0]` を黙って使い、2 点目以降を捨てていた。
     #   結果は `結果/srcM/recN/` に分かれ、そのあと `source_mix` が合成を作る
     # 実行用の複製だけに方式を固定する。次の実行ではシートを読み直す。
-    project = copy(project)
     project._reflection_model = ct.reflection_model(project)
-    write_run_info(project, verbose=verbose, reflection_model=project._reflection_model)
     import source_attributes as sa
     sources = _sources(project)
+    if grid_enabled:
+        if not sources:
+            raise ValueError("格子計算の音源を指定するか DXF に src 点を置いてください")
+        project._grid = receiver_grid.load(project, _model_for(project), sources)
+        pairs = len(sources) * len(project._grid)
+        message = (f"受音点格子 {len(project._grid)} 点 × 音源 {len(sources)} 点。"
+                   + estimate(project, len(sources), pairs, RUN_INFO_FILE))
+        print("[run] " + message)
+        if progress:
+            progress(message, None)
     names = [f"src{k + 1}" for k in range(len(sources))]
     project._source_attributes = sa.read_attributes(project.folder, names)
     if len(sources) > 1:
-        return _run_sources(project, sources, verbose=verbose,
-                            make_figures=make_figures, progress=progress,
-                            reuse_paths=reuse_paths)
-    project._emitter = project._source_attributes.get("src1")
-    result = _run_source(project, verbose=verbose, make_figures=make_figures,
-                         progress=progress, reuse_paths=reuse_paths)
-    sa.write_snapshot(project.result_path("source_attributes"), project._source_attributes)
+        result = _run_sources(project, sources, verbose=verbose, make_figures=make_figures,
+                              progress=progress, reuse_paths=reuse_paths)
+    else:
+        project._emitter = project._source_attributes.get("src1")
+        result = _run_source(project, verbose=verbose, make_figures=make_figures,
+                             progress=progress, reuse_paths=reuse_paths)
+        sa.write_snapshot(project.result_path("source_attributes"), project._source_attributes)
+    if grid_enabled:
+        for index, item in enumerate(result.get("source_results", [result])):
+            shelf = _sub_source(project, index, sources[index]) if len(sources) > 1 else project
+            receiver_grid.write_results(shelf, item, make_figures)
+    elapsed = perf_counter() - timing.start
+    rows = timing.rows(project, len(sources), elapsed)
+    rows.extend((tag + " 受音点数", count) for tag, count in project._receiver_counts.items())
+    rows.extend([("実測合計 [s]", elapsed), ("本計算の音線数", 0 if project.direct_only else project.rays)])
+    write_run_info(project, elapsed, verbose=verbose, reflection_model=project._reflection_model,
+                   timing_rows=rows)
+    # 概要には今回の計算情報を載せる。全音源が終わってから一度ずつ作る。
+    import workbook as wb
+    for shelf in project._workbooks:
+        try:
+            wb.write(shelf, verbose=verbose)
+        except Exception as error:
+            print(f"[run] 結果一式（Excel）を作れませんでした: {error}")
     return result
 
 
@@ -328,6 +374,7 @@ def _run_sources(project, sources, verbose=True, make_figures=True,
     results = []
     for order, point in enumerate(sources):
         sub = _sub_source(project, order, point)
+        sub._statistical = results[0].get("statistical") if results else None
         if verbose:
             print("")
             print(f"[run] ══ 音源 {order + 1}/{len(sources)} "
@@ -353,6 +400,10 @@ def _sub_source(project, order, point):
     """音源 `order` 番目（0 始まり）を扱う `Project`。結果は `結果/srcM/` へ。"""
     sub = pj.Project(project.folder,
                      **{k: getattr(project, k) for k in pj.DEFAULTS})
+    sub._timing = getattr(project, "_timing", None)
+    sub._grid = getattr(project, "_grid", None)
+    sub._workbooks = getattr(project, "_workbooks", None)
+    sub._receiver_counts = getattr(project, "_receiver_counts", None)
     sub._reflection_model = getattr(project, "_reflection_model", None)
     sub.source = np.asarray(point, dtype=float).tolist()
     sub._emitter = getattr(project, "_source_attributes", {}).get(f"src{order + 1}")
@@ -364,12 +415,23 @@ def _run_source(project, verbose=True, make_figures=True, progress=None,
                 reuse_paths=True, write_points=True):
     """**音源 1 点ぶん**の計算（受音点は全部）。従来の `run()` の中身。"""
     receivers = _receivers(project)
+    if getattr(project, "_receiver_counts", None) is not None:
+        project._receiver_counts[project.source_folder or "src1"] = max(1, len(receivers))
+    model = _model_for(project)
+    source = _source_of(project, model)
+    if source is not None:
+        project._placement = placement_for(project, model, source, verbose=verbose)
+    old_map = os.path.join(project.figure_dir(shared=True, source_shared=False),
+                           project.prefixed("格子音圧分布.png"))
+    if os.path.isfile(old_map):
+        os.remove(old_map)
     if len(receivers) <= 1:
         # 1 点でも `結果/rec1/` に入れる（点数によって置き場が変わらないように）
         result = _run_one(_sub_project(project, 0),
                           receivers[0] if receivers else None,
                           verbose=verbose, make_figures=make_figures,
                           head_azimuth=project.head_azimuth_for(0),
+                          statistical_result=getattr(project, "_statistical", None),
                           reuse_paths=reuse_paths, progress=progress)
         if write_points:
             _write_points(project, receivers, result.get("model"), verbose=verbose)
@@ -378,14 +440,14 @@ def _run_source(project, verbose=True, make_figures=True, progress=None,
 
     # ★保存した経路が全受音点ぶんそろっていれば、音線追跡そのものを省く（F-9）。
     #   吸音材だけ変えた計算はここで終わり（あとはエネルギーの掛け算だけ）
-    if reuse_paths and _paths_ready(project, receivers, verbose=verbose):
-        results, shared_statistical = [], None
+    if project.direct_only or (reuse_paths and _paths_ready(project, receivers, verbose=verbose)):
+        results, shared_statistical = [], getattr(project, "_statistical", None)
         for k, point in enumerate(receivers):
             sub = _sub_project(project, k)
             if verbose:
                 print("")
                 print(f"[run] ── 受音点 {k + 1}/{len(receivers)}"
-                      f"（保存した経路から再開）")
+                      + ("（直接音のみ）" if project.direct_only else "（保存した経路から再開）"))
             results.append(_run_one(sub, point, verbose=verbose,
                                     make_figures=make_figures,
                                     head_azimuth=project.head_azimuth_for(k),
@@ -410,7 +472,7 @@ def _run_source(project, verbose=True, make_figures=True, progress=None,
               f"音線追跡は 1 回で済ませ、受音判定だけ {len(receivers)} 点ぶん行います")
     traced, recorder = _trace_once(project, receivers, verbose=verbose, progress=progress)
 
-    results, shared_statistical = [], None
+    results, shared_statistical = [], getattr(project, "_statistical", None)
     for k, point in enumerate(receivers):
         sub = _sub_project(project, k)
         if verbose:
@@ -550,6 +612,7 @@ def _model_for(project, verbose=False):
                 return rd.apply_absorption(saved_model, table,
                                            band_number=project.band_number,
                                            verbose=verbose)
+    started = perf_counter()
     model = rd.read_model(project.dxf_path, unit=project.unit,
                           absorption_table=table,
                           orient_normals=project.orient_normals,
@@ -559,6 +622,8 @@ def _model_for(project, verbose=False):
                           verbose=verbose)
     # ★**並べ替えてから**控える（`po.apply` はその場で入れ替えるので、
     #   控えたあとにもう一度当てると二重に並べ替わる）
+    if getattr(project, "_timing", None):
+        project._timing.record("DXF読込", started)
     model = _ordered(project, model, verbose=verbose)
     if key is not None:
         _MODEL_CACHE.append((key, model))
@@ -748,7 +813,7 @@ def machine_info():
 
 
 def write_run_info(project, elapsed=None, conditions=None, verbose=True, reflection_model=None,
-                   condition_models=()):
+                   condition_models=(), timing_rows=()):
     """**使った PC と計算にかかった時間**を残す（`結果/<室>_計算情報.csv`）。
 
     結果一式（Excel）の「概要」シートにそのまま並ぶ（2026-08-21 ユーザー要望）。
@@ -770,18 +835,21 @@ def write_run_info(project, elapsed=None, conditions=None, verbose=True, reflect
     # ★音線数の決め方と見込み（期待値・見落とし・精度の注意）も残す（2026-10-21）
     try:
         import ray_count as rc
-        rows += rc.plan(project).rows()
+        if not project.direct_only:
+            rows += rc.plan(project).rows()
     except Exception as error:      # 見込みが出せなくても本数だけは残す
         print(f"[run] 音線数の見込みを出せませんでした: {type(error).__name__}: {error}")
         rows.append(("音線数", project.rays))
     nref_auto = getattr(project, "nref_mode", "manual") == "auto"
-    rows += [("最大反射回数", project.nref),
+    rows += [("最大反射回数", 0 if project.direct_only else project.nref),
              ("最大反射回数の決め方",
               f"自動（試し追跡の最大 × 余裕 {getattr(project, 'nref_margin', 1.25):g}）"
-              if nref_auto else "指定"),
+              if nref_auto and not project.direct_only else
+              ("直接音のみ" if project.direct_only else "指定")),
              ("受音球の半径 [m]", project.radius),
              ("応答の長さ [s]", project.max_time),
              ("周波数バンド", project.band_number)]
+    rows += list(timing_rows)
     rows += list(machine_info().items())
 
     path = os.path.join(project.path(pj.RESULT_DIR),
@@ -892,6 +960,9 @@ def _write_summaries(project, verbose=True):
         sm.write_all(project, verbose=verbose)
     except Exception as error:      # まとめが作れなくても本体の結果は残す
         print(f"[run] まとめ表を作れませんでした: {type(error).__name__}: {error}")
+    if getattr(project, "_workbooks", None) is not None:
+        project._workbooks.append(project)
+        return
     # 体裁を整える用の Excel（CSV とは役割を分ける。`workbook.py` 冒頭参照）
     try:
         import workbook as wb
@@ -925,7 +996,8 @@ def _trace_once(project, receivers, verbose=True, progress=None):
                   else (model.source_points[0] if model.source_points else None))
         if source is None:
             return None
-        rays = sr.soundray_generator(project.rays)
+        timing = getattr(project, "_timing", None) or StageTimes()
+        rays = timing.call("音線生成", sr.soundray_generator, project.rays)
         # ★面の上に置いた音源なら半球に折り返し、音源も面の上へ置き直す
         placement = placement_for(project, model, source, verbose=verbose)
         if placement.on_surface:
@@ -951,7 +1023,7 @@ def _trace_once(project, receivers, verbose=True, progress=None):
         # ★伝搬距離が「音速 × 応答の長さ」を超えた音線は追跡をやめる（2026-10-21。
         #   修正版の改善 3）。`procedure.process(limit_length=True)` と揃える
         trace_stats = {}
-        histories = lr.loop(np.asarray(source, dtype=float),
+        histories = timing.call("追跡", lr.loop, np.asarray(source, dtype=float),
                             np.asarray(receivers, dtype=float), rays,
                             project.nref, model.mesh, project.radius,
                             recorder=recorder, two_sided=project.two_sided,
@@ -975,6 +1047,8 @@ def placement_for(project, model, source, verbose=True):
     ★2026-08-24 ユーザー要望。設定は `project.json` の
     `source_on_surface` / `source_surface_tolerance` / `source_direction`。
     """
+    if getattr(project, "_placement", None) is not None:
+        return project._placement
     import source_placement as spl
 
     place = spl.detect(np.asarray(source, dtype=float), model.mesh,
@@ -1002,6 +1076,9 @@ def _receivers(project, groups=False):
     ★**音源と重なる点は外す**（そこでは音圧が発散する）。半無響室のモデルは
       測線の起点（＝音源の位置）が受音点のレイヤに入っていた。
     """
+    grid = getattr(project, "_grid", None)
+    if grid is not None:
+        return (list(grid), ["格子"] * len(grid)) if groups else list(grid)
     if project.receiver is not None:
         points = [np.asarray(project.receiver, dtype=float)]
         names = [""]
@@ -1040,8 +1117,13 @@ def _sub_project(project, index):
     """
     sub = pj.Project(project.folder,
                      **{k: getattr(project, k) for k in pj.DEFAULTS})
+    sub._timing = getattr(project, "_timing", None)
+    sub._grid = getattr(project, "_grid", None)
+    sub._workbooks = getattr(project, "_workbooks", None)
+    sub._receiver_counts = getattr(project, "_receiver_counts", None)
     sub._reflection_model = getattr(project, "_reflection_model", None)
     sub._emitter = getattr(project, "_emitter", None)
+    sub._placement = getattr(project, "_placement", None)
     sub.head_azimuth = project.head_azimuth_for(index)
     sub.receiver_index = index + 1
     # ★音源の棚（`結果/srcM/`）は引き継ぐ（不具合報告 ⑨）。
@@ -1062,7 +1144,7 @@ def _run_one(project, receiver, verbose=True, make_figures=True,
     # 今回の条件の値だと思って読んでしまう。
     # ★経路を使い回すときは音線軌跡も作り直さないので消さない（`keep`）
     project.clear_results(verbose=verbose,
-                          keep=("raylog",) if reuse_paths else ())
+                          keep=("raylog",) if reuse_paths and not project.direct_only else ())
     dxf = project.dxf_path
 
     # 法線・吸音材の手動指定。面数が合わないときは project 側が警告して空を返す
@@ -1073,6 +1155,8 @@ def _run_one(project, receiver, verbose=True, make_figures=True,
         print(f"[run] {project.summary()}")
 
     results = procedure.process(
+        source_placement=getattr(project, "_placement", None),
+        direct_only=project.direct_only, timing=getattr(project, "_timing", None),
         soundsource_point=project.source,
         receiver_point=receiver,
         dxf_filename=dxf,
@@ -1191,6 +1275,11 @@ def redraw(project, verbose=True):
     # ★音源が複数あるときは**棚ごと**に描き直す（2026-09-15。不具合報告 ⑨）。
     #   `結果/src1/` `結果/src2/` …と合成の棚を順に見る。合成の「平均」には
     #   パルス列が無いので、描き直せない棚は知らせて飛ばす
+    if project.receiver_index is None:
+        mode = saved_info(project).get("計算モード")
+        if mode:
+            project = copy(project)
+            project.direct_only = mode == "直接音のみ"
     if not project.source_folder and project.receiver_index is None:
         shelves = project.source_folders()
         if shelves:
@@ -1306,23 +1395,25 @@ def redraw(project, verbose=True):
                 if verbose:
                     print(f"[redraw] 無かったので作りました: {target}")
 
+    direct_only = project.direct_only or (project.nref_mode == "manual" and project.nref == 0)
     # ---- インパルス応答から先を計算し直す ----
     impulse = saved["ir"]
     if impulse is not None:
         rows = np.atleast_1d(impulse)
         results["impulse"] = (rows["time_s"].astype(float), rows["ir"].astype(float))
-        results["reverberation"] = rv.reverberation_time(
-            results["impulse"][0], results["impulse"][1], frequencies=frequencies,
-            # ★描き直しでも読み方を合わせる（図と CSV が食い違わないように）
-            measures=rv.measures_with_any(
-                getattr(project, "rt_any_start_db", None),
-                getattr(project, "rt_any_end_db", None)),
-            fit=getattr(project, "decay_fit", None) or rv.DEFAULT_DECAY_FIT)
-        results["clarity"] = rv.clarity_measures(
-            results["impulse"][0], results["impulse"][1], frequencies=frequencies)
+        if not direct_only:
+            results["reverberation"] = rv.reverberation_time(
+                results["impulse"][0], results["impulse"][1], frequencies=frequencies,
+                # ★描き直しでも読み方を合わせる（図と CSV が食い違わないように）
+                measures=rv.measures_with_any(
+                    getattr(project, "rt_any_start_db", None),
+                    getattr(project, "rt_any_end_db", None)),
+                fit=getattr(project, "decay_fit", None) or rv.DEFAULT_DECAY_FIT)
+            results["clarity"] = rv.clarity_measures(
+                results["impulse"][0], results["impulse"][1], frequencies=frequencies)
 
     # ---- 統計残響式（材料別の面積・吸音率の図に要る）----
-    if project.statistical:
+    if project.statistical and not direct_only:
         volume = project.volume
         if volume is not None:
             results["statistical"] = rv.statistical_reverberation(
@@ -1493,8 +1584,11 @@ def _face_count(project):
     key = (dxf, stamp, project.unit, project.band_number)
     if REUSE_MODEL and key in _FACE_COUNT_CACHE:
         return _FACE_COUNT_CACHE[key]
+    started = perf_counter()
     probe = rd.read_model(project.dxf_path, unit=project.unit,
                           band_number=project.band_number, verbose=False)
+    if getattr(project, "_timing", None):
+        project._timing.record("DXF読込", started)
     _FACE_COUNT_CACHE[key] = len(probe.mesh)
     return _FACE_COUNT_CACHE[key]
 

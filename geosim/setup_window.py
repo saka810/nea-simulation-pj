@@ -404,6 +404,38 @@ class SetupWindow:
                         variable=self.vars["statistical"]).grid(row=5, column=1,
                                                                 sticky="w", padx=8)
 
+        self.vars["direct_only"] = tk.BooleanVar()
+        ttk.Checkbutton(frame, text="直接音のみ（反射を計算しない）",
+                        variable=self.vars["direct_only"]).grid(row=6, column=1, sticky="w", padx=8)
+
+        ttk.Button(frame, text="水平格子の入力ファイルを編集",
+                   command=self._edit_receiver_grid).grid(row=6, column=2, sticky="w")
+
+    def _edit_receiver_grid(self):
+        import json
+        from pathlib import Path
+        import receiver_grid as grid
+        import run_project
+
+        error = self._collect()
+        if error:
+            messagebox.showerror("受音点格子", error)
+            return
+        path = Path(self.project.path(grid.FILENAME))
+        try:
+            if not path.exists():
+                low, high = run_project._model_for(self.project).extents
+                spec = {"enabled": True,
+                        "x": [low[0], high[0]], "y": [low[1], high[1]], "height": grid.HEIGHT,
+                        "spacing": grid.SPACING, "margin": grid.MARGIN}
+                with path.open("x", encoding="utf-8") as stream:
+                    json.dump(spec, stream, indent=2)
+            subprocess.Popen(["notepad.exe", str(path)])
+            self.status.config(text="格子ファイルがある間は受音点に水平格子を使い、通常の受音点は計算しません"
+                                    "（止めるときは \"enabled\": false）")
+        except (OSError, ValueError, TypeError) as error:
+            messagebox.showerror("受音点格子", str(error))
+
     def _build_buttons(self, parent):
         """下端のボタン。**状態の文とボタンで行を分ける**（2026-08-24 ユーザー指摘）。
 
@@ -508,6 +540,7 @@ class SetupWindow:
                         getattr(p, "source_combination", sx.MIX_ALL))
         self._set_combo("impulse_method", IMPULSE_CHOICES,
                         getattr(p, "impulse_method", "fast"))
+        self.vars["direct_only"].set(p.direct_only)
         self.vars["statistical"].set(bool(p.statistical))
         self._update_ray_note()
         self._show_status()
@@ -572,6 +605,7 @@ class SetupWindow:
                                                             MIX_CHOICES)
         self.project.impulse_method = self._combo_value("impulse_method",
                                                         IMPULSE_CHOICES)
+        self.project.direct_only = self.vars["direct_only"].get()
         self.project.statistical = bool(self.vars["statistical"].get())
         return None
 
@@ -900,14 +934,13 @@ class SetupWindow:
                 f"「材料条件表を開く」で作ってから、条件ごとに名前を付けて"
                 f"保存してください。")
             return
-        names = chr(10).join("  ・" + os.path.basename(f) for f in found)
+        names = chr(10).join("  ・" + ct.label_of(f, sheet) for f, sheet in found)
         if not messagebox.askokcancel(
                 "全条件を一括計算",
                 f"{len(found)} 条件を続けて計算します。{chr(10)}{chr(10)}{names}{chr(10)}{chr(10)}"
                 f"音線追跡は 1 回だけで、2 件目以降は吸音率を当て直すだけなので"
                 f"すぐ終わります。"):
             return
-        self.project.save()
         self.action = "run_all"
         self.root.destroy()
 
@@ -1037,7 +1070,6 @@ class SetupWindow:
         if error:
             messagebox.showerror("入力を確認してください", error)
             return
-        self.project.save()
         self.action = "run"
         self.root.destroy()
 

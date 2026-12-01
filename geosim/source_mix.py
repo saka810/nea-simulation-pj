@@ -104,6 +104,7 @@ def tagged(project, tag=None, index=None, receiver_index=None):
     """
     sub = pj.Project(project.folder,
                      **{k: getattr(project, k) for k in pj.DEFAULTS})
+    sub._receiver_counts = getattr(project, "_receiver_counts", None)
     sub.source_tag = tag
     sub.source_index = index
     sub.receiver_index = receiver_index
@@ -143,6 +144,10 @@ def default_shelf(project, verbose=True):
 
 def receiver_count(project, tag):
     """その棚にある受音点フォルダの数。"""
+    import run_timing
+    count = run_timing.receiver_count(project, tag)
+    if count is not None:
+        return count
     root = os.path.join(project.path(pj.RESULT_DIR), tag)
     index = 0
     while os.path.isdir(os.path.join(root, pj.RECEIVER_DIR % (index + 1))):
@@ -280,32 +285,33 @@ def write_superposed(project, tags, mode, verbose=True):
             if verbose:
                 print(f"[合成] 受音点 {index}: パルス列がそろっていないので飛ばします")
             continue
-        pulses = merge_pulses(lists, aligned=aligned, delays=delays)
-        if pulses is None or not len(pulses):
-            continue
-
         sub = tagged(project, tag=folder_tag, receiver_index=index)
         sub.ensure_dirs()
         # ★昔の名前が残ると結果フォルダに並んで、どちらが新しいか分からなくなる。
         #   音源に依らないもの（`結果/` 直下）は消さない（`clear_results` が守る）
         sub.clear_results(verbose=False)
+        pulses = merge_pulses(lists, aligned=aligned, delays=delays)
+        if pulses is None or not len(pulses):
+            continue
+
         pulses.save_csv(sub.result_path("pulses"))
 
         impulse = aligned_impulse(project, lists, frequencies, air, band_width, aligned, delays)
         ir.write_impulse_response(sub.result_path("ir"), *impulse)
-        rt = rv.reverberation_time(
-            impulse[0], impulse[1], rt_filename=sub.result_path("rt"),
-            decay_filename=sub.result_path("decay"), frequencies=frequencies,
-            band_width=band_width, verbose=False,
-            # ★読み方は音源ごとの結果と同じにする（並べて比べるので）
-            measures=rv.measures_with_any(
-                getattr(project, "rt_any_start_db", None),
-                getattr(project, "rt_any_end_db", None)),
-            fit=getattr(project, "decay_fit", None) or rv.DEFAULT_DECAY_FIT)
-        clarity = rv.clarity_measures(impulse[0], impulse[1],
-                                      frequencies=frequencies,
-                                      band_width=band_width, verbose=False)
-        rv.write_clarity_measures(sub.clarity_path(), clarity)
+        if not project.direct_only:
+            rv.reverberation_time(
+                impulse[0], impulse[1], rt_filename=sub.result_path("rt"),
+                decay_filename=sub.result_path("decay"), frequencies=frequencies,
+                band_width=band_width, verbose=False,
+                # ★読み方は音源ごとの結果と同じにする（並べて比べるので）
+                measures=rv.measures_with_any(
+                    getattr(project, "rt_any_start_db", None),
+                    getattr(project, "rt_any_end_db", None)),
+                fit=getattr(project, "decay_fit", None) or rv.DEFAULT_DECAY_FIT)
+            clarity = rv.clarity_measures(impulse[0], impulse[1],
+                                          frequencies=frequencies,
+                                          band_width=band_width, verbose=False)
+            rv.write_clarity_measures(sub.clarity_path(), clarity)
 
         # ★音圧レベルの音源距離は**いちばん近い音源まで**（自由音場の目安に使うだけ）。
         #   None を渡すと最短経路長＝最も近い音源の直接音になる
@@ -465,6 +471,14 @@ def write_all(project, verbose=True):
 
     音源ごとの棚が 2 つ以上そろっていないときは何もしない。
     """
+    # 設定が変わっていても、保存済みパルスの計算モードで指標を選ぶ。
+    if getattr(project, "_timing", None) is None:
+        from copy import copy
+        from run_timing import saved_info
+        mode = saved_info(project).get("計算モード")
+        if mode:
+            project = copy(project)
+            project.direct_only = mode == "直接音のみ"
     tags = source_tags(project)
     if len(tags) < 2:
         return []
@@ -488,7 +502,7 @@ def write_all(project, verbose=True):
                   f"{type(error).__name__}: {error}")
             continue
         written.extend(folders)
-        if folders:
+        if folders or project.direct_only:
             _summaries(project, FOLDERS[mode], verbose=verbose)
     return written
 
@@ -501,6 +515,9 @@ def _summaries(project, tag, verbose=True):
         sm.write_all(shelf, verbose=verbose)
     except Exception as error:
         print(f"[合成] まとめ表を作れませんでした: {type(error).__name__}: {error}")
+    if getattr(project, "_workbooks", None) is not None:
+        project._workbooks.append(shelf)
+        return
     try:
         import workbook as wb
         wb.write(shelf, verbose=verbose)

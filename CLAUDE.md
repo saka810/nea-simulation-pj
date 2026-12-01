@@ -74,7 +74,7 @@
 - `requirements.txt` / `requirements-lock.txt` / `.python-version` … 実行環境の定義（下記）
 - `PROGRAM_STRUCTURE.md` … 各モジュールの役割・Fortran との変数対応・実装状況・既知のバグ一覧。
   **コードに手を入れたらこの文書も合わせて更新する。**
-- `tests\test_geosim.py` … 数値検証（1261 項目）。pytest 不要、素の Python で走る。
+- `tests\test_geosim.py` … 数値検証（1281 項目）。pytest 不要、素の Python で走る。
   **数式に関わるコードを変更したら必ず走らせる**：`.venv\Scripts\python tests\test_geosim.py`
 - `TODO.md` … 作業一覧（A〜G にグルーピング）。着手・完了したらチェックボックスを更新する。
 - `docs\技術説明書.md` … フローと数式の解説（根拠は『建築音響物理学』2.2 節）。
@@ -120,6 +120,7 @@
   （過去の不具合の多くが「警告なしで結果が変わっていた」）。
 
 ### 計算
+- 直接音のみは `direct_only` で追跡を省き、`受音点格子.json` の点は通常の受音点と同じ流れで計算する。段階別の秒数と経路再利用は計算情報 CSV に残す。
 - パイプラインは DXF 読込 → 音線生成 → 追跡 → 重複削除 → バックトレース → インパルス応答 → 残響時間。
 - ★★**音線の本数（`rays_mode`）と最大反射回数（`nref_mode`）は応答の長さから自動で決める**。
   **昔の project.json や値を渡したプロジェクトは `manual`**（黙って本数が増えないように）。

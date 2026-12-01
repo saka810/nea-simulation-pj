@@ -146,8 +146,6 @@ def _run_with_progress(project):
         subtitle=(f"音線 {project.rays} 本 / 最大反射 {project.nref} 回 / "
                   f"受音球 {project.radius} m"),
         log_path=run_project.log_path(project))
-    # かかった時間を結果に残す（`結果一式.xlsx` の「概要」に出る）
-    run_project.write_run_info(project, elapsed, reflection_model=results["reflection_model"])
     return results
 
 
@@ -165,7 +163,8 @@ def _run_all_with_progress(project):
     conditions = (outcome or {}).get("conditions", [])
     models = [(ct.label_of(path, sheet), result["reflection_model"])
               for (path, sheet), result in zip(conditions, (outcome or {}).get("results", []))]
-    run_project.write_run_info(project, elapsed, conditions=len(conditions), condition_models=models)
+    if models:
+        run_project.write_run_info(project, elapsed, conditions=len(conditions), condition_models=models)
     return outcome
 
 

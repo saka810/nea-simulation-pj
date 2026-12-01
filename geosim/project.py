@@ -94,6 +94,7 @@ RESULT_FILES = {
     # 経路の幾何（反射面の並びと入射角）。**吸音材を変えた再計算に使う**（F-9）
     "paths": PATHS_FILE,
     # 開いた辺（自由端 / T字接合）の一覧。★形だけで決まるので条件にも受音点にも依らない
+    "grid_levels": "受音点格子音圧.csv",
     "open_edges": "開いた辺.csv",
 }
 
@@ -109,7 +110,7 @@ CLOSED_CHOICES = (CLOSED_AUTO, CLOSED_YES, CLOSED_NO)
 # **受音点に依らない**結果。受音点ごとのフォルダではなく `結果/` 直下に置く。
 #   室の吸音と理論値 … 室形状と材料だけで決まる
 #   音線軌跡         … 音源から出た音線の形。受音点をまたいで共有している（F-6）
-SHARED_RESULTS = {"source_attributes", "room", "raylog", "points", "open_edges"}
+SHARED_RESULTS = {"grid_levels", "source_attributes", "room", "raylog", "points", "open_edges"}
 
 # **音源に依らない**結果。音源が複数あっても `結果/` 直下に置く（`結果/srcM/` に入れない）。
 #   室の吸音と理論値 … 室形状と材料だけで決まる
@@ -198,6 +199,7 @@ DEFAULTS = {
     #   `auto` … 試し追跡で応答の長さまでの最大反射回数を数え、`nref_margin` を掛ける
     #   `manual` … `nref` の回数で打ち切る
     #   ★昔の project.json（この項目が無い）は `manual` として読む（`rays_mode` と同じ約束）
+    "direct_only": False,
     "nref_mode": "auto",
     "nref_margin": 1.25,
     "radius": 1.0,

@@ -7788,6 +7788,126 @@ def test_source_attributes():
         check("端数遅延の振幅と位相を解析波形で確認", np.max(np.abs(shifted-expected)) < 1e-6)
 
 
+def test_grid_and_direct():
+    """[72] 格子の内外・壁際、共有工程、直接音の物理量を通常の実行入口から確認する。"""
+    import csv
+    import io
+    import json
+    import shutil
+    import tempfile
+    from pathlib import Path
+    from contextlib import redirect_stdout
+    from unittest.mock import patch
+    import project as pj
+    import receiver_grid as grid
+    import run_project as rp
+    from run_timing import STAGES
+    from section import axis_section
+    import sound_level as sl
+
+    model, _, _ = load_test_room()
+    plane = axis_section("z", 0.4)
+    expected = [[x, y, 0.4] for y in (0.5, 1.5, 2.5) for x in (0.5, 1.5)]
+    points = grid.plane_points(model, plane, [-1, 3], [-1, 4])
+    check("閉じた箱の格子は室内の6点", np.allclose(points, expected))
+    check("壁から0.5 m未満を除外", len(grid.plane_points(
+        model, plane, [-0.25, 2.75], [0, 3])) == 3)
+    check("箱の上方は全点除外", not len(grid.plane_points(
+        model, axis_section("z", grid.HEIGHT), [0, 2], [0, 3])))
+    check("格子既定値", (grid.SPACING, grid.HEIGHT, grid.MARGIN) == (1, 1.2, 0.5))
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        shutil.copy(TEST_DXF, root / "box.dxf")
+        project = pj.Project(folder, dxf="box.dxf", rays=100, nref=2, max_time=0.05,
+                             source=[1, 1, 0.6], radius=0.3, direct_only=True, band_number=8)
+        project.save()
+        saved = (root / pj.PROJECT_FILE).read_bytes()
+        (root / grid.FILENAME).write_text(json.dumps({"height": 0.4, "x": [0, 2],
+                                                     "y": [0, 3]}), encoding="utf-8")
+        log = io.StringIO()
+        with redirect_stdout(log), patch.object(sr, "soundray_generator", side_effect=AssertionError), \
+                patch.object(lr, "loop", side_effect=AssertionError):
+            result = rp.run(project, make_figures=False)
+        items = result["results"]
+        check("直接音のみで音線を生成せず6点を計算", len(items) == 6 and all(
+            np.array_equal(r["pulses"].reflection_count, [0]) for r in items))
+        check("格子実行で設定ファイルの受音点を書き換えない", (root / pj.PROJECT_FILE).read_bytes() == saved)
+        check("格子ファイルがあれば通常の受音点を飛ばすと警告",
+              "通常の受音点は今回は計算しません" in log.getvalue())
+        # ★消さずに止められる（2026-12-02 Claude レビュー）
+        spec_path = root / grid.FILENAME
+        original_spec = spec_path.read_text(encoding="utf-8")
+        spec_path.write_text(json.dumps({"enabled": False, "height": 0.4, "x": [0, 2],
+                                         "y": [0, 3]}), encoding="utf-8")
+        check("enabled: false なら格子を使わない", grid.enabled(project) is False)
+        spec_path.write_text(json.dumps({"enabled": "no", "x": [0, 2], "y": [0, 3]}),
+                             encoding="utf-8")
+        try:
+            grid.enabled(project)
+            bad_flag = False
+        except ValueError:
+            bad_flag = True
+        check("enabled が真偽値でなければ理由を告げて止める", bad_flag)
+        spec_path.write_text(original_spec, encoding="utf-8")
+        check("enabled を省けば格子を使う", grid.enabled(project) is True)
+        first = items[0]
+        pulses = first["pulses"]
+        air = first["atmosphere"]
+        with patch.object(air, "absorption_coefficient", return_value=np.zeros(8)):
+            energy = sl.received_energy(pulses.time, pulses.energy, pulses.distance,
+                                        air, first["frequencies"])
+        d = np.linalg.norm(np.array(expected[0]) - project.source)
+        check("直接音の受音エネルギーと到来時刻", np.allclose(energy, 1 / (4 * np.pi * d**2))
+              and np.allclose(pulses.time, d / air.sound_velocity))
+        check("直接音の残響・明瞭度を理由付きで省く", first["reverberation"] is None
+              and first["clarity"] is None and "直接音のみのため出さない" in log.getvalue())
+        def info():
+            with next(root.rglob("*計算情報.csv")).open(encoding="utf-8-sig") as stream:
+                return dict(csv.reader(stream))
+        check("直接音の追跡時間は0", info()["追跡 の状態"] == "未実行" and float(info()["追跡 [s]"]) == 0)
+        with next(root.rglob("*受音点格子音圧.csv")).open(encoding="utf-8-sig") as stream:
+            header, *rows = csv.reader(stream)
+        check("座標付き周波数横並び表", len(rows) == 6 and header[-1] == "Lp_8000Hz_dB"
+              and np.allclose(np.asarray([row[1:4] for row in rows], float), expected))
+        project.direct_only = False
+        rp.clear_model_cache()
+        with redirect_stdout(log), patch.object(lr, "loop", wraps=lr.loop) as trace:
+            rp.run(project, make_figures=False)
+        measured = info()
+        check("6受音点で追跡1回・7段階の時間を記録", trace.call_count == 1 and
+              all(float(measured[stage + " [s]"]) > 0 for stage in STAGES) and
+              float(measured["追跡1音線×1反射 [s]"]) > 0)
+        with redirect_stdout(log):
+            rp.run(project, make_figures=False)
+        check("再計算の見積もりと経路再利用を記録", "秒（前回" in log.getvalue()
+              and info()["バックトレース の状態"] == "再利用")
+
+        # 最大反射0を指定した旧計算でも試し追跡を回さず、前回の残響表を取り違えない。
+        project.nref = 0
+        with redirect_stdout(log), patch.object(sr, "soundray_generator", side_effect=AssertionError):
+            legacy = rp.run(project, make_figures=False)
+        check("旧 nref=0 を案内し、前回の残響まとめを消す",
+              "direct_only を指定してください" in log.getvalue() and not list(root.rglob("*まとめ_残響時間.csv")))
+        grid.write_results(project, legacy, make_figures=True)
+        check("格子の平面図を作成", next(root.rglob("*格子音圧分布.png")).stat().st_size > 1000)
+
+        project.source = [-1, 1, 0.4]
+        project.two_sided = True
+        with redirect_stdout(log):
+            blocked = rp.run(project, make_figures=False)
+        check("壁に遮られた点は直接音なし", all(len(r["pulses"]) == 0 for r in blocked["results"])
+              and not list(root.rglob("*まとめ_音圧レベル.csv")))
+
+        (root / grid.FILENAME).write_text(json.dumps({"height": 0.4, "x": [0, 1],
+                                                      "y": [0, 2]}), encoding="utf-8")
+        project.source = [1, 1, 0.6]
+        with redirect_stdout(log):
+            rp.run(project, make_figures=False)
+        import summary
+        check("格子縮小後の再集計は今回の2点だけ", len(summary.receiver_folders(project)) == 2)
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -7821,7 +7941,7 @@ def main():
                test_auralize, test_result_viewer, test_dialog_dirs,
                test_reflection_filter_and_contribution, test_plane_matching,
                test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models,
-               test_source_attributes):
+               test_source_attributes, test_grid_and_direct):
         fn()
 
     failed = [name for name, ok in _results if not ok]

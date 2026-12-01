@@ -81,6 +81,11 @@ def receiver_folders(project):
     古い置き方（1 点目が `結果/` 直下、2 点目以降が `rec2/結果/`）も読める
     ようにしてある（作り直す前の結果をそのまま見たいことがあるため）。
     """
+    from run_timing import receiver_count
+    count = receiver_count(project, project.source_folder)
+    if count is not None:
+        return [(pj.RECEIVER_DIR % i, os.path.join(results_root(project), pj.RECEIVER_DIR % i))
+                for i in range(1, count + 1)]
     folders = []
     index = 1
     while True:
@@ -257,7 +262,7 @@ def _level_average(values):
     測定点をまたいだ代表値を出すときはこちらが正しい。
     """
     block = np.array(values, dtype=float)
-    with np.errstate(invalid="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore"):
         return 10.0 * np.log10(np.nanmean(10.0 ** (block / 10.0), axis=0))
 
 
@@ -442,11 +447,21 @@ def _read_summary(project, filename, skip):
 
 def write_all(project, verbose=True):
     """まとめ表をすべて書く。書けたファイルのパスのリストを返す。"""
-    written = [write_reverberation_summary(project, verbose=verbose),
-               write_clarity_summary(project, verbose=verbose),
-               write_level_summary(project, verbose=verbose),
-               write_sti_summary(project, verbose=verbose)]
-    return [p for p in written if p]
+    written = []
+    tables = [(REVERBERATION_FILE, write_reverberation_summary),
+              (CLARITY_FILE, write_clarity_summary),
+              (LEVEL_FILE, write_level_summary), (STI_FILE, write_sti_summary)]
+    for filename, write in tables:
+        skip = project.direct_only and filename in (REVERBERATION_FILE, CLARITY_FILE)
+        result = None if skip else write(project, verbose=verbose)
+        if result:
+            written.append(result)
+        else:
+            # 同じ条件で直接音のみ・全点遮蔽に切り替えたときに前回値を残さない。
+            path = os.path.join(results_root(project), project.prefixed(filename))
+            if os.path.isfile(path):
+                os.remove(path)
+    return written
 
 
 def main():
