@@ -88,7 +88,7 @@ class PulseList:
         """反射の幾何を持っているか（吸音率の差し替えができるか）。"""
         return len(self.walls) == len(self.time) and self.walls.size >= 0             and len(self.walls) == len(self.time)
 
-    def recompute_energy(self, mesh, band_number=None):
+    def recompute_energy(self, mesh, band_number=None, model="impedance"):
         """**吸音率だけ差し替えてエネルギーを計算し直す。**
 
         音線追跡もバックトレースもやり直さない（`energy_from_geometry`）。
@@ -100,7 +100,7 @@ class PulseList:
             raise ValueError(f"吸音率のバンド数 {absorption.shape[1]} が "
                              f"{band_number} と違います")
         self.band_number = absorption.shape[1]
-        self.energy = energy_from_geometry(self.walls, self.cos_theta, absorption)
+        self.energy = energy_from_geometry(self.walls, self.cos_theta, absorption, model=model)
         return self
 
     def sort_by_time(self):
@@ -236,7 +236,7 @@ def image_sources(soundsource_point, wall_ids, mesh):
 
 
 def backtrace_path(soundsource_point, receiver_point, wall_ids, mesh,
-                   band_number, sound_velocity=SOUND_VELOCITY, faces=None):
+                   band_number, sound_velocity=SOUND_VELOCITY, faces=None, model="impedance"):
     """経路 1 本分のバックトレース。元コード 948〜1132 行。
 
     引数:
@@ -298,7 +298,7 @@ def backtrace_path(soundsource_point, receiver_point, wall_ids, mesh,
             absorption = np.atleast_1d(mesh[hit_id].absorption_coefficient)
             for b in range(band_number):
                 energy[b] = sr.energy_decay(vray, mesh[hit_id].normal,
-                                            absorption[b], energy[b])
+                                            absorption[b], energy[b], model)
 
             # 次の区間へ（元コード 1096〜1110 行）
             last_face = hit_id
@@ -398,16 +398,16 @@ def _image_source_table(soundsource_point, walls, lengths, faces):
     return images
 
 
-def _energy_decay_batch(vray, normal, absorption, energy):
+def _energy_decay_batch(vray, normal, absorption, energy, model="impedance"):
     """`sound_ray.energy_decay` を束で。式は 1 本ずつの版とまったく同じ順序で書く。
 
     vray (A,3) / normal (A,3) / absorption (A,b) / energy (A,b) → (A,b)
     """
     coefficient = np.abs(np.einsum("ij,ij->i", vray, normal))[:, None]
-    return sr.reflection_energy(coefficient, absorption, batch_energy=energy)
+    return sr.reflection_energy(coefficient, absorption, model, batch_energy=energy)
 
 
-def energy_from_geometry(walls, cosines, absorption, energy=None):
+def energy_from_geometry(walls, cosines, absorption, energy=None, model="impedance"):
     """**反射の幾何（面と入射角）からエネルギーを計算し直す。**
 
     バックトレースで求まる経路の形（どの面に、どの角度で当たったか）は
@@ -441,12 +441,12 @@ def energy_from_geometry(walls, cosines, absorption, energy=None):
             continue
         wall = walls[active, k]
         coefficient = cosines[active, k][:, None]
-        result[active] *= sr.reflection_energy(coefficient, absorption[wall])
+        result[active] *= sr.reflection_energy(coefficient, absorption[wall], model)
     return result
 
 
 def backtrace_batch(soundsource_point, receiver_point, histories, mesh, faces,
-                    band_number, sound_velocity=SOUND_VELOCITY):
+                    band_number, sound_velocity=SOUND_VELOCITY, model="impedance"):
     """経路の束をまとめてバックトレースする。戻り値は `backtrace_path` と同じ dict のリスト。
 
     却下された経路は入らない（1 本ずつの版が None を返すのと同じ扱い）。
@@ -528,7 +528,7 @@ def backtrace_batch(soundsource_point, receiver_point, histories, mesh, faces,
         cosines[keep, k - 1] = np.abs(np.einsum("ij,ij->i", ray[keep],
                                                 faces.normal[wall]))
         energy[keep] = _energy_decay_batch(ray[keep], faces.normal[wall],
-                                           absorption[wall], energy[keep])
+                                           absorption[wall], energy[keep], model)
         last_face[keep] = wall
         origin[keep] = node[local]
         vector = images[keep, k - 1, :] - origin[keep]
@@ -559,7 +559,7 @@ def backtrace_batch(soundsource_point, receiver_point, histories, mesh, faces,
 
 def loop(soundsource_point, receiver_point, reflectionmeshid_history, mesh,
          sound_velocity=SOUND_VELOCITY, band_number=None, filename=None,
-         verbose=True, two_sided=False, progress=None, path_chunk=20000):
+         verbose=True, two_sided=False, progress=None, path_chunk=20000, model="impedance"):
     """非重複経路ループ。元コード 878 行 `do i = 1, countred`。
 
     引数:
@@ -613,7 +613,7 @@ def loop(soundsource_point, receiver_point, reflectionmeshid_history, mesh,
         records.extend(backtrace_batch(
             soundsource_point, receiver_point,
             reflectionmeshid_history[start:stop], mesh, faces,
-            band_number, sound_velocity))
+            band_number, sound_velocity, model))
         if progress is not None:
             progress(stop / total)
     rejected = total - len(records)

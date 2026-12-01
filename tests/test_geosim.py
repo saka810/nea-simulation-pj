@@ -2542,7 +2542,7 @@ def test_result_naming():
         table = [row for row in csv.reader(f) if row]
     sections = [row[0] for row in table[1:]]
     check("表の順番が 材料別 → 平均 → 室の諸元 → 理論値",
-          sections == ["材料別の吸音率"] * 2 + ["平均吸音率"] * 3
+          sections == ["材料別の吸音率"] * 2 + ["計算条件"] + ["平均吸音率"] * 3
                       + ["室の諸元"] * 3 + ["残響時間理論値"] * 3, str(sections))
     check("1 列目が区分・2 列目が項目・3 列目が面積・以降が周波数",
           table[0][:3] == ["区分", "項目", "面積_m2"]
@@ -2871,7 +2871,7 @@ def test_condition_table():
     sheet = book[ct.FIRST_SHEET]
     head = [c.value for c in sheet[1]]
     check("条件シートの見出し",
-          head == ct.HEADER, str(head))
+          head == ct.HEADER + [ct.MODEL_HEADER], str(head))
     check("★吸音率の列は載せない（ミスリードを避ける）",
           not any(str(h).replace(".", "").isdigit() for h in head if h), str(head))
     check(f"★条件表は {ct.LAYER_SLOTS} 行の枠がある",
@@ -3209,7 +3209,8 @@ def test_workbook():
     if room._charts:
         series = len(room._charts[0].series)
         check("★★空の系列は凡例に出さない",
-              series == room.max_row - 1 - len(spec),
+              series == sum(any(v is not None for v in row[3:])
+                            for row in room.iter_rows(min_row=2, values_only=True)),
               f"系列 {series} / データ行 {room.max_row - 1}")
 
     sheet = book[wb.SHEET_REVERBERATION]
@@ -3387,8 +3388,8 @@ def test_conditions_batch():
     check("★経路のキャッシュには条件名を付けない",
           os.path.basename(project.paths_cache()) == "テスト室_経路.npz",
           os.path.basename(project.paths_cache()))
-    check("音線軌跡も条件に依らない（条件ごとに作り直さない）",
-          os.path.basename(project.result_path("raylog")) == "テスト室_raylog.npz",
+    check("音線軌跡には条件名が付く（節点エネルギーを含む）",
+          os.path.basename(project.result_path("raylog")) == "テスト室_吸音追加案_raylog.npz",
           os.path.basename(project.result_path("raylog")))
     project.name = "研修室A"
     check("対象室名を書けばそちらが優先", project.room_label == "研修室A")
@@ -7531,6 +7532,129 @@ def test_local_server_origin():
         server.server_close()
 
 
+def test_reflection_models():
+    """[70] 条件シートから反射・軌跡・経路再利用・結果表まで同じ方式を使う。"""
+    import shutil
+    from contextlib import redirect_stdout
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    from openpyxl import load_workbook
+    import condition_table as ct
+    import project as pj
+    import run_project as rp
+
+    print("\n[70] 条件ごとの吸音率の与え方")
+    alpha = np.array([0.0, 0.2, 0.6, 0.999])
+    check("random は入射角によらず 1−α",
+          all(np.array_equal(sr.reflection_energy(c, alpha, "random"), 1-alpha)
+              for c in (0.0, 0.3, 1.0)))
+    check("既定の反射率は impedance とビット一致",
+          np.array_equal(sr.reflection_energy(0.43, alpha),
+                         sr.reflection_energy(0.43, alpha, "impedance")))
+    library = ab.MaterialLibrary()
+    library.add("端点", [0.3, 1.0, 1.2, 0.8, 0.9, 0.1], kind="random")
+    library.add("垂直材", [0.3]*6, kind="normal")
+    notices = io.StringIO()
+    with redirect_stdout(notices):
+        table = ct.absorption_table(library, {"壁": "端点"}, {"壁": 1.5}, model="random")
+    messages = notices.getvalue()
+    check("上限ちょうど・超過と安全率適用後の超過は材料・帯域付きで警告",
+          all(word in messages for word in ("端点", "壁", "250 Hz", "500 Hz", "1000 Hz")))
+    check("乱入射上限は Eyring の対数を有限に保つ",
+          np.all(table["壁"][1:5] == ab.RANDOM_LIMIT) and np.all(np.isfinite(np.log1p(-table["壁"]))))
+    check("垂直入射材は Paris の順変換で統計入射へ",
+          np.allclose(table["垂直材"], ab.normal_to_random(0.3)))
+
+    with TemporaryDirectory() as folder:
+        shutil.copy(TEST_DXF, Path(folder) / "試験室.dxf")
+        project = pj.Project(folder, dxf="試験室.dxf", band_number=6, rays=400,
+                             nref=3, radius=0.3, max_time=0.12, volume=6)
+        model = rd.read_model(project.dxf_path, band_number=6, verbose=False)
+        library = ab.MaterialLibrary()
+        library.add("試験材", [0.6]*6, kind="random")
+        library.add_alias("11", "試験材")
+        path = ct.create(project, model, library, verbose=False)
+        book = load_workbook(path)
+        sheet = book[ct.FIRST_SHEET]
+        columns = {c.value: c.column for c in sheet[1]}
+        for row in range(2, sheet.max_row + 1):
+            if sheet.cell(row, columns[ct.COLUMN_LAYER]).value:
+                sheet.cell(row, columns[ct.COLUMN_NUMBER]).value = 11
+                sheet.cell(row, columns[ct.COLUMN_FACTOR]).value = 0.5
+        random_sheet = book.copy_worksheet(sheet)
+        random_sheet.title = "乱入射"
+        random_sheet.cell(2, columns[ct.MODEL_HEADER]).value = "random"
+        sheet.delete_cols(columns[ct.MODEL_HEADER])   # 従来の条件表の体裁
+        sheet.column_dimensions["B"].width = 37
+        book.save(path)
+        book.close()
+        check("旧条件シートの既定は impedance", ct.reflection_model(project) == "impedance")
+        with redirect_stdout(io.StringIO()):
+            batch = rp.run_conditions(project, [(path, ct.FIRST_SHEET), (path, "乱入射")],
+                                      verbose=False, make_figures=False)
+        default, reused = batch["results"]
+        check("同じ材料で方式だけ異なる 2 条件を一括計算",
+              [default["reflection_model"], reused["reflection_model"]] == ["impedance", "random"])
+        project.condition_sheet = "乱入射"
+        comparison = Path(batch["comparison"]).read_text(encoding="utf-8-sig")
+        check("比較表に実際に計算した両条件の方式が残る",
+              f"{ct.FIRST_SHEET},吸音率の与え方,impedance" in comparison and
+              "乱入射,吸音率の与え方,random" in comparison)
+        with np.load(project.result_path("raylog")) as log:
+            depth = np.concatenate([np.arange(n) for n in np.diff(log["node_offsets"])])
+            check("別条件から再利用した軌跡は節点エネルギーも当て直す",
+                  depth.max() > 0 and np.allclose(log["energies"], 0.7**depth[:, None]))
+        # 既定方式に落ちる呼び出しが 1 回でもあれば失敗。経路再利用と新規追跡の双方を通す。
+        original = sr.reflection_energy
+        def random_only(cosine, alpha, model="impedance", **kwargs):
+            assert model == "random", "random の伝達漏れ"
+            return original(cosine, alpha, model, **kwargs)
+        with patch.object(sr, "reflection_energy", random_only), redirect_stdout(io.StringIO()):
+            with patch.object(lr, "loop", side_effect=AssertionError("経路を再追跡")):
+                cached = rp.run(project, verbose=False, make_figures=False)
+            fresh = rp.run(project, reuse_paths=False, verbose=False, make_figures=False)
+            src, rec = model.source_points[0], model.receiver_points[0]
+            histories, recorder = rp._trace_once(project, [rec, rec], verbose=False)
+            reflected = next(h for h in histories[0] if len(h) == 1)
+            single = ln.backtrace_path(src, rec, reflected, fresh["model"].mesh, 6, model="random")
+        check("共有追跡のレコーダと単経路の参照実装にも方式が届く",
+              recorder.model == "random" and np.allclose(single["energy"], 0.7))
+        pulses = fresh["pulses"]
+        check("新規追跡・キャッシュ再利用で反射ごとに 0.7 倍",
+              pulses.reflection_count.max() > 0 and
+              all(np.allclose(r["pulses"].energy, 0.7**pulses.reflection_count[:, None])
+                  for r in (fresh, cached, reused)))
+        check("統計式には安全率適用後の乱入射値を直接渡す",
+              np.allclose(fresh["statistical"]["mean_absorption"], 0.3))
+        with np.load(project.result_path("raylog")) as log:
+            depth = np.concatenate([np.arange(n) for n in np.diff(log["node_offsets"])])
+            check("軌跡の節点も反射ごとに 0.7 倍",
+                  str(log["reflection_model"]) == "random" and np.allclose(log["energies"], 0.7**depth[:, None]))
+        room = Path(project.result_path("room")).read_text(encoding="utf-8-sig")
+        info = Path(project.result_path("room")).with_name(project.prefixed(rp.RUN_INFO_FILE))
+        check("結果表の追跡用吸音率と計算情報に方式を明記",
+              "乱入射・追跡用" in room and "吸音率の与え方,random" in room and
+              "吸音率の与え方,random" in info.read_text(encoding="utf-8-sig"))
+        book = load_workbook(path)
+        sheet = book[ct.FIRST_SHEET]
+        check("既存表の更新は材料番号と利用者の列幅を維持",
+              ct.MODEL_HEADER in [c.value for c in sheet[1]] and
+              sheet.cell(2, columns[ct.COLUMN_NUMBER]).value == 11 and sheet.column_dimensions["B"].width == 37)
+        book["乱入射"].cell(2, columns[ct.MODEL_HEADER]).value = None
+        book.save(path)
+        check("方式が空欄なら impedance", ct.reflection_model(project) == "impedance")
+        book["乱入射"].cell(2, columns[ct.MODEL_HEADER]).value = "randm"
+        book.save(path)
+        try:
+            ct.reflection_model(project)
+        except ValueError as error:
+            check("方式の誤記はシート名と入力値を示す", "乱入射" in str(error) and "randm" in str(error))
+        else:
+            check("方式の誤記はシート名と入力値を示す", False)
+        book.close()
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -7563,7 +7687,7 @@ def main():
                test_reports_19_to_22, test_html_viewer_patches,
                test_auralize, test_result_viewer, test_dialog_dirs,
                test_reflection_filter_and_contribution, test_plane_matching,
-               test_ray_count, test_reflection_limit, test_local_server_origin):
+               test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models):
         fn()
 
     failed = [name for name, ok in _results if not ok]

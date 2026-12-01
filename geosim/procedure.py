@@ -19,6 +19,8 @@ GUI（`app.py` → `run_project.py`）もコマンドラインもここを通る
 """
 
 
+import os
+
 import numpy as np
 import read_dxffile as rd
 import sound_ray as sr
@@ -29,7 +31,7 @@ import impulse as ir
 import reverberation as rv
 import absorption as ab
 from atmosphere import Atmosphere
-from ray_recorder import RayRecorder
+from ray_recorder import RayRecorder, reweight_log
 
 
 ###
@@ -67,7 +69,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             level_method="both", source_placement=None, source_on_surface=True,
             source_surface_tolerance=0.0, source_direction=None,
             closed_expected=None,
-            progress=None):
+            progress=None, reflection_model="impedance", previous_raylog=None):
     """
     閉じた室でも、一面だけの壁のような**開いた形状**でも計算できる
     （当たる壁がなくなった音線はそこで打ち切られる）。
@@ -92,7 +94,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         None ならレイヤ全部が既定値になり警告が出る。data/absorption_sample.csv を参照。
     absorption_kind : 'normal' | 'random' | None
         CSV の吸音率が**垂直入射**か**残響室法（乱入射）**か。
-        残響室法なら Paris の式で垂直入射に変換してから使う。
+        impedance の残響室法材と random の垂直入射材は Paris の式で方式に合わせる。
         None ならファイル冒頭の `# kind:` 宣言を見る。それも無ければ垂直入射として扱い警告する。
         ★取り違えると吸音を大きく誤るので、出典を確認して明示すること。
     layer_assignment : absorption.LayerAssignment | dict | None
@@ -114,7 +116,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         書くためだけに使う（計算には効かない）。`run_project` が
         `condition_table.absorption_stages()` で作って渡す（不具合報告 ㉑）
     absorption_table : dict | None
-        ★**出来あいの吸音率テーブル**（{レイヤ名またはキー: 垂直入射吸音率}）。
+        ★**出来あいの吸音率テーブル**（{レイヤ名またはキー: 選択した方式の計算用吸音率}）。
         渡すと `material_library` から組み立て直さずにそのまま使う。
         `run_project` は条件表の**安全率**を掛けた表をここに渡す
         （2026-09-20。不具合報告 ⑱。渡さないと安全率が効かない）
@@ -218,13 +220,15 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     # ★帯域の**幅**（オクターブ / 1/3 オクターブ）と**下端**で決める（2026-08-26）
     frequencies = ab.frequency_bands(band_number, band_width, band_start)
 
+    if reflection_model not in ("impedance", "random"):
+        raise ValueError(f"未対応の反射方式 {reflection_model!r}")
     if atmosphere is None:
         atmosphere = Atmosphere()
     sound_velocity = atmosphere.sound_velocity
     print(f"[procedure] {atmosphere.summary()}")
 
     # 吸音率テーブルを作る。
-    # ・残響室法の値なら Paris の式で垂直入射に変換してから渡す
+    # ・選んだ反射方式と測定法が異なるときは Paris の式でそろえる
     # ・レイヤ → 材料の対応は layer_assignment で差し替えられる（CAD を触らずに済む）
     #
     # ★★**出来あいの表を渡されたらそれを使う**（2026-09-20。不具合報告 ⑱）。
@@ -239,7 +243,14 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         print(f"[procedure] {material_library.summary()}")
     if absorption_table is None and material_library is not None:
         absorption_table = material_library.absorption_table(layer_assignment,
-                                                             band_number=band_number)
+                                                             band_number=band_number, model=reflection_model,
+                                                             frequencies=frequencies)
+
+    if reflection_model == "random" and absorption_table is not None:
+        # 外部から出来あいの表を渡す入口にも同じ上限を適用する。
+        absorption_table = {key: ab.limit_random(np.broadcast_to(value, frequencies.shape),
+                                                  key, frequencies)
+                            for key, value in absorption_table.items()}
 
     # 室形状・吸音率・音源・受音点をまとめて DXF から読む
     # 元コード132〜283行目に対応
@@ -305,10 +316,12 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             print(f"[統計残響] 容積は指定値 {volume:.2f} m3 を使います"
                   f"（DXF からの自動算出はしません）")
             statistical_result = rv.statistical_reverberation(
-                mesh, volume, frequencies=frequencies, atmosphere=atmosphere)
+                mesh, volume, frequencies=frequencies, atmosphere=atmosphere,
+                convert_to_random=reflection_model == "impedance")
         else:
             statistical_result = rv.statistical_reverberation_from_model(
-                model, frequencies=frequencies, atmosphere=atmosphere)
+                model, frequencies=frequencies, atmosphere=atmosphere,
+                convert_to_random=reflection_model == "impedance")
         if statistical_result is not None and room_filename is not None:
             # **1 枚にまとめて書く**（材料別の吸音率 → 平均吸音率 → 理論値）。
             # 以前は rt_statistical.csv と surface.csv に分けていた
@@ -320,7 +333,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                 normal.setdefault(face.material,
                                   np.asarray(face.absorption_coefficient, dtype=float))
             pj.write_room_csv(room_filename, statistical_result, frequencies,
-                              normal=normal, stages=absorption_stages)
+                              normal=normal, stages=absorption_stages, model=reflection_model)
             print(f"[統計残響] 材料別の吸音率・平均吸音率・理論値: {room_filename}")
 
     # ★吸音材だけ変えた計算は、保存した経路から再開できる（F-9）。
@@ -338,7 +351,17 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                               sphere_radius, two_sided)
     if reuse_paths and paths_filename is not None and traced_history is None:
         reused = pc.reuse(paths_filename, mesh, mark, len(frequencies),
-                          sound_velocity)
+                          sound_velocity, model=reflection_model)
+
+    if reused is not None and raylog_filename:
+        # 経路と同じ追跡で記録した軌跡を選ぶ。従来の経路には名前が無いので旧名も探す。
+        source = (os.path.join(os.path.dirname(raylog_filename), reused.raylog_name)
+                  if reused.raylog_name else previous_raylog or raylog_filename)
+        if os.path.isfile(source):
+            reweight_log(source, raylog_filename, mesh, reflection_model, sound_velocity)
+        else:
+            print(f"[経路] 記録元の音線軌跡が見つからないため追跡します: {source}")
+            reused = None
 
     if reused is not None:
         report("保存した経路から再開")
@@ -363,7 +386,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         if raylog_filename is not None:
             recorder = RayRecorder(total_rays=soundray_number, max_rays=raylog_max_rays,
                                    sound_velocity=sound_velocity,
-                                   band_number=len(frequencies))
+                                   band_number=len(frequencies), model=reflection_model)
 
         # 音線ループで反射面のIDを履歴として記録します
         # 元コード524行目に対応
@@ -398,12 +421,12 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         # 吸音率は Mesh が面ごとに持っているので、ここで別途渡す必要はない。
         pulses = ln.loop(soundsource_point, receiver_point, reflection_history, mesh,
                          sound_velocity=sound_velocity, band_number=len(frequencies),
-                         filename=pulse_filename, two_sided=two_sided,
+                         filename=pulse_filename, two_sided=two_sided, model=reflection_model,
                          progress=lambda f: report("バックトレース", f))
 
         # ★経路の幾何を保存する。**吸音材だけ変えた次の計算はここから再開できる**（F-9）
         if paths_filename is not None and len(pulses):
-            pc.save(paths_filename, pulses, mark)
+            pc.save(paths_filename, pulses, mark, raylog=raylog_filename)
 
     # ★★**面の上に置いた音源は半球ぶんのパワーを出す**（2026-08-24）。
     #   パルスの大きさは虚音源の理屈（1/(4πd²)）で解いているので、音線の本数や
@@ -556,7 +579,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                   + "".join("       ---" if np.isnan(v) else f"{v:10.3f}"
                             for v in values))
 
-    return {"model": model, "pulses": pulses, "impulse": impulse,
+    return {"reflection_model": reflection_model, "model": model, "pulses": pulses, "impulse": impulse,
             "reverberation": reverberation, "statistical": statistical_result,
             "clarity": clarity_result, "level": level_result, "sti": sti_result,
             "frequencies": frequencies,

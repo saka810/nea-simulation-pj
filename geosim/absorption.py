@@ -421,6 +421,23 @@ def normal_to_random(alpha_normal):
 # 材料
 # ------------------------------------------------------------------------------
 
+# Eyring の log(1-平均吸音率) が有限になり、面積加重の丸め誤差でも 1 に戻らない上限。
+RANDOM_LIMIT = 0.999999
+
+
+def limit_random(values, material, frequencies, warn=True):
+    values = np.asarray(values, dtype=float)
+    if not np.all(np.isfinite(values) & (values >= 0)):
+        raise ValueError(f"材料 {material!r} の吸音率に負または有限でない値があります")
+    mask = values >= 1
+    if np.any(mask):
+        if warn:
+            bands = "、".join(f"{f:g} Hz ({a:g})" for f, a in zip(frequencies[mask], values[mask]))
+            print(f"[吸音率] 警告: 材料 {material!r} の {bands} を {RANDOM_LIMIT} に丸めます")
+        return np.where(mask, RANDOM_LIMIT, values)
+    return values
+
+
 class Material:
     """吸音材 1 種類ぶんのデータ。
 
@@ -456,6 +473,13 @@ class Material:
                     f"1 を超える値があります。残響室法（kind='random'）ではありませんか？")
             return self.coefficients.copy()
         return random_to_normal(self.coefficients, warn=warn, label=self.name)
+
+    def random_incidence(self):
+        """乱入射にそろえた上限処理前の値。剛面は Paris の極限値 0 を使う。"""
+        if self.kind == KIND_RANDOM:
+            return self.coefficients
+        normal = self.normal_incidence()
+        return np.where(normal == 0, 0.0, normal_to_random(normal))
 
     def resample(self, band_number):
         """バンド数を合わせる（TODO E-14。2026-08-15 に対数軸の補間へ変更）。
@@ -704,11 +728,12 @@ class MaterialLibrary:
         return library
 
     # ---- 計算側へ渡す ----
-    def absorption_table(self, assignment=None, band_number=None, warn=True):
+    def absorption_table(self, assignment=None, band_number=None, warn=True,
+                         model="impedance", frequencies=None):
         """`read_dxffile.read_model(absorption_table=...)` に渡す辞書を作る。
 
         戻り値は {レイヤ名またはキー: ndarray(band_number,)}。
-        **値は必ず垂直入射吸音率に変換済み**なので、下流は種類を気にしなくてよい。
+        値は方式に合わせて impedance は垂直入射、random は乱入射にそろえる。
 
         assignment : LayerAssignment | dict | None
             レイヤ名 → 材料名の対応。None なら「レイヤ名 = 材料名」とみなす
@@ -725,11 +750,18 @@ class MaterialLibrary:
                   f"{'両端を複製して伸ばします' if min(resampled) < band_number else '端を切り詰めます'}"
                   f"（8 バンドなら 63 Hz と 8 kHz が端の値のコピーになります）")
 
+        if model not in ("random", "impedance"):
+            raise ValueError(f"未対応の反射方式 {model!r}")
+        if frequencies is None:
+            frequencies = octave_bands(band_number)
         table = {}
         for name, material in self.materials.items():
-            values = Material(name, material.resample(band_number),
-                              material.kind, material.note).normal_incidence(warn=warn)
-            table[name] = values
+            sampled = Material(name, material.resample(band_number), material.kind, material.note)
+            if model == "impedance":
+                table[name] = sampled.normal_incidence(warn=warn)
+            else:
+                values = sampled.random_incidence()
+                table[name] = limit_random(values, name, np.asarray(frequencies), warn)
         for alias, target in self.aliases.items():
             if target in table:
                 table[alias] = table[target]

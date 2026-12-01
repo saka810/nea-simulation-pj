@@ -159,7 +159,7 @@ def _order_hint(key, saved, points):
     return ""
 
 
-def save(filename, pulses, mark, verbose=True):
+def save(filename, pulses, mark, verbose=True, raylog=None):
     """経路の幾何を npz に保存する。エネルギーは**入れない**（吸音に依るので）。"""
     if not len(pulses) or not len(pulses.walls):
         return None
@@ -172,6 +172,8 @@ def save(filename, pulses, mark, verbose=True):
         "walls": np.asarray(pulses.walls, dtype=np.int32),
         "cos_theta": np.asarray(pulses.cos_theta, dtype=np.float64),
     }
+    if raylog:
+        payload["raylog"] = os.path.basename(raylog)
     for key in FINGERPRINT_KEYS:
         payload[f"fp_{key}"] = np.asarray(mark[key])
     np.savez_compressed(filename, **payload)
@@ -227,6 +229,7 @@ def load(filename, mark=None, sound_velocity=None, verbose=True, points=None):
     pulses.direction = data["direction"].astype(float)
     pulses.walls = data["walls"].astype(np.int32)
     pulses.cos_theta = data["cos_theta"].astype(float)
+    pulses.raylog_name = os.path.basename(str(data.get("raylog", "")))
     pulses.time = pulses.distance / (sound_velocity or ln.SOUND_VELOCITY)
     pulses.energy = np.zeros((len(pulses.distance), 0))
     if verbose:
@@ -234,7 +237,7 @@ def load(filename, mark=None, sound_velocity=None, verbose=True, points=None):
     return pulses
 
 
-def reuse(filename, mesh, mark, band_number, sound_velocity, verbose=True):
+def reuse(filename, mesh, mark, band_number, sound_velocity, verbose=True, model="impedance"):
     """経路を読み、**吸音率だけ差し替えてエネルギーを作り直した** PulseList を返す。
 
     使えなければ None（呼び側は従来どおり音線追跡から回す）。
@@ -242,7 +245,7 @@ def reuse(filename, mesh, mark, band_number, sound_velocity, verbose=True):
     pulses = load(filename, mark, sound_velocity, verbose=verbose)
     if pulses is None:
         return None
-    pulses.recompute_energy(mesh, band_number=band_number)
+    pulses.recompute_energy(mesh, band_number=band_number, model=model)
     pulses.sort_by_time()
     if verbose:
         print(f"[経路] 吸音率を当てて作り直しました: {pulses.summary()}")

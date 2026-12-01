@@ -734,6 +734,8 @@ class SetupWindow:
             raise ValueError(problem)
         self.project.save()
 
+        import absorption as ab
+        import condition_table as ct
         import reverberation as rv
         import run_project
 
@@ -752,7 +754,9 @@ class SetupWindow:
         if volume:
             statistical = rv.statistical_reverberation(
                 model.mesh, abs(volume), atmosphere=self._atmosphere(),
-                verbose=False)
+                frequencies=ab.frequency_bands(self.project.band_number, self.project.band_width,
+                                               self.project.band_start),
+                convert_to_random=ct.reflection_model(self.project) == "impedance", verbose=False)
         return {"volume": volume, "area": area, "note": note,
                 "model": model, "statistical": statistical}
 

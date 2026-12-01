@@ -21,7 +21,7 @@
 材料名の列は `VLOOKUP` で吸音率シートを引く**参考**で、読むときは見ない。
 
 **安全率**は「吸音率を見過ぎないように間引く」ための係数（例 0.8）。
-残響室法の値は上限処理・垂直入射への換算を済ませてから安全率を掛ける。未入力は 1.0。
+方式に合わせて吸音率の種類と上限をそろえてから安全率を掛ける。未入力は 1.0。
 
 ### ★吸音率は条件シートに載せない
 
@@ -115,6 +115,7 @@ COLUMN_SECTION = "区分"
 COLUMN_LAYER = "レイヤー名"
 COLUMN_NUMBER = "材料番号"
 COLUMN_FACTOR = "安全率"
+MODEL_HEADER = "吸音率の与え方"
 COLUMN_NAME = "材料名（参考）"
 COLUMN_COUNT = "面数"
 # ★**計算が 1 枚として扱う数**（同一平面パッチ）。`COLUMN_COUNT` は三角形に
@@ -329,6 +330,35 @@ def read(file_name, sheet=None):
     return assignment, records
 
 
+def reflection_model(project):
+    """条件シートの見出し直下（2 行目）にある、シート全体の設定。"""
+    frozen = getattr(project, "_reflection_model", None)
+    if frozen is not None:
+        return frozen
+    file_name = path(project)
+    if not is_book(file_name) or not os.path.isfile(file_name):
+        return "impedance"
+    from openpyxl import load_workbook
+    book = load_workbook(file_name, read_only=True)
+    try:
+        name = project.condition_sheet or next((n for n in book.sheetnames
+                                                if n not in RESERVED_SHEETS), None)
+        if name not in book.sheetnames:
+            return "impedance"
+        rows = book[name].iter_rows(max_row=2, values_only=True)
+        header = next(rows, ())
+        if MODEL_HEADER not in header:
+            return "impedance"
+        values = next(rows, (None,) * len(header))
+        raw = values[header.index(MODEL_HEADER)]
+        value = "" if raw is None else str(raw).strip()
+        if value and value not in ("impedance", "random"):
+            raise ValueError(f"条件『{name}』の{MODEL_HEADER} {value!r} は impedance または random を指定してください")
+        return value or "impedance"
+    finally:
+        book.close()
+
+
 def safety_factors(file_name, sheet=None):
     """{レイヤー名: 安全率} を読む。**未入力・1.0・読めない値は入れない**。
 
@@ -491,10 +521,10 @@ def library_from_book(file_name, kind=None, verbose=True):
 
 
 def absorption_table(library, assignment, factors=None, band_number=None,
-                     warn=True):
-    """上限処理・Paris 換算済みの垂直入射吸音率に、レイヤ別の安全率を掛ける。"""
+                     warn=True, model="impedance", frequencies=None):
+    """各方式の計算用吸音率に、レイヤ別の安全率を掛ける。"""
     table = library.absorption_table(assignment, band_number=band_number,
-                                     warn=warn)
+                                     warn=warn, model=model, frequencies=frequencies)
     if not factors:
         return table
     scaled = {}
@@ -506,7 +536,13 @@ def absorption_table(library, assignment, factors=None, band_number=None,
             continue
         # 元表を参照する全レイヤを計算してから更新し、別名や共有材料への二重適用を防ぐ。
         values = table.get(layer, table[key]) * factor
-        if not np.isfinite(factor) or factor <= 0 or not np.all(np.isfinite(values) & (values <= 1)):
+        if not np.isfinite(factor) or factor <= 0:
+            raise ValueError(f"レイヤ {layer!r} の安全率 {factor} は有限の正数で指定してください")
+        if model == "random":
+            bands = ab.octave_bands(len(values)) if frequencies is None else frequencies
+            values = ab.limit_random(values, f"{library.get(key).name}（{layer}、安全率適用後）",
+                                     np.asarray(bands), warn)
+        elif not np.all(np.isfinite(values) & (values <= 1)):
             raise ValueError(f"レイヤ {layer!r} の安全率 {factor} を適用できません。"
                              "安全率は有限の正数で、適用後の垂直入射吸音率は 1 以下が必要です")
         scaled[layer] = values
@@ -515,10 +551,10 @@ def absorption_table(library, assignment, factors=None, band_number=None,
 
 
 def absorption_stages(library, assignment, factors=None, band_number=None,
-                      layers=()):
+                      layers=(), model="impedance"):
     """結果内訳用のカタログ値、安全率、換算前に上限を超えた帯域を返す。
 
-    最終的な垂直入射吸音率は計算に使ったモデルの面から別途出力する。
+    最終的な計算用吸音率は計算に使ったモデルの面から別途出力する。
     """
     factors = factors or {}
     stages = {}
@@ -531,10 +567,16 @@ def absorption_stages(library, assignment, factors=None, band_number=None,
         catalog = np.asarray(material.resample(bands), dtype=float)
         factor = factors.get(layer)
         clipped = (material.kind != ab.KIND_NORMAL) & (catalog > ab.STATISTICAL_MAX)
+        before_clip = catalog
+        if model == "random":
+            raw = ab.Material(material.name, catalog, material.kind).random_incidence()
+            scaled = np.where(raw >= 1, ab.RANDOM_LIMIT, raw) * (factor or 1.0)
+            clipped = (raw >= 1) | (scaled >= 1)
+            before_clip = np.where(scaled >= 1, scaled, raw)
         stages[layer] = {"material": material.name, "kind": material.kind,
                          "catalog": catalog,
                          "factor": float(factor) if factor else None,
-                         "clipped": clipped}
+                         "clipped": clipped, "before_clip": before_clip}
     return stages
 
 
@@ -832,17 +874,35 @@ def _build_condition_sheet(book, name, project, model, library, assignment=None)
         _prepare_row(sheet, row, columns)
 
     _decorate(sheet, [7, 14, 34, 12, 10, 34, 8, 14, 12])
+    _ensure_model_field(sheet)
     return sheet
+
+
+def _ensure_model_field(sheet):
+    from openpyxl.worksheet.datavalidation import DataValidation
+    column = next((c.column for c in sheet[1] if c.value == MODEL_HEADER), None)
+    if column is None:
+        column = sheet.max_column + 1
+        sheet.cell(1, column, MODEL_HEADER)
+        sheet.cell(2, column, "impedance")
+        sheet.column_dimensions[_letter(column)].width = 22
+    cell = sheet.cell(2, column)
+    if any(cell.coordinate in validation for validation in sheet.data_validations.dataValidation):
+        return
+    choices = DataValidation(type="list", formula1='"impedance,random"', allow_blank=True)
+    sheet.add_data_validation(choices)
+    choices.add(cell)
 
 
 def _describe_factor(sheet, columns):
     """安全率の見出しに説明を付ける。利用者の既存コメントは残す。"""
     from openpyxl.comments import Comment
     header = sheet.cell(1, columns[COLUMN_FACTOR] + 1)
-    if header.comment is None:
+    if header.comment is None or (header.comment.author == "NEA GeoSim" and
+                                  header.comment.text.startswith("残響室法は上限処理後に垂直入射へ換算し")):
         header.comment = Comment(
-            "残響室法は上限処理後に垂直入射へ換算し、安全率を掛けます。"
-            "垂直入射はそのまま安全率を掛けます。空欄は 1.0 です。", "NEA GeoSim")
+            "方式に合わせた吸音率（impedance は垂直入射、random は乱入射）に"
+            "安全率を掛けます。空欄は 1.0 です。", "NEA GeoSim")
 
 
 def _prepare_row(sheet, row, columns):
@@ -960,6 +1020,7 @@ def _update_book(file_name, project, model, library, verbose=True):
                 print(f"[条件表] シート『{name}』は見出しが読めないので触りません")
             continue
         columns = _ensure_columns(sheet, columns)
+        _ensure_model_field(sheet)
         _describe_factor(sheet, columns)
         _refresh_sheet(sheet, columns, layer_counts, layer_patches, layer_areas,
                        faces, library, project, model)

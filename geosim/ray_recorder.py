@@ -11,6 +11,9 @@
 """
 
 
+import os
+import tempfile
+
 import numpy as np
 
 import sound_ray as sr
@@ -34,6 +37,35 @@ import sound_ray as sr
 
 SOUND_VELOCITY_DEFAULT = 343.0
 MAX_RAYS_DEFAULT = 2000
+
+
+def reweight_log(source, destination, mesh, model, sound_velocity):
+    """各音線の記録済み交点を使い、現在の条件で節点エネルギーだけを作り直す。"""
+    with np.load(source, allow_pickle=False) as archive:
+        data = dict(archive)
+    alpha = np.array([face.absorption_coefficient for face in mesh])
+    normals = np.array([face.normal for face in mesh])
+    energies = np.ones((len(data["nodes"]), alpha.shape[1]))
+    for i, (start, stop) in enumerate(zip(data["node_offsets"], data["node_offsets"][1:])):
+        if stop - start <= 1:
+            continue
+        walls = data["mesh_ids"][data["mesh_offsets"][i]:data["mesh_offsets"][i + 1]]
+        segments = np.diff(data["nodes"][start:stop], axis=0)
+        lengths = np.linalg.norm(segments, axis=1)
+        cosine = np.abs(np.einsum("ij,ij->i", segments, normals[walls])) / lengths
+        ratios = sr.reflection_energy(cosine[:, None], alpha[walls], model)
+        energies[start + 1:stop] = np.cumprod(ratios, axis=0)
+    data.update(energies=energies, reflection_model=np.array(model), sound_velocity=sound_velocity)
+    # 同じ条件の再実行でも、書き込み途中に元の軌跡を壊さない。
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(destination)),
+                                     suffix=".npz", delete=False) as temp:
+        name = temp.name
+    try:
+        np.savez_compressed(name, **data)
+        os.replace(name, destination)
+    finally:
+        if os.path.exists(name):
+            os.remove(name)
 
 
 class RayTrajectory:
@@ -107,7 +139,7 @@ class RayRecorder:
 
     def __init__(self, total_rays, max_rays=MAX_RAYS_DEFAULT,
                  sound_velocity=SOUND_VELOCITY_DEFAULT,
-                 band_number=8, record_energy=True):
+                 band_number=8, record_energy=True, model="impedance"):
         """
         total_rays     : 飛ばす音線の総数
         max_rays       : 記録する音線の本数の上限。None なら全記録
@@ -120,6 +152,7 @@ class RayRecorder:
         self.sound_velocity = float(sound_velocity)
         self.band_number = int(band_number)
         self.record_energy = bool(record_energy)
+        self.model = model
 
         # 等間隔ストライドで間引く。max_rays=None なら全記録（stride=1）
         if max_rays is None or max_rays <= 0 or self.total_rays <= max_rays:
@@ -175,7 +208,7 @@ class RayRecorder:
                 traj.energies.append(np.array(traj.energies[-1], dtype=float))
             else:
                 decayed = sr.energy_decay(incident_ray, mesh_object.normal,
-                                          absorption, traj.energies[-1])
+                                          absorption, traj.energies[-1], self.model)
                 traj.energies.append(np.broadcast_to(
                     np.asarray(decayed, dtype=float), (self.band_number,)).copy())
 
@@ -240,6 +273,7 @@ class RayRecorder:
             "total_rays": np.array(self.total_rays),
             "stride": np.array(self.stride),
             "sound_velocity": np.array(self.sound_velocity),
+            "reflection_model": np.array(self.model),
         }
         if self.trajectories[0].energies is not None:
             payload["energies"] = np.concatenate([t.energies for t in self.trajectories])

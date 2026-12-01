@@ -79,7 +79,7 @@ def _visualise(project, results=None):
         project = sx.default_shelf(project)
     except Exception as error:
         print(f"[app] 音源の棚を選べませんでした（{type(error).__name__}: {error}）")
-    raylog = project.result_path("raylog")     # 受音点に依らないので `結果/` 直下
+    raylog = project.existing_result_path("raylog")     # 受音点に依らないので `結果/` 直下
     if not os.path.exists(raylog):
         print("[app] 音線軌跡が無いので可視化は開きません（先に計算してください）")
         return
@@ -147,7 +147,7 @@ def _run_with_progress(project):
                   f"受音球 {project.radius} m"),
         log_path=run_project.log_path(project))
     # かかった時間を結果に残す（`結果一式.xlsx` の「概要」に出る）
-    run_project.write_run_info(project, elapsed)
+    run_project.write_run_info(project, elapsed, reflection_model=results["reflection_model"])
     return results
 
 
@@ -161,8 +161,11 @@ def _run_all_with_progress(project):
         lambda progress: run_project.run_conditions(project, progress=progress),
         subtitle="材料条件表を順に当てます（2 件目以降は経路を使い回すので速い）",
         log_path=run_project.log_path(project))
-    run_project.write_run_info(project, elapsed,
-                              conditions=len((outcome or {}).get("conditions") or []))
+    import condition_table as ct
+    conditions = (outcome or {}).get("conditions", [])
+    models = [(ct.label_of(path, sheet), result["reflection_model"])
+              for (path, sheet), result in zip(conditions, (outcome or {}).get("results", []))]
+    run_project.write_run_info(project, elapsed, conditions=len(conditions), condition_models=models)
     return outcome
 
 

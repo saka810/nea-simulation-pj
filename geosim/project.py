@@ -120,9 +120,9 @@ SOURCE_SHARED_RESULTS = {"room", "points", "open_edges"}
 
 # **条件（吸音材）に依らない**結果。ファイル名に条件名を付けず、対象室名だけにする。
 #   経路の幾何 … 吸音に依らない（それを使い回すのがこの仕組みの目的）
-#   音線軌跡   … 形は吸音に依らない（色分けに使うエネルギーだけ条件に依る）
+#   音線軌跡は節点エネルギーを含むので条件別に保存する。
 # 測定点の一覧は吸音材に依らない（配置だけ）ので条件名を付けない
-ROOM_SCOPED_RESULTS = {"paths", "raylog", "points", "open_edges"}
+ROOM_SCOPED_RESULTS = {"paths", "points", "open_edges"}
 
 # `clear_results()` で**消さない**結果。作り直すのが高くつき、
 # かつ中身が古いかどうかを自分で判定できるもの（経路は指紋を突き合わせる）
@@ -946,9 +946,12 @@ ROOM_SECTION_STATISTICAL = "残響時間理論値"
 ROOM_SECTION_CATALOG = "材料別の吸音率（カタログ値）"
 ROOM_SECTION_FACTOR = "安全率"
 ROOM_SECTION_NORMAL = "材料別の吸音率（垂直入射）"
+ROOM_SECTION_RANDOM = "材料別の吸音率（乱入射・追跡用）"
+ROOM_SECTION_MODEL = "計算条件"
 ROOM_SECTION_CLIPPED = "上限に丸めた帯域"
 ROOM_SECTIONS = (ROOM_SECTION_MATERIALS, ROOM_SECTION_CATALOG,
-                 ROOM_SECTION_FACTOR, ROOM_SECTION_NORMAL, ROOM_SECTION_CLIPPED,
+                 ROOM_SECTION_FACTOR, ROOM_SECTION_NORMAL, ROOM_SECTION_RANDOM, ROOM_SECTION_CLIPPED,
+                 ROOM_SECTION_MODEL,
                  ROOM_SECTION_MEAN, ROOM_SECTION_SPEC, ROOM_SECTION_STATISTICAL)
 
 # 「平均吸音率」の区分に入れる行。**平均吸音率だけでなく等価吸音面積も入れる**。
@@ -972,7 +975,7 @@ ROOM_SPEC_ROWS = (("容積_m3", "volume"),
 
 
 def write_room_csv(filename, statistical, frequencies=None, normal=None,
-                   stages=None):
+                   stages=None, model="impedance"):
     """室の吸音と残響時間理論値を**1 つの CSV**にする。
 
     元は `rt_statistical.csv`（統計残響式）と `surface.csv`（材料別の面積・吸音率）
@@ -996,7 +999,7 @@ def write_room_csv(filename, statistical, frequencies=None, normal=None,
     **周波数は横**（`table.py` の共通ルール。「区分付きの表」の形）。
 
     ★★**吸音率の各段も並べる**（2026-09-20。不具合報告 ㉑）。
-    「材料別の吸音率」は**統計式が使う乱入射の値**（上限処理・垂直入射換算・安全率適用後の値から算出）。
+    「材料別の吸音率」は**統計式が使う乱入射の値**（impedance は最終垂直入射値を換算、random は最終値をそのまま使用）。
     そのすぐ下に、渡されたものだけ足す：
 
         材料別の吸音率（カタログ値）,壁B（残響室法）,,0.05,0.10,0.45,…  ← 吸音率シートの値
@@ -1037,14 +1040,16 @@ def write_room_csv(filename, statistical, frequencies=None, normal=None,
     if normal:
         for name in names:
             if name in normal:
-                rows.append((ROOM_SECTION_NORMAL, name, None,
+                section = ROOM_SECTION_NORMAL if model == "impedance" else ROOM_SECTION_RANDOM
+                rows.append((section, name, None,
                              np.asarray(normal[name], dtype=float)))
     for name in names:
         stage = stages.get(name)
         if stage is not None and np.any(stage["clipped"]):
             # ★丸める前の値を、丸めた帯域だけに書く（ほかは空欄）
-            before = np.where(stage["clipped"], stage["catalog"], np.nan)
+            before = np.where(stage["clipped"], stage.get("before_clip", stage["catalog"]), np.nan)
             rows.append((ROOM_SECTION_CLIPPED, name, None, before))
+    rows.append((ROOM_SECTION_MODEL, "吸音率の与え方", model, None))
     for label, key in ROOM_MEAN_ROWS:
         # 面積の欄は平均吸音率の行だけ埋める（総表面積）。他は帯域の値だけ
         area = surface["total_area"] if key == "mean_absorption" else None

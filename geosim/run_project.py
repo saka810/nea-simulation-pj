@@ -9,9 +9,11 @@ GUI（`app.py`）とコマンドラインの両方からここを呼ぶので、
 """
 
 import os
+from copy import copy
 
 import numpy as np
 
+import condition_table as ct
 import plots
 import procedure
 import project as pj
@@ -245,6 +247,10 @@ def run(project, verbose=True, make_figures=True, progress=None,
     # ★★**音源が複数あれば 1 点ずつ回す**（2026-09-15 ユーザー要望。不具合報告 ⑨）。
     #   それまでは `model.source_points[0]` を黙って使い、2 点目以降を捨てていた。
     #   結果は `結果/srcM/recN/` に分かれ、そのあと `source_mix` が合成を作る
+    # 実行用の複製だけに方式を固定する。次の実行ではシートを読み直す。
+    project = copy(project)
+    project._reflection_model = ct.reflection_model(project)
+    write_run_info(project, verbose=verbose, reflection_model=project._reflection_model)
     sources = _sources(project)
     if len(sources) > 1:
         return _run_sources(project, sources, verbose=verbose,
@@ -339,6 +345,7 @@ def _sub_source(project, order, point):
     """音源 `order` 番目（0 始まり）を扱う `Project`。結果は `結果/srcM/` へ。"""
     sub = pj.Project(project.folder,
                      **{k: getattr(project, k) for k in pj.DEFAULTS})
+    sub._reflection_model = getattr(project, "_reflection_model", None)
     sub.source = np.asarray(point, dtype=float).tolist()
     sub.source_index = order + 1
     return sub
@@ -627,13 +634,14 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
     #   合成の棚（`合成_平均` など）も同じように比較したいので一緒に回す
     import source_mix as sx
 
+    models = {tuple(condition): result["reflection_model"] for condition, result in zip(done, results)}
     shelves = project.source_folders() or [None]
     comparisons = {}
     for tag in shelves:
         base = sx.tagged(project, tag=tag) if tag else project
         try:
-            comparisons[tag] = sm.write_condition_summary(base, done,
-                                                          verbose=verbose)
+            comparisons[tag] = sm.write_condition_summary(base, done, verbose=verbose,
+                                                          models=models)
         except Exception as error:
             comparisons[tag] = None
             print(f"[run] 条件の比較表を作れませんでした"
@@ -730,7 +738,8 @@ def machine_info():
     return info
 
 
-def write_run_info(project, elapsed=None, conditions=None, verbose=True):
+def write_run_info(project, elapsed=None, conditions=None, verbose=True, reflection_model=None,
+                   condition_models=()):
     """**使った PC と計算にかかった時間**を残す（`結果/<室>_計算情報.csv`）。
 
     結果一式（Excel）の「概要」シートにそのまま並ぶ（2026-08-21 ユーザー要望）。
@@ -740,6 +749,10 @@ def write_run_info(project, elapsed=None, conditions=None, verbose=True):
     import time
 
     rows = [("項目", "値"), ("計算日時", time.strftime("%Y-%m-%d %H:%M:%S"))]
+    if condition_models:
+        rows.extend((f"{label} の吸音率の与え方", model) for label, model in condition_models)
+    else:
+        rows.append((ct.MODEL_HEADER, reflection_model or ct.reflection_model(project)))
     if elapsed is not None:
         rows.append(("計算にかかった時間 [s]", round(float(elapsed), 1)))
         rows.append(("計算にかかった時間", _clock(elapsed)))
@@ -763,7 +776,8 @@ def write_run_info(project, elapsed=None, conditions=None, verbose=True):
     rows += list(machine_info().items())
 
     path = os.path.join(project.path(pj.RESULT_DIR),
-                        project.prefixed(RUN_INFO_FILE))
+                        f"{project.room_label}_一括計算情報.csv" if condition_models
+                        else project.prefixed(RUN_INFO_FILE))
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         csv.writer(f).writerows(rows)
@@ -910,6 +924,7 @@ def _trace_once(project, receivers, verbose=True, progress=None):
             rays = spl.hemisphere(rays, placement.normal)
             source = placement.point
         recorder = RayRecorder(total_rays=project.rays,
+                               model=ct.reflection_model(project),
                                max_rays=project.raylog_max_rays,
                                sound_velocity=Atmosphere(
                                    temperature=project.temperature,
@@ -1013,6 +1028,7 @@ def _sub_project(project, index):
     """
     sub = pj.Project(project.folder,
                      **{k: getattr(project, k) for k in pj.DEFAULTS})
+    sub._reflection_model = getattr(project, "_reflection_model", None)
     sub.head_azimuth = project.head_azimuth_for(index)
     sub.receiver_index = index + 1
     # ★音源の棚（`結果/srcM/`）は引き継ぐ（不具合報告 ⑨）。
@@ -1052,12 +1068,13 @@ def _run_one(project, receiver, verbose=True, make_figures=True,
         soundray_number=project.rays,
         absorption_csv=project.absorption_path,
         absorption_kind=project.absorption_kind,
+        reflection_model=ct.reflection_model(project),
         material_library=_library_for(project),
         layer_assignment=_assignment_for(project),
         # ★★**条件表の安全率まで効かせた表をここで渡す**（2026-09-20。不具合報告 ⑱）。
         #   渡さないと `procedure` が material_library から組み立て直すので、
         #   **安全率が掛からないまま計算される**（危険側・警告なし）
-        absorption_table=_absorption_table_for(project, verbose=verbose),
+        absorption_table=_absorption_table_for(project, verbose=verbose, calculation=True),
         # ★★**読み込み済みのモデルを渡す**（2026-09-20。高速化の提案 ①）。
         #   渡さないと受音点ごと・音源ごとに DXF を読み直す（実案件で 1 回 1.74 秒）
         model=_model_for(project, verbose=False),
@@ -1084,7 +1101,8 @@ def _run_one(project, receiver, verbose=True, make_figures=True,
         atmosphere=Atmosphere(temperature=project.temperature,
                               humidity=project.humidity,
                               pressure=project.pressure),
-        raylog_filename=project.result_path("raylog"),
+        raylog_filename=project.result_path("raylog") if project.receiver_index in (None, 1) else None,
+        previous_raylog=project.existing_result_path("raylog"),
         raylog_max_rays=project.raylog_max_rays,
         pulse_filename=project.result_path("pulses"),
         impulse_filename=project.result_path("ir"),
@@ -1294,10 +1312,12 @@ def redraw(project, verbose=True):
         volume = project.volume
         if volume is not None:
             results["statistical"] = rv.statistical_reverberation(
-                model.mesh, volume, frequencies=frequencies, atmosphere=atmosphere)
+                model.mesh, volume, frequencies=frequencies, atmosphere=atmosphere,
+                convert_to_random=ct.reflection_model(project) == "impedance")
         else:
             results["statistical"] = rv.statistical_reverberation_from_model(
-                model, frequencies=frequencies, atmosphere=atmosphere)
+                model, frequencies=frequencies, atmosphere=atmosphere,
+                convert_to_random=ct.reflection_model(project) == "impedance")
 
     written = plots.save_all(project, results, verbose=verbose)
     if verbose:
@@ -1339,11 +1359,11 @@ def _library_for(project, verbose=False):
     return None
 
 
-def _absorption_table_for(project, verbose=False):
+def _absorption_table_for(project, verbose=False, *, calculation=False):
     """`read_dxffile.read_model(absorption_table=...)` に渡す辞書。無ければ None。
 
     ★条件表の**安全率**（例 0.8 掛け）もここで効かせる。
-    垂直入射へ換算した値に安全率を掛ける（`condition_table.absorption_table`）。
+    各方式の計算用吸音率に安全率を掛ける（`condition_table.absorption_table`）。
 
     ★★**この表を本計算にも渡すこと**（`procedure.process(absorption_table=…)`）。
     2026-09-20 より前は `procedure` が material_library から組み立て直していたので、
@@ -1361,13 +1381,16 @@ def _absorption_table_for(project, verbose=False):
                   f"材料一覧（条件表の「吸音率」シート／吸音率表）が読めないので"
                   f"**効きません**。材料一覧を用意してください")
         return None
+    import absorption as ab
+    frequencies = ab.frequency_bands(project.band_number, project.band_width, project.band_start)
     return ct.absorption_table(library, _assignment_for(project),
                                factors=ct.factors_for(project, verbose=verbose),
-                               band_number=project.band_number, warn=verbose)
+                               band_number=project.band_number, warn=verbose or calculation,
+                               model=ct.reflection_model(project), frequencies=frequencies)
 
 
 def _absorption_stages_for(project):
-    """吸音率の各段（カタログ値 → 上限処理 → 垂直入射 → 安全率）。作れなければ None（不具合報告 ㉑）。
+    """吸音率の各段（カタログ値 → 方式に応じた吸音率 → 安全率）。作れなければ None（不具合報告 ㉑）。
 
     ★**書き出し専用**（計算には効かない）。失敗しても計算は止めない。
     """
@@ -1382,7 +1405,7 @@ def _absorption_stages_for(project):
         return ct.absorption_stages(library, _assignment_for(project),
                                     factors=ct.factors_for(project, verbose=False),
                                     band_number=project.band_number,
-                                    layers=layers)
+                                    layers=layers, model=ct.reflection_model(project))
     except Exception as error:
         print(f"[run] 吸音率の各段を作れませんでした（結果に載せません）: "
               f"{type(error).__name__}: {error}")

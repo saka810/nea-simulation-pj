@@ -343,7 +343,7 @@ def write_sti_summary(project, verbose=True):
     return path
 
 
-def write_condition_summary(project, conditions=None, verbose=True):
+def write_condition_summary(project, conditions=None, verbose=True, models=None):
     """**条件（材料条件表）を横に並べた比較表**（依頼 2026-08-21 の一括計算用）。
 
     1 行が「条件 × 指標」、列が周波数。どの条件がいちばん良いかを 1 枚で見る。
@@ -374,6 +374,9 @@ def write_condition_summary(project, conditions=None, verbose=True):
         sub.condition_csv = file_name
         sub.condition_sheet = sheet or ""
         label = sub.condition_label or "（既定）"
+
+        if models and (file_name, sheet) in models:
+            records.append((label, ct.MODEL_HEADER, models[file_name, sheet], None))
 
         for filename, keys, skip in (
                 (REVERBERATION_FILE, ("EDT_s", "T30_s"), 2),

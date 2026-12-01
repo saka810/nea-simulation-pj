@@ -101,8 +101,11 @@ def soundray_renew(imaginarysound_point, soundray_comesfrom):
 #     Paris の式を逆解きして α0 または z を求める前処理が要る）
 def reflection_energy(cosine, alpha, model="impedance", *, batch_energy=None):
     """1 回の反射の |R|²。束計算では従来と同じ順序で累積する。"""
+    if model == "random":
+        reflected = 1 - np.asarray(alpha)
+        return reflected if batch_energy is None else batch_energy * reflected
     if model != "impedance":
-        raise ValueError(f"未対応の反射方式 {model!r}。使用できる方式は 'impedance' です")
+        raise ValueError(f"未対応の反射方式 {model!r}。使用できる方式は 'impedance' と 'random' です")
     root = np.sqrt(1 - alpha)
     # 元コード 1091〜1094 行。分子の第 2 項は (1 - root)（2026-08-12 修正）。
     incident = (1 + root) * cosine
@@ -114,6 +117,6 @@ def reflection_energy(cosine, alpha, model="impedance", *, batch_energy=None):
     return reflection * reflection
 
 
-def energy_decay(sound_ray, normal, absorption, initial_energy):
+def energy_decay(sound_ray, normal, absorption, initial_energy, model="impedance"):
     cosine = np.abs(np.dot(sound_ray, normal))
-    return initial_energy * reflection_energy(cosine, absorption)
+    return initial_energy * reflection_energy(cosine, absorption, model)
