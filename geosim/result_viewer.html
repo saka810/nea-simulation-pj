@@ -592,7 +592,7 @@ async function build(p) {
   else if (p.kind === "absorption") {
     spec.xlog = true; spec.xlabel = "オクターブバンド中心周波数 [Hz]"; spec.ylabel = "吸音率 α [-]（乱入射）";
     const idx = p.index || "平均吸音率";
-    spec.title = `吸音率　${idx}`;
+    spec.title = `吸音率　${idx}（計算に使った垂直入射値から乱入射へ換算）`;
     let bands = catalog.bands;
     for (const [i, c] of list.entries()) {
       const d = await getJSON(`/api/absorption?${q({ cond: c.cond })}`);

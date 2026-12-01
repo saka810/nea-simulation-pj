@@ -141,6 +141,22 @@ def test_energy_decay():
         got = sr.energy_decay(np.array([0.0, 0.0, -1.0]), normal, alpha, 1.0)
         check(f"垂直入射 α={alpha} で 1-α", abs(got - (1.0 - alpha)) < 1e-12,
               f"{got:.12f} / 期待 {1 - alpha:.12f}")
+    try:
+        sr.reflection_energy(1.0, 0.3, model="unknown")
+    except ValueError as error:
+        check("未対応の反射方式は理由を示して止める", "unknown" in str(error))
+    else:
+        check("未対応の反射方式は理由を示して止める", False)
+    # 累積時の乗算順で最下位ビットが違う入力。旧実装の値を 16 進で固定する。
+    ray = np.array([0.8, 0, 0.6])
+    alpha = np.array([0.3])
+    energy = np.array([0.1])
+    scalar = sr.energy_decay(ray, normal, alpha, energy)
+    batch = ln._energy_decay_batch(ray[None], normal[None], alpha[None], energy[None])
+    cached = ln.energy_from_geometry([[0]], [[0.6]], alpha[None], energy[None])
+    check("反射の単体・束・幾何再計算は各旧版とビット一致",
+          scalar[0].hex() == cached[0, 0].hex() == "0x1.c2cebbb8be794p-5"
+          and batch[0, 0].hex() == "0x1.c2cebbb8be793p-5")
     # かすめ入射（法線から 89.9°＝面すれすれ）では反射率 → 1（吸音が効かない）。
     # 局所反応性壁面の性質で、書籍 2.64 式が θ→90° で |R|→1 になることの確認
     theta = np.radians(89.9)
@@ -2953,11 +2969,26 @@ def test_condition_table():
     check("★安全率のぶん吸音率が下がる",
           np.all(scaled[layer] < plain[layer]),
           f"{plain[layer][0]:.4f} → {scaled[layer][0]:.4f}")
-    # カタログ値（残響室法 0.60）に 0.8 を掛けてから垂直入射へ変換したもの
-    want = ab.Material("x", np.full(6, 0.60 * 0.8), "random").normal_incidence()
-    check("★カタログ値に掛けてから垂直入射へ変換する（順番）",
-          np.allclose(scaled[layer], want),
-          f"{scaled[layer][0]:.6f} / 期待 {want[0]:.6f}")
+    # Paris 逆換算で 0.60 → 0.43101686。ここからは単純な掛け算。
+    want = 0.43101686 * 0.8
+    check("上限以下は換算後に 0.8 を掛ける", np.allclose(scaled[layer], want))
+
+    cases = ab.MaterialLibrary()
+    cases.add("残響室法材", [1.20, 0.60, 0.0] * 2, kind="random")
+    cases.add("垂直入射材", [0.25] * 6, kind="normal")
+    assignment = {"壁": "残響室法材", "天井": "垂直入射材"}
+    from contextlib import redirect_stdout
+    messages = io.StringIO()
+    with redirect_stdout(messages):
+        actual = ct.absorption_table(cases, assignment, {"壁": 0.8, "天井": 0.8})
+    check("上限超過は先に警告・丸め・換算し、その後に 0.8 を掛ける",
+          "上限に丸めます" in messages.getvalue()
+          and np.isclose(actual["壁"][0], 0.95122104 * 0.8))
+    check("剛な面は安全率を掛けても 0", actual["壁"][2] == 0)
+    check("垂直入射材はそのまま 0.8 倍", np.all(actual["天井"] == 0.25 * 0.8))
+    check("安全率未指定は従来の換算値と完全一致",
+          np.array_equal(ct.absorption_table(cases, assignment, warn=False)["壁"],
+                         cases.absorption_table(assignment, warn=False)["壁"]))
     # ★材料そのものの吸音率を壊していないこと（同じ配列を共有していると壊れる）
     check("★安全率を掛けても材料の吸音率は元のまま（別物として持つ）",
           np.allclose(scaled["吸音板"], plain["吸音板"])
@@ -6115,11 +6146,10 @@ def test_safety_factor_reaches_calculation():
           scaled["table"][layer][0] < plain["table"][layer][0],
           f"{plain['table'][layer][0]:.6f} → {scaled['table'][layer][0]:.6f}")
 
-    # カタログ値に掛けてから垂直入射へ変換したもの（順番を守っているか）
-    want = ab.Material("x", np.full(6, ALPHA * FACTOR), "random").normal_incidence()
-    check("★カタログ値に掛けてから垂直入射へ変換する（順番）",
+    want = 0.43101686 * FACTOR   # 残響室法 0.60 の換算値 × 安全率
+    check("垂直入射に換算してから安全率を掛ける",
           np.allclose(scaled["table"][layer], want),
-          f"{scaled['table'][layer][0]:.6f} / 期待 {want[0]:.6f}")
+          f"{scaled['table'][layer][0]:.6f} / 期待 {want:.6f}")
 
     # ★★ここが本題：実際に読まれたモデルの吸音率が変わること
     got = np.array([m.absorption_coefficient for m in scaled["model"].mesh])
@@ -6721,11 +6751,16 @@ def test_reports_19_to_22():
           factor_row is not None and np.isclose(float(factor_row[2]), 0.8)
           and len(sections.get(pj.ROOM_SECTION_FACTOR, {})) == 1,
           str(sections.get(pj.ROOM_SECTION_FACTOR)))
-    # 安全率 0.8 の層は 0.99×0.8 = 0.792 なので丸めない。ほかの層は 0.99 を丸める
+    # 0.99 の丸めは全レイヤ共通。換算後に指定レイヤだけを 0.8 倍する。
     clipped = sections.get(pj.ROOM_SECTION_CLIPPED, {})
-    check("★★㉑ 上限に丸めた層が分かる（安全率なしの 0.99 は丸められる）",
-          any(name != factored for name in clipped), str(list(clipped)))
-    check("㉑ 安全率で上限を下回った層は丸めの行に出ない", factored not in clipped)
+    check("上限超過の 0.99 は安全率の有無によらず内訳に残る",
+          set(clipped) == set(layers) and clipped[factored][3:5] == ["", ""]
+          and float(clipped[factored][5]) == 0.99)
+    check("安全率 0.8 の最終垂直入射値が結果に残る",
+          np.isclose(float(normal_row[5]), 0.95122104 * 0.8, atol=1e-5))
+    random_row = sections[pj.ROOM_SECTION_MATERIALS][factored]
+    check("統計式は最終垂直入射値から換算した乱入射値を使う",
+          np.isclose(float(random_row[5]), 0.87567229, atol=1e-5))
     other = next((name for name in clipped if name != factored), None)
     if other:
         values = clipped[other][3:]

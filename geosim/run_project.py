@@ -1343,7 +1343,7 @@ def _absorption_table_for(project, verbose=False):
     """`read_dxffile.read_model(absorption_table=...)` に渡す辞書。無ければ None。
 
     ★条件表の**安全率**（例 0.8 掛け）もここで効かせる。
-    カタログ値に掛けてから垂直入射へ変換する（`condition_table.absorption_table`）。
+    垂直入射へ換算した値に安全率を掛ける（`condition_table.absorption_table`）。
 
     ★★**この表を本計算にも渡すこと**（`procedure.process(absorption_table=…)`）。
     2026-09-20 より前は `procedure` が material_library から組み立て直していたので、
@@ -1367,7 +1367,7 @@ def _absorption_table_for(project, verbose=False):
 
 
 def _absorption_stages_for(project):
-    """吸音率の各段（カタログ値 → 安全率 → 丸め）。作れなければ None（不具合報告 ㉑）。
+    """吸音率の各段（カタログ値 → 上限処理 → 垂直入射 → 安全率）。作れなければ None（不具合報告 ㉑）。
 
     ★**書き出し専用**（計算には効かない）。失敗しても計算は止めない。
     """

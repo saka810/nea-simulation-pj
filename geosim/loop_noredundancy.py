@@ -404,11 +404,7 @@ def _energy_decay_batch(vray, normal, absorption, energy):
     vray (A,3) / normal (A,3) / absorption (A,b) / energy (A,b) → (A,b)
     """
     coefficient = np.abs(np.einsum("ij,ij->i", vray, normal))[:, None]
-    root = np.sqrt(1.0 - absorption)
-    reflection = (1.0 + root) * coefficient - (1.0 - root)
-    reflection = reflection / ((1.0 + root) * coefficient + (1.0 - root))
-    reflection = np.abs(reflection)
-    return energy * reflection * reflection
+    return sr.reflection_energy(coefficient, absorption, batch_energy=energy)
 
 
 def energy_from_geometry(walls, cosines, absorption, energy=None):
@@ -445,11 +441,7 @@ def energy_from_geometry(walls, cosines, absorption, energy=None):
             continue
         wall = walls[active, k]
         coefficient = cosines[active, k][:, None]
-        root = np.sqrt(1.0 - absorption[wall])
-        reflection = ((1.0 + root) * coefficient - (1.0 - root))
-        reflection = reflection / ((1.0 + root) * coefficient + (1.0 - root))
-        reflection = np.abs(reflection)
-        result[active] *= reflection * reflection
+        result[active] *= sr.reflection_energy(coefficient, absorption[wall])
     return result
 
 

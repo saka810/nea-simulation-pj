@@ -21,8 +21,7 @@
 材料名の列は `VLOOKUP` で吸音率シートを引く**参考**で、読むときは見ない。
 
 **安全率**は「吸音率を見過ぎないように間引く」ための係数（例 0.8）。
-**未入力なら掛けない。**カタログ値（＝吸音率シートの値）に掛けてから
-垂直入射へ変換するので、掛ける順番も実務の考え方と同じ。
+残響室法の値は上限処理・垂直入射への換算を済ませてから安全率を掛ける。未入力は 1.0。
 
 ### ★吸音率は条件シートに載せない
 
@@ -493,51 +492,33 @@ def library_from_book(file_name, kind=None, verbose=True):
 
 def absorption_table(library, assignment, factors=None, band_number=None,
                      warn=True):
-    """吸音率テーブルを作り、**安全率を掛ける**。
-
-    ★安全率は**カタログ値（吸音率シートの値）に掛けてから**垂直入射へ変換する。
-    「カタログの 8 割で見ておく」という実務の考え方と順番を合わせるため
-    （変換後に掛けると意味が変わる）。
-    """
+    """上限処理・Paris 換算済みの垂直入射吸音率に、レイヤ別の安全率を掛ける。"""
     table = library.absorption_table(assignment, band_number=band_number,
                                      warn=warn)
     if not factors:
         return table
-    mapping = (assignment.mapping if hasattr(assignment, "mapping")
-               else dict(assignment or {}))
-    bands = band_number or len(next(iter(table.values()), [0] * 8))
+    scaled = {}
     for layer, factor in factors.items():
-        material = library.get(mapping.get(layer, layer))
-        if material is None:
+        key = resolve_material(layer, library, assignment)
+        if key not in table:
             if warn:
                 print(f"[条件表] 安全率を掛ける材料が引けません（{layer}）")
             continue
-        scaled = ab.Material(material.name,
-                             np.asarray(material.resample(bands)) * factor,
-                             material.kind, material.note)
-        table[layer] = scaled.normal_incidence(warn=warn)
+        # 元表を参照する全レイヤを計算してから更新し、別名や共有材料への二重適用を防ぐ。
+        values = table.get(layer, table[key]) * factor
+        if not np.isfinite(factor) or factor <= 0 or not np.all(np.isfinite(values) & (values <= 1)):
+            raise ValueError(f"レイヤ {layer!r} の安全率 {factor} を適用できません。"
+                             "安全率は有限の正数で、適用後の垂直入射吸音率は 1 以下が必要です")
+        scaled[layer] = values
+    table.update(scaled)
     return table
 
 
 def absorption_stages(library, assignment, factors=None, band_number=None,
                       layers=()):
-    """材料ごとに「**カタログ値 → 安全率 → 上限の丸め**」の各段を返す（不具合報告 ㉑）。
+    """結果内訳用のカタログ値、安全率、換算前に上限を超えた帯域を返す。
 
-    {レイヤ: {"material": 材料名, "kind": "random" | "normal",
-              "catalog": (nb,) カタログ値（吸音率シートの値そのもの）,
-              "factor":  安全率（無ければ None）,
-              "after":   (nb,) 安全率を掛けたあと（まだ垂直入射に直す前）,
-              "clipped": (nb,) bool 上限（局所反応の 0.951）に丸めた帯域}}
-
-    ★★**なぜ要るか**（2026-09-20。不具合報告 ㉑）。結果の『吸音率と理論値.csv』の
-    「材料別の吸音率」は**統計式が使う乱入射の値**で、しかも**安全率と上限の丸めを
-    通したあと**を垂直入射から戻したもの。★**カタログ値も、音線追跡が実際に使った
-    垂直入射の値も、どこにも残っていなかった**ので、
-      ・残響室法を垂直入射に直したかを結果から確かめられない
-      ・上限に丸めたこと（GW 0.99 → 0.951）が実行ログにしか出ない
-      ・安全率を入れた条件と入れない条件の違いを表で追えない
-    という状態だった。掛ける順番（カタログ → 安全率 → 垂直入射）は
-    `absorption_table()` と同じにしてあるので、ここで返す値と計算の値は食い違わない。
+    最終的な垂直入射吸音率は計算に使ったモデルの面から別途出力する。
     """
     factors = factors or {}
     stages = {}
@@ -549,15 +530,11 @@ def absorption_stages(library, assignment, factors=None, band_number=None,
         bands = band_number or material.band_number
         catalog = np.asarray(material.resample(bands), dtype=float)
         factor = factors.get(layer)
-        after = catalog * float(factor) if factor else catalog.copy()
-        if material.kind == ab.KIND_NORMAL:
-            clipped = np.zeros(after.shape, dtype=bool)
-        else:
-            clipped = after > ab.STATISTICAL_MAX
+        clipped = (material.kind != ab.KIND_NORMAL) & (catalog > ab.STATISTICAL_MAX)
         stages[layer] = {"material": material.name, "kind": material.kind,
                          "catalog": catalog,
                          "factor": float(factor) if factor else None,
-                         "after": after, "clipped": clipped}
+                         "clipped": clipped}
     return stages
 
 
@@ -832,6 +809,8 @@ def _build_condition_sheet(book, name, project, model, library, assignment=None)
     sheet.append(HEADER)
     columns = {label: i for i, label in enumerate(HEADER)}
 
+    _describe_factor(sheet, columns)
+
     rows = _rows_for(project, model, library, _as_dict(assignment))
     for offset in range(max(LAYER_SLOTS, len(rows))):
         row = offset + 2
@@ -854,6 +833,16 @@ def _build_condition_sheet(book, name, project, model, library, assignment=None)
 
     _decorate(sheet, [7, 14, 34, 12, 10, 34, 8, 14, 12])
     return sheet
+
+
+def _describe_factor(sheet, columns):
+    """安全率の見出しに説明を付ける。利用者の既存コメントは残す。"""
+    from openpyxl.comments import Comment
+    header = sheet.cell(1, columns[COLUMN_FACTOR] + 1)
+    if header.comment is None:
+        header.comment = Comment(
+            "残響室法は上限処理後に垂直入射へ換算し、安全率を掛けます。"
+            "垂直入射はそのまま安全率を掛けます。空欄は 1.0 です。", "NEA GeoSim")
 
 
 def _prepare_row(sheet, row, columns):
@@ -971,6 +960,7 @@ def _update_book(file_name, project, model, library, verbose=True):
                 print(f"[条件表] シート『{name}』は見出しが読めないので触りません")
             continue
         columns = _ensure_columns(sheet, columns)
+        _describe_factor(sheet, columns)
         _refresh_sheet(sheet, columns, layer_counts, layer_patches, layer_areas,
                        faces, library, project, model)
     book.save(file_name)

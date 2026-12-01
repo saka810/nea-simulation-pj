@@ -941,7 +941,7 @@ ROOM_SECTION_MEAN = "平均吸音率"
 ROOM_SECTION_SPEC = "室の諸元"
 ROOM_SECTION_STATISTICAL = "残響時間理論値"
 # ★★**吸音率の各段**（2026-09-20。不具合報告 ㉑）。「材料別の吸音率」は
-#   **統計式が使う乱入射の値**（安全率と上限の丸めを通したあと）で、
+#   **統計式が使う乱入射の値**（上限処理・垂直入射換算・安全率適用後の値から算出）で、
 #   カタログ値も**音線追跡が実際に使った垂直入射の値**もどこにも残っていなかった
 ROOM_SECTION_CATALOG = "材料別の吸音率（カタログ値）"
 ROOM_SECTION_FACTOR = "安全率"
@@ -996,7 +996,7 @@ def write_room_csv(filename, statistical, frequencies=None, normal=None,
     **周波数は横**（`table.py` の共通ルール。「区分付きの表」の形）。
 
     ★★**吸音率の各段も並べる**（2026-09-20。不具合報告 ㉑）。
-    「材料別の吸音率」は**統計式が使う乱入射の値**（安全率と上限の丸めを通したあと）。
+    「材料別の吸音率」は**統計式が使う乱入射の値**（上限処理・垂直入射換算・安全率適用後の値から算出）。
     そのすぐ下に、渡されたものだけ足す：
 
         材料別の吸音率（カタログ値）,壁B（残響室法）,,0.05,0.10,0.45,…  ← 吸音率シートの値
@@ -1043,7 +1043,7 @@ def write_room_csv(filename, statistical, frequencies=None, normal=None,
         stage = stages.get(name)
         if stage is not None and np.any(stage["clipped"]):
             # ★丸める前の値を、丸めた帯域だけに書く（ほかは空欄）
-            before = np.where(stage["clipped"], stage["after"], np.nan)
+            before = np.where(stage["clipped"], stage["catalog"], np.nan)
             rows.append((ROOM_SECTION_CLIPPED, name, None, before))
     for label, key in ROOM_MEAN_ROWS:
         # 面積の欄は平均吸音率の行だけ埋める（総表面積）。他は帯域の値だけ

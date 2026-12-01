@@ -99,16 +99,21 @@ def soundray_renew(imaginarysound_point, soundray_comesfrom):
 # ＮＥＡは残響室吸音率が多い？ 残響室吸音率の場合は書き換えが必要
 #   （残響室法 α は 1 を超えることがあり sqrt(1 - α) が NaN になる。
 #     Paris の式を逆解きして α0 または z を求める前処理が要る）
+def reflection_energy(cosine, alpha, model="impedance", *, batch_energy=None):
+    """1 回の反射の |R|²。束計算では従来と同じ順序で累積する。"""
+    if model != "impedance":
+        raise ValueError(f"未対応の反射方式 {model!r}。使用できる方式は 'impedance' です")
+    root = np.sqrt(1 - alpha)
+    # 元コード 1091〜1094 行。分子の第 2 項は (1 - root)（2026-08-12 修正）。
+    incident = (1 + root) * cosine
+    difference = 1 - root
+    reflection = np.abs((incident - difference) / (incident + difference))
+    # Fortran は abs(...)**2.0d0 * enertmp(l)。束計算だけは旧版の左結合を保つ。
+    if batch_energy is not None:
+        return batch_energy * reflection * reflection
+    return reflection * reflection
+
+
 def energy_decay(sound_ray, normal, absorption, initial_energy):
-    coefficient = np.abs(np.dot(sound_ray, normal))  # cosθ（音線・法線とも単位ベクトル前提）
-    # 2026-08-12 修正: 第2項の符号。元コードは (1 - sqrt(1-α))、旧実装は 2 箇所とも (1 + sqrt(1-α)) だった。
-    # 旧実装のままだと R = (cosθ - 1)/(cosθ + 1) となり吸音率に一切依存しなくなる。
-    reflection_energy = (1 + np.sqrt(1 - absorption)) * coefficient - (1 - np.sqrt(1 - absorption))
-    reflection_energy = reflection_energy / (
-                (1 + np.sqrt(1 - absorption)) * coefficient + (1 - np.sqrt(1 - absorption)))
-    reflection_energy = abs(reflection_energy)
-    # 元コードは abs(...)**2.0d0 * enertmp(l)。2 乗しているのは圧力反射率 R で、
-    # 最後に掛けるのは累積エネルギー enertmp。3 乗ではない。
-    reflection_energy = reflection_energy * reflection_energy
-    reflection_energy = initial_energy * reflection_energy
-    return reflection_energy
+    cosine = np.abs(np.dot(sound_ray, normal))
+    return initial_energy * reflection_energy(cosine, absorption)

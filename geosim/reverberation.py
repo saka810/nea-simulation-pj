@@ -211,6 +211,7 @@ def surface_summary(mesh, convert_to_random=True, warn=True):
         # 面ごとに変換すると同じ値を何度も計算するので、重複を除いてから変換する
         flat = alpha_array.ravel()
         unique, inverse = np.unique(flat, return_inverse=True)
+        # Sabine 等には、音線と同じ面（安全率適用後）の拡散音場での吸音率を渡す。
         converted = ab.normal_to_random(unique)
         alpha_array = converted[inverse].reshape(alpha_array.shape)
         for i, name in enumerate(names):

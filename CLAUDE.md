@@ -74,7 +74,7 @@
 - `requirements.txt` / `requirements-lock.txt` / `.python-version` … 実行環境の定義（下記）
 - `PROGRAM_STRUCTURE.md` … 各モジュールの役割・Fortran との変数対応・実装状況・既知のバグ一覧。
   **コードに手を入れたらこの文書も合わせて更新する。**
-- `tests\test_geosim.py` … 数値検証（1215 項目）。pytest 不要、素の Python で走る。
+- `tests\test_geosim.py` … 数値検証（1222 項目）。pytest 不要、素の Python で走る。
   **数式に関わるコードを変更したら必ず走らせる**：`.venv\Scripts\python tests\test_geosim.py`
 - `TODO.md` … 作業一覧（A〜G にグルーピング）。着手・完了したらチェックボックスを更新する。
 - `docs\技術説明書.md` … フローと数式の解説（根拠は『建築音響物理学』2.2 節）。
@@ -140,7 +140,7 @@
   時刻をずらしたパルス列をまとめて合成しない（音源ごとに合成してから波形を足す）。
 - 面の上の音源は半球に放射（1 面ぶん・+3 dB・置き直した位置は書き戻さない）。
 - 吸音率は**垂直入射か残響室法かを必ず区別**（Paris の式）。剛な面（α=0）を NaN にしない。
-  安全率は**カタログ値に掛けてから垂直入射へ変換**し、`process(absorption_table=…)` で渡す。
+  安全率は**上限処理・換算を済ませた垂直入射吸音率に掛け**（未指定は 1.0）、`process(absorption_table=…)` で渡す。
 - `Atmosphere` の気圧は **kPa**。空気吸収は振幅なら `exp(-m d / 2)`。
 
 ### 入力・プロジェクト
