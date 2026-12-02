@@ -64,12 +64,13 @@ def band_column(prefix, frequency, unit=""):
 
 
 def write_frequency_table(filename, frequencies, rows, label=LABEL_HEADER,
-                          fmt="%.12g"):
+                          fmt="%.12g", frequency_fmt=".0f"):
     """周波数を**横**に並べた CSV を書く。
 
     引数:
         frequencies (nf,)   列になる周波数 [Hz]
         rows                {行の名前: (nf,) の値} または [(名前, 値), ...]
+        frequency_fmt       周波数見出しの書式（小数 Hz を扱う表では変更する）
         label               1 列目の見出し
 
     Excel でそのまま開けるよう **BOM 付き UTF-8** で書く。
@@ -80,7 +81,7 @@ def write_frequency_table(filename, frequencies, rows, label=LABEL_HEADER,
 
     with open(filename, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow([label] + [f"{v:.0f}" for v in frequencies])
+        writer.writerow([label] + [format(v, frequency_fmt) for v in frequencies])
         for name, values in items:
             values = np.asarray(values, dtype=float).ravel()
             if len(values) != len(frequencies):

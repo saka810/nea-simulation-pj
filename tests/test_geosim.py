@@ -8062,6 +8062,96 @@ def test_opening_flux():
               and outgoing[0][0] > 0 and np.allclose(outgoing[1], 2 * np.array(outgoing[0])))
 
 
+def test_wedge_absorber():
+    import wedge_absorber as wedge
+
+    print("\n[74] 吸音楔の反射係数")
+    f = np.array([40., 125., 500.])
+    omega = 2*np.pi*f
+    c, rho = at.sound_velocity(), at.density()
+    r = wedge.wedge_reflection(f, 5000, 0, 0, .15, .2)
+    check("空気層と剛壁の複素反射係数", np.allclose(r, np.exp(-2j*omega*.15/c)))
+    moved = wedge.wedge_reflection(f, 5000, 0, 0, .15, .2, reference_plane=.08)
+    check("基準面を入射側へ移した往復位相", np.allclose(moved, r*np.exp(-2j*omega*.08/c)))
+    rho_x = 1.5*rho-1j*5000/omega
+    modulus = rho*c**2/1.4
+    impedance = np.sqrt(rho_x*modulus)/np.tanh(1j*omega*np.sqrt(rho_x/modulus)*.15)
+    r = wedge.wedge_reflection(f, 5000, 0, .15, 0, .2)
+    check("一様な吸音層と剛壁の解析解", np.allclose(r, (impedance-rho*c)/(impedance+rho*c)))
+    check("吸音率の定義", np.allclose(wedge.absorption_coefficient(r), 1-abs(r)**2))
+
+    # 同じ横モードを使い、短い楔で圧力和・速度差の転送行列を独立に縦続。
+    k = omega[:, None]/c
+    rx = 1.5-1j*5000/(omega[:, None]*rho)
+    sections = [wedge._section(t, 2, k*.1, rx, rx, .1, False) for t in (0,.25,.75,1)]
+    pressure = np.broadcast_to(np.eye(2), (len(f),2,2))
+    velocity = np.zeros_like(pressure)
+    nodes, weights = np.polynomial.legendre.leggauss(24)
+    for i, length in reversed(list(enumerate([.025,.025,.01]))):
+        left, right = sections[i:i+2]
+        g = right.gamma[..., None]*length
+        pressure, velocity = (np.cosh(g)*pressure+np.sinh(g)*velocity,
+                              np.sinh(g)*pressure+np.cosh(g)*velocity)
+        cuts = np.unique([0, left.fraction, right.fraction, 1])
+        dy = np.diff(cuts)[:, None]/2
+        y = (cuts[:-1, None]+dy*(nodes+1)).ravel()
+        w = (dy*weights).ravel()
+        p, ix = left.fields(y)
+        q, jx = right.fields(y)
+        cross = (p*ix*w) @ q.swapaxes(1,2)
+        pressure = (cross @ pressure)/np.sum(p*p*ix*w, axis=2)[..., None]
+        balance = (right.gamma*np.sum(q*q*jx*w, axis=2))[..., None]*velocity
+        velocity = np.linalg.solve(cross.swapaxes(1,2), balance)/left.gamma[..., None]
+    incoming = np.broadcast_to([2., 0.], (len(f),2))
+    wall = np.linalg.solve(pressure+velocity, incoming[..., None])
+    expected = ((pressure-velocity) @ wall)[:,0,0]/2
+    actual = wedge.wedge_reflection(f, 5000, .05, .01, 0, .2, segments=2)
+    check("短い楔の転送行列と散乱行列の一致", np.allclose(actual, expected, atol=1e-11))
+
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as folder:
+        output = Path(folder) / "反射.csv"
+        subprocess.run([sys.executable, "wedge_absorber.py", "5000", "0", ".15", "0",
+                        ".2", "40.1", "40.2", "--output", str(output)],
+                       cwd=os.path.join(ROOT, "geosim"), check=True)
+        with output.open(encoding="utf-8-sig") as stream:
+            rows = list(csv.reader(stream))
+        check("楔単独実行の横並びCSVと小数周波数", rows[0][1:] == ["40.1","40.2"]
+              and [row[0] for row in rows[1:]] == ["|R|","位相_rad","吸音率"])
+
+    def figure7(freq, **options):
+        return wedge.wedge_reflection(freq, 5300, 1.8, .3, 0, .4,
+                                      ry_ratio=6100/5300, **options)
+    band = np.array([20,36,40,45,60,70,80])
+    mag = abs(figure7(band))
+    check("図7(a) 20 Hz の反射と最初の 0.1 横断", abs(mag[0]-.7)<.04 and mag[1]>.1>mag[2])
+    check("図7(a) 60〜80 Hz の小山", .03<mag[5]<mag[4]<.065 and mag[4]>mag[3])
+    cut = wedge.wedge_reflection(band, 5300, 1.66,.3,0,.4,.14, ry_ratio=6100/5300)
+    check("図8(a) 軸方向140 mmカット", max(abs(abs(cut)-mag))<.02)
+    check("受動楔の全帯域で反射率1以下", np.all(abs(figure7(np.geomspace(10,600,48)))<=1))
+    by_n = [figure7([80], segments=n)[0] for n in (10,20,40,80)]
+    check("段数を増やしたときの収束", np.all(np.diff(abs(np.diff(by_n)))<0))
+    by_m = [figure7([80], modes=m)[0] for m in (1,2,3,4)]
+    check("モードを増やしたときの収束", max(abs(np.diff(by_m)[1:]))<.002
+          and abs(by_m[0]-by_m[-1])>.005)
+    cutoffs = []
+    for resistance, taper in [(3000,1.66),(5000,1.76),(10000,1.87)]:
+        grid = np.arange(34.,41.,.25)
+        curve = abs(wedge.wedge_reflection(grid, resistance,taper,2.1-taper,0,.4,ry_ratio=1.2))
+        cutoffs.append(np.interp(.1, curve[::-1], grid[::-1]))
+    check("図12の3条件のカットオフと相互差", all(35<x<39 for x in cutoffs)
+          and max(cutoffs)/min(cutoffs)<1.05)
+    errors = []
+    for resistance in (5300, 10000):
+        curves = [abs(wedge.wedge_reflection([50], resistance,1.8,.3,0,.4, ry_ratio=1.2,
+                                             modes=m, method=method))[0]
+                  for m, method in [(1,"average"),(1,"modal"),(2,"modal")]]
+        errors.append(abs(np.array(curves[:2])-curves[2]))
+    check("図7(c) 50 Hzで流れ抵抗とともに近似の差が拡大", np.all(errors[1]>errors[0]))
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -8095,7 +8185,7 @@ def main():
                test_auralize, test_result_viewer, test_dialog_dirs,
                test_reflection_filter_and_contribution, test_plane_matching,
                test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models,
-               test_source_attributes, test_grid_and_direct, test_opening_flux):
+               test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber):
         fn()
 
     failed = [name for name, ok in _results if not ok]
