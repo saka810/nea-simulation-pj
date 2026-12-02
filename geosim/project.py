@@ -1159,7 +1159,7 @@ def read_room_csv(path):
             continue
         names.append(item)
         try:
-            areas.append(float(table["values"][item]))
+            areas.append(float(table["section_values"][section][item]))
         except ValueError:
             areas.append(np.nan)
         alphas.append(table["sections"][section][item])
@@ -1220,7 +1220,9 @@ def load_results(project):
     result["room"] = room
     result["statistical"] = (None if room is None else
                              {"frequencies": room["frequencies"],
-                              "rows": room["rows"]})
+                              "rows": {**room["rows"],
+                                       **room["sections"].get(ROOM_SECTION_MEAN, {}),
+                                       **room["sections"].get(ROOM_SECTION_STATISTICAL, {})}})
     result["surface"] = None if room is None else room["surface"]
 
     raylog = project.existing_result_path("raylog")

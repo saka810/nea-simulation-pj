@@ -9,6 +9,7 @@ GUI（`app.py`）とコマンドラインの両方からここを呼ぶので、
 """
 
 import os
+import re
 from time import perf_counter
 import receiver_grid
 import opening_flux
@@ -1726,6 +1727,24 @@ def _face_count(project):
     return _FACE_COUNT_CACHE[key]
 
 
+def cli_progress():
+    """CLI の計算ごとに、段階の切替と 5% 区間の変化を標準出力へ表示する。"""
+    previous = None
+
+    def report(stage, fraction=None):
+        nonlocal previous
+        # 開口点の通し番号だけが変わる通知も同じ段階として間引く。
+        name = re.sub(r"開口点 \d+/\d+$", "開口点", stage)
+        percent = None if fraction is None else int(fraction * 100)
+        current = (name, None if percent is None else percent // 5)
+        if current != previous:
+            suffix = "" if percent is None else f" {percent}%"
+            print(f"[進捗] {stage}{suffix}", flush=True)
+            previous = current
+
+    return report
+
+
 def main():
     import argparse
 
@@ -1750,9 +1769,10 @@ def main():
         return
     if a.conditions is not None:
         run_conditions(project, a.conditions or None,
-                       make_figures=not a.no_figures)
+                       make_figures=not a.no_figures, progress=cli_progress())
         return
-    run(project, make_figures=not a.no_figures, reuse_paths=not a.no_reuse)
+    run(project, make_figures=not a.no_figures, reuse_paths=not a.no_reuse,
+        progress=cli_progress())
 
 
 if __name__ == "__main__":

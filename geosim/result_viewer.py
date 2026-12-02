@@ -32,7 +32,6 @@
 """
 
 import argparse
-import csv
 import json
 import os
 import re
@@ -546,21 +545,14 @@ class Results:
         if not table:
             return {}
         sections = table["sections"]
-        # ★面積（3 列目）はファイルから直に読む。`read_sectioned_table` の 'values' は
-        #   項目名で引くので、同じ名前が後の区分（垂直入射など。面積は空欄）に
-        #   出てくると上書きされて空になる
-        areas = {}
-        with open(self._room_path(cond), encoding="utf-8-sig", newline="") as f:
-            for row in csv.reader(f):
-                if len(row) > 2 and row[0].strip() == pj.ROOM_SECTION_MATERIALS:
-                    try:
-                        areas[row[1].strip()] = float(row[2])
-                    except ValueError:
-                        pass
         materials = []
         for section, item in table["order"]:
             if section == pj.ROOM_SECTION_MATERIALS:
-                materials.append({"name": item, "area": areas.get(item),
+                try:
+                    area = float(table["section_values"][section][item])
+                except ValueError:
+                    area = None
+                materials.append({"name": item, "area": area,
                                   "alpha": _round(sections[section][item], 4)})
         mean = sections.get(pj.ROOM_SECTION_MEAN, {}).get("平均吸音率")
         return {"bands": [float(f) for f in table["frequencies"]], "materials": materials,

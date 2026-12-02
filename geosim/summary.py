@@ -164,7 +164,7 @@ def _statistical_rows(project):
     # 「room」は受音点に依らない（`pj.SHARED_RESULTS`）ので `結果/` 直下を見る
     room = pj.read_room_csv(project.existing_result_path("room"))
     if room is not None:
-        return room["rows"]
+        return room["sections"].get(pj.ROOM_SECTION_STATISTICAL, {})
     _, values = _read(os.path.join(project.folder, pj.RESULT_DIR,
                                    "rt_statistical.csv"))
     return values
@@ -282,13 +282,14 @@ def write_level_summary(project, verbose=True):
         frequencies = frequencies if frequencies is not None else table["frequencies"]
         # ★音源距離は独立した行（2026-09-05）。**昔のファイルも読める**ように、
         #   以前の置き場（音源パワーレベルの行の 3 列目）も見る
-        distance = (table["values"].get("音源距離_m")
-                    or table["values"].get("音源パワーレベル_dB", ""))
+        reference = table["section_values"].get("参考", {})
+        distance = reference.get("音源距離_m") or reference.get("音源パワーレベル_dB", "")
+        levels = {**table["sections"].get("音圧レベル", {}), **table["sections"].get("内訳", {})}
         for key in LEVEL_ROWS:
-            if key in table["rows"]:
+            if key in levels:
                 records.append((name, key, distance if key == "Lp_dB" else None,
-                                table["rows"][key]))
-                gathered[key].append(table["rows"][key])
+                                levels[key]))
+                gathered[key].append(levels[key])
     if frequencies is None:
         return None
 

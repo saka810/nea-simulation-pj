@@ -8582,6 +8582,51 @@ def test_ray_echogram():
                   ("echogram", "ray_comparison", "echogram_book")))
 
 
+def test_sectioned_material_values():
+    import tempfile
+    from pathlib import Path
+    import project as pj
+    import table as tb
+
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "室.csv"
+        path.write_text("区分,項目,値,125\n材料別の吸音率,壁,12.5,0.2\n"
+                        "安全率,壁,0.8,\n材料別の吸音率（垂直入射）,壁,,0.4\n",
+                        encoding="utf-8")
+        room = pj.read_room_csv(path)
+        check("同名の安全率と垂直入射の行があっても材料面積を読み戻せる",
+              room["surface"]["total_area"] == 12.5)
+        table = tb.read_sectioned_table(path)
+        check("区分別に面積・安全率・空欄を区別する",
+              [items["壁"] for items in table.get("section_values", {}).values()]
+              == ["12.5", "0.8", ""])
+        check("互換の辞書は最初の有効な面積と帯域を返す",
+              table["values"]["壁"] == "12.5" and table["rows"]["壁"][0] == .2)
+        check("同名項目を識別でき、後の区分の帯域値も残る",
+              table["duplicate_items"] == {"壁"}
+              and table["sections"][pj.ROOM_SECTION_NORMAL]["壁"][0] == .4)
+
+
+def test_cli_progress():
+    from contextlib import redirect_stdout
+    import run_project as rp
+
+    report = rp.cli_progress()
+    output = io.StringIO()
+    with redirect_stdout(output):
+        for fraction in (None, None, 0, .04, .05, .05, .09, .42, 1, 1):
+            report("音線追跡（共有）", fraction)
+        report("バックトレース", 0)
+        report("開口点 1/200", 0)
+        report("開口点 2/200", .005)
+    lines = output.getvalue().splitlines()
+    check("CLI は段階名と割合を表示し、同じ 5% 区間を間引く",
+          lines[:-2] == ["[進捗] 音線追跡（共有）" + suffix
+                         for suffix in ("", " 0%", " 5%", " 42%", " 100%")])
+    check("CLI は段階の切替を表示し、開口点の番号だけの変化は間引く",
+          lines[-2:] == ["[進捗] バックトレース 0%", "[進捗] 開口点 1/200 0%"])
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -8616,7 +8661,7 @@ def main():
                test_reflection_filter_and_contribution, test_plane_matching,
                test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models,
                test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber,
-               test_ray_echogram):
+               test_ray_echogram, test_sectioned_material_values, test_cli_progress):
         fn()
 
     failed = [name for name, ok in _results if not ok]

@@ -136,6 +136,9 @@ def read_sectioned_table(path):
     戻り値: dict
         'frequencies' (nf,)
         'sections'  {区分: {項目: (nf,)}}
+        'section_values' {区分: {項目: 3 列目の文字列}}
+        'duplicate_items' 複数行に現れた項目名の集合。互換の rows / values は
+                          それぞれ最初の空でない行を採る（全行が空なら空）。
         'rows'      {項目: (nf,)}         区分をまたいで平らにしたもの
         'values'    {項目: str}           3 列目（周波数に依らない値。文字列のまま）
         'labels'    (区分の見出し, 項目の見出し, 値の見出し)
@@ -157,16 +160,24 @@ def read_sectioned_table(path):
 
     header = table[0]
     frequencies = np.array([number(c) for c in header[3:]])
-    sections, rows, values, order = {}, {}, {}, []
+    sections, section_values, rows, values, order = {}, {}, {}, {}, []
+    duplicate_items = set()
     for row in table[1:]:
         section, item = row[0].strip(), row[1].strip()
         band = np.array([number(c) for c in row[3:3 + len(frequencies)]])
+        value = row[2].strip() if len(row) > 2 else ""
         sections.setdefault(section, {})[item] = band
-        rows[item] = band
-        values[item] = (row[2].strip() if len(row) > 2 else "")
+        section_values.setdefault(section, {})[item] = value
+        if item in rows:
+            duplicate_items.add(item)
+        if item not in rows or np.isnan(rows[item]).all():
+            rows[item] = band
+        if not values.get(item):
+            values[item] = value
         order.append((section, item))
     return {"frequencies": frequencies, "sections": sections, "rows": rows,
-            "values": values, "order": order,
+            "values": values, "section_values": section_values, "order": order,
+            "duplicate_items": duplicate_items,
             "labels": (header[0].strip(), header[1].strip(), header[2].strip())}
 
 
