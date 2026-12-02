@@ -8213,10 +8213,9 @@ def test_wedge_absorber():
     check("図7(c) 50 Hzで流れ抵抗とともに近似の差が拡大", np.all(errors[1]>errors[0]))
 
     from unittest.mock import patch
+    from matplotlib import rc_context
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
-    import wedge_gui as gui
-
     air_only = (4000, 0, 0, .15, .2)
     magnitude, alpha = wedge.band_reflection([63, 125, 250], *air_only)
     check("帯域平均：空気層と剛壁で |R|=1、吸音率=0",
@@ -8253,76 +8252,182 @@ def test_wedge_absorber():
           any("熱緩和 f_T = 747 Hz" in n for n in notes)
           and not any("流れ抵抗 4000" in t.get_text() for t in bare.texts))
 
-    values = dict(gui.DEFAULT_INPUTS, dimensions=gui.LEGACY, taper_length="270",
-                  cut_length="70", air_length="20", reference_plane="50")
-    args = gui.reflection_arguments(values)
-    check("GUI 入力：旧 EXE 寸法と位相の基準面を mm から m に変換",
+    from dataclasses import asdict, replace
+    import json
+    from openpyxl import load_workbook
+    import wedge_project as wp
+    import wedge_report as wr
+
+    condition = wp.Condition(dimensions=wp.LEGACY, taper_length="270",
+                             cut_length="70", air_length="20", reference_plane="50")
+    args = wp.reflection_arguments(condition)
+    check("楔プロジェクト：旧 EXE の寸法と位相の基準面を mm から m に変換",
           np.allclose([args[key] for key in ("taper_length", "cut_length", "air_length",
                                            "reference_plane")], [.2, .07, .02, .05]))
-    for mode, taper in [(gui.REMAINING, "200"), (gui.LEGACY, "250")]:
-        args = gui.reflection_arguments(dict(values, dimensions=mode, tip_mode=gui.CUT_WIDTH,
-                                             taper_length=taper, cut_width="40"))
-        check(f"GUI 入力：カット面の幅から切り落とし長へ換算（{mode}）",
+    for mode, taper in [(wp.REMAINING, "200"), (wp.LEGACY, "250")]:
+        args = wp.reflection_arguments(replace(condition, dimensions=mode, tip_mode=wp.CUT_WIDTH,
+                                               taper_length=taper, cut_width="40"))
+        check(f"楔プロジェクト：カット面の幅を切り落とし長に換算（{mode}）",
               np.allclose([args["taper_length"], args["cut_length"]], [.2, .05]))
     refused = 0
     for invalid in ({"cut_length": "300"}, {"segments": "2.5"}, {"temperature": "nan"},
-                    {"tip_mode": gui.CUT_WIDTH, "cut_width": "200"}):
+                    {"tip_mode": wp.CUT_WIDTH, "cut_width": "200"}):
         try:
-            gui.reflection_arguments(dict(values, **invalid))
+            wp.reflection_arguments(replace(condition, **invalid))
         except ValueError:
             refused += 1
-    check("GUI 入力：不正な寸法・整数・非有限値に ValueError", refused == 4)
+    check("楔プロジェクト：不正な寸法・整数・非有限値に ValueError", refused == 4)
 
-    import tkinter as tk
-    try:
-        root = tk.Tk()
-    except tk.TclError as error:
-        print(f"  GUI 確認は省略（Tk を起動できません: {error}）")
-    else:
-        root.withdraw()
+    first = wp.Condition(name="標準", taper_length="0", base_length="150")
+    second = replace(first, name="変更案", key=wp.new_id(), series=1, flow_resistance="5000")
+    project = wp.Project([first, second], wp.FrequencySettings(wp.BAND, "125", "160"))
+    project.doc.project_name = "検証物件"
+    results = wp.calculate_project(project)
+    check("楔プロジェクト：複数条件で共通の周波数、帯域平均では位相なし",
+          set(results) == {first.key, second.key}
+          and all(np.array_equal(r.frequencies, [125, 160]) and set(r.rows) == {"|R|", "吸音率"}
+                  and all(v.shape == (2,) for v in r.rows.values()) for r in results.values())
+          and not np.allclose(results[first.key].rows["|R|"], results[second.key].rows["|R|"]))
+    key = project.calculation_key()
+    shuffled = wp.Project([replace(second, compare=False), replace(first, name="名称を変更")], project.frequency)
+    check("楔プロジェクト：比較の選択・条件名・並びを変えても計算結果を再利用",
+          shuffled.calculation_key() == key)
+    for mode, count in ((wp.THIRD, 2), (wp.OCTAVE, 1), (wp.SINGLE, 2), (wp.CONTINUOUS, None)):
+        settings = wp.FrequencySettings(mode, "125", "160", "160,125")
+        r = wp.calculate_project(wp.Project([first], settings))[first.key]
+        check(f"楔プロジェクト：{mode}の周波数と位相",
+              len(r.frequencies) == (count if count is not None else len(r.curve_frequencies))
+              and "位相_rad" in r.rows and r.rows["位相_rad"].shape == r.frequencies.shape)
+
+    pages = wr.report_pages(project)
+    check("楔帳票：A4 縦 2 ページと A4 横 1 ページ",
+          [page.kind for page in pages] == ["detail", "detail", "comparison"])
+    for index, dimensions in ((0, (210, 297)), (2, (297, 210))):
+        figure = Figure()
+        canvas = FigureCanvasAgg(figure)
+        wr.draw_page(figure, project, results, pages, index)
+        with rc_context(wr.report_style()):
+            canvas.draw()
+        check(f"楔帳票：Agg で A4 {dimensions[0]}×{dimensions[1]} mm を描画",
+              np.allclose(figure.get_size_inches() * 25.4, dimensions) and len(figure.axes) >= 2)
+    project.doc.date = "2026/12/3"
+    template = "{日付}|{ページ}/{総ページ}|{ページ名}|{条件名}|{条件数}|{プロジェクト}"
+    check("楔帳票：変数 7 種と既定の会社名",
+          wr.expand_variables(template, pages[2], project, 2, 3)
+          == "2026/12/3|3/3|条件比較 1|標準、変更案|2|検証物件"
+          and project.doc.footer_left == "日本環境アメニティ株式会社")
+    many = wp.Project([wp.Condition(series=i) for i in range(23)])
+    many.doc.detail = False
+    check("楔帳票：比較条件の自動分割は 1 ページ 10 条件まで",
+          [len(page.keys) for page in wr.report_pages(many)] == [10, 10, 3])
+    project.doc.comparison_groups = [[second.key], [first.key, second.key]]
+    check("楔帳票：比較ページごとに指定した条件を反映",
+          [page.keys for page in wr.report_pages(project)[2:]] == [(second.key,), (first.key, second.key)])
+
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        project_path = folder / "楔.json"
+        wp.save_project(project_path, project)
+        payload = json.loads(project_path.read_text(encoding="utf-8"))
+        payload["将来の鍵"] = True
+        payload["conditions"][0]["追加の鍵"] = True
+        project_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        check("楔プロジェクト：版番号付き JSON の往復と未知の鍵の読み飛ばし",
+              payload["version"] == wp.VERSION and wp.load_project(project_path) == project)
+        old = {"inputs": {**asdict(first), **asdict(project.frequency)},
+               "comparison_label": "旧版の条件", "metric": "|R|", "auto_calculate": False}
+        project_path.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
+        imported = wp.load_project(project_path)
+        check("楔プロジェクト：旧画面の単一条件 JSON を読み込む",
+              imported.frequency == project.frequency
+              and imported.conditions == [replace(first, name="旧版の条件")])
+        report_path = folder / "楔帳票"
+        files = wr.save_report(report_path, project, results, pages, pdf=True, png=True)
+        check("楔帳票：全ページの PDF と各ページの PNG",
+              len(files) == 4 and files[0].read_bytes().startswith(b"%PDF")
+              and all(path.read_bytes().startswith(b"\x89PNG") for path in files[1:]))
+        xlsx = wr.export_excel(folder / "楔.xlsx", project, results)
+        book = load_workbook(xlsx)
         try:
-            errors = []
-            root.report_callback_exception = lambda kind, error, tb: errors.append(str(error))
-            app = gui.WedgeApp(root)
-            app.auto.set(False)
-            app.inputs["taper_length"].set("0")
-            app.inputs["frequency_mode"].set(gui.BAND)
-            app.inputs["f_min"].set("125")
-            app.inputs["f_max"].set("125")
-            app.request_calculation()
-
-            def wait_for_result():
-                if app.result is not None or errors:
-                    root.quit()
-                else:
-                    root.after(50, wait_for_result)
-
-            root.after(50, wait_for_result)
-            root.after(12000, root.quit)
-            root.mainloop()
-            check("GUI：Tk で帯域平均を計算し表から位相行を省く",
-                  app.result is not None and len(app.tree.get_children()) == 2 and not errors,
-                  app.status.get())
-            with tempfile.TemporaryDirectory() as folder:
-                output = Path(folder) / "楔.csv"
-                with patch.object(gui.filedialog, "asksaveasfilename", return_value=str(output)), \
-                     patch.object(gui.dd, "remember"):
-                    app._save()
-                condition_file = output.with_name("楔_条件.json")
-                outputs = [output, condition_file, output.with_name("楔_形状.png"),
-                           output.with_name("楔_グラフ.png")]
-                check("GUI：CSV、形状とグラフの PNG、条件 JSON を保存",
-                      all(path.is_file() and path.stat().st_size > 0 for path in outputs),
-                      app.status.get())
-                app.inputs["flow_resistance"].set("5000")
-                with patch.object(gui.filedialog, "askopenfilename",
-                                  return_value=str(condition_file)), patch.object(gui.dd, "remember"):
-                    app._open()
-                check("GUI：条件 JSON の読み戻しで全入力と自動計算を復元",
-                      app.result is not None and app._snapshot() == app.result.inputs
-                      and not app.auto.get())
+            check("楔帳票：Excel は周波数・計算値を数値で保存",
+                  book.sheetnames == ["条件", "音圧反射率", "吸音率"]
+                  and book["音圧反射率"]["C1"].value == 125
+                  and np.isclose(book["音圧反射率"]["C2"].value, results[first.key].rows["|R|"][0]))
         finally:
-            root.destroy()
+            book.close()
+        csv_path = wr.export_csv(folder / "楔.csv", project, results)
+        with csv_path.open(encoding="utf-8-sig") as stream:
+            header = stream.readline().strip()
+            check("楔帳票：CSV は横に周波数、全条件の指標を行に出す",
+                  header == "条件／指標,125,160" and len(stream.readlines()) == 4)
+
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+    import wedge_gui as gui
+
+    def wait_for_calculation(window):
+        loop = QEventLoop()
+        timer = QTimer(loop, singleShot=True, interval=30000)
+        timer.timeout.connect(loop.quit)
+        window._thread.finished.connect(loop.quit)
+        timer.start()
+        loop.exec()
+
+    with patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen", "DIALOG_DIRS_NO_PERSIST": "1"}):
+        app = QApplication.instance() or QApplication([])
+        gui.theme.apply(app)
+        window = gui.MainWindow(wp.Project([first], project.frequency))
+        window.show()
+        try:
+            window.duplicate_condition()
+            window.condition_inputs["flow_resistance"].setText("5200")
+            window.rail.set_current(1)
+            window.request_calculation()
+            wait_for_calculation(window)
+            app.processEvents()
+            check("楔画面：PySide6 の別スレッドで 2 条件を計算し、帯域平均を表に表示",
+                  window.current_results and window.result_table.rowCount() == 2
+                  and window.result_table.columnCount() == 4
+                  and window.calculation_status.text().startswith("2 条件"),
+                  window.calculation_status.text())
+            window.rail.set_current(2)
+            window.preview.canvas.draw()
+            window._step_preview(2)
+            window.preview.canvas.draw()
+            check("楔画面：同じプレビューで A4 縦から A4 横へ切り替える",
+                  len(window.pages) == 3 and window.pages[window.preview_index].kind == "comparison"
+                  and np.allclose(window.preview.canvas.figure.get_size_inches() * 25.4,
+                                  [297, 210], atol=1))
+            with tempfile.TemporaryDirectory() as folder:
+                window.doc_inputs["output_dir"].setText(folder)
+                for key, _ in gui.FORMATS:
+                    window.doc_inputs[key].setChecked(True)
+                with patch.object(gui.QMessageBox, "warning") as warning, patch.object(gui.dd, "remember"):
+                    window.export_button.click()
+                check("楔画面：出力ボタンで 4 形式を一括保存",
+                      not warning.called and len(list(Path(folder).glob("*"))) == 6
+                      and "6 ファイル" in window.output_status.text())
+            window.frequency_inputs["f_max"].setText("200")
+            window.redraw_preview()
+            check("楔画面：入力変更後は古い結果と表示し、プレビューと出力を停止",
+                  not window.current_results and not window.export_button.isEnabled()
+                  and window.preview.canvas.isHidden() and "古い" in window.calculation_status.text())
+            previous = window.results
+            window.request_calculation()
+            window.frequency_inputs["f_max"].setText("400")
+            wait_for_calculation(window)
+            app.processEvents()
+            check("楔画面：計算中に入力が変わった場合は完了結果を採用しない",
+                  window.results is previous and not window.current_results and not window.export_button.isEnabled())
+        finally:
+            if window._thread is not None:
+                window._thread.quit()
+                window._thread.wait()
+                app.processEvents()
+            window.dirty = False
+            window.close()
+            app.processEvents()
+
 
 
 def main():

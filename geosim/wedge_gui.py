@@ -1,588 +1,1176 @@
-"""吸音楔の寸法確認と反射係数の比較画面。"""
+"""PySide6 版の吸音楔の条件入力・計算・帳票出力。"""
 
-import json
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import replace
+import math
 from pathlib import Path
-from queue import Empty, Queue
-from threading import Thread
-import tkinter as tk
-from tkinter import filedialog, ttk
+import sys
+from tempfile import TemporaryDirectory
 
-import numpy as np
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from PySide6.QtCore import QObject, QPointF, QRect, QSize, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPixmap, QPolygonF
+from PySide6.QtWidgets import (
+    QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
+    QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter, QSpinBox, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
+)
+from matplotlib import rc_context
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from matplotlib.ticker import FixedLocator, FuncFormatter
 
-import absorption as ab
 import dialog_dirs as dd
 import plots
-from table import write_frequency_table
 import wedge_absorber as wa
+import wedge_project as model
+import wedge_report as report
+import wedge_theme as theme
+from wedge_shell import Page, PageStack, StepRail
 
 
-REMAINING = "残存テーパ＋切り落とし"
-LEGACY = "旧 EXE（TL＝切断前、CL）"
-CUT_LENGTH = "切り落とし長"
-CUT_WIDTH = "カット面の幅"
-ISOTHERMAL = "等温"
-RELAXATION = "熱緩和"
-THIRD = "1/3 オクターブ中心"
-BAND = "1/3 オクターブ帯域平均"
-OCTAVE = "1/1 オクターブ中心"
-SINGLE = "単一周波数"
-CONTINUOUS = "連続（1/24 oct）"
-FREQUENCY_MODES = (THIRD, BAND, OCTAVE, SINGLE, CONTINUOUS)
-METRICS = {"|R|": "|R|", "吸音率": "吸音率 α", "位相_rad": "位相 [rad]"}
-DEFAULT_INPUTS = {
-    "flow_resistance": "4000", "ry_ratio": "1.0", "thermal": ISOTHERMAL,
-    "auto_thermal": True, "relaxation_frequency": "1000", "temperature": "20",
-    "dimensions": REMAINING, "taper_length": "200", "tip_mode": CUT_LENGTH,
-    "cut_length": "0", "cut_width": "0", "base_length": "100", "air_length": "0",
-    "width": "200", "reference_plane": "0", "segments": "20", "modes": "2",
-    "frequency_mode": THIRD, "f_min": "50", "f_max": "1000", "frequencies": "125",
-}
+PROJECT_FILTER = "吸音楔プロジェクト (*.json);;すべてのファイル (*)"
+FORMATS = (("pdf", "PDF（全ページ）"), ("png", "PNG（ページごと）"),
+           ("excel", "Excel"), ("csv", "CSV"))
+ALIGN_CENTER = Qt.AlignmentFlag.AlignCenter
+CHECKED = Qt.CheckState.Checked
+UNCHECKED = Qt.CheckState.Unchecked
+USER_ROLE = Qt.ItemDataRole.UserRole
+HEADER_FIELDS = ("header_left", "header_center", "header_right")
+FOOTER_FIELDS = ("footer_left", "footer_center", "footer_right")
+DOCUMENT_FIELDS = (("recipient", "宛先"), ("project_name", "物件名"), ("title", "表題"),
+                   ("date", "日付"))
+CONDITION_FIELDS = (
+    ("材料", (
+        ("flow_resistance", "流れ抵抗 [Pa·s/m²]", 100),
+        ("ry_ratio", "流れ抵抗比 r_y/r_x", .1),
+        ("thermal", "体積弾性率", (model.ISOTHERMAL, model.RELAXATION)),
+        ("auto_thermal", "熱緩和 f_T", "流れ抵抗から見積もる"),
+        ("relaxation_frequency", "熱緩和 f_T [Hz]", 10),
+        ("temperature", "温度 [℃]", 1),
+    )),
+    ("形状寸法 [mm]", (
+        ("dimensions", "寸法の入れ方", (model.REMAINING, model.LEGACY)),
+        ("taper_length", "残存テーパ長 T", 10),
+        ("base_length", "ベース長 B", 10),
+        ("air_length", "背後の空気層", 10),
+        ("width", "ベース全幅 W", 10),
+        ("tip_mode", "先端の入れ方", (model.CUT_LENGTH, model.CUT_WIDTH)),
+        ("cut_length", model.CUT_LENGTH, 1),
+        ("cut_width", model.CUT_WIDTH, 1),
+    )),
+    ("計算", (
+        ("segments", "テーパの段数", 1),
+        ("modes", "モード数", 1),
+        ("reference_plane", "位相の基準面 [mm]", 1),
+    )),
+)
 
 
-def _number(values, key, label, convert=float):
+def button(label, callback, role="quiet"):
+    control = theme.set_role(QPushButton(label), role)
+    control.clicked.connect(callback)
+    return control
+
+
+def combo(labels, callback):
+    control = QComboBox()
+    control.addItems(labels)
+    control.currentTextChanged.connect(callback)
+    return control
+
+
+def check_box(label, callback):
+    control = QCheckBox(label)
+    control.toggled.connect(callback)
+    return control
+
+
+def block(widget, method, value):
+    previous = widget.blockSignals(True)
     try:
-        return convert(values[key])
-    except (TypeError, ValueError):
-        kind = "整数" if convert is int else "数値"
-        raise ValueError(f"{label}には{kind}を入力してください") from None
+        method(value)
+    finally:
+        widget.blockSignals(previous)
 
 
-def reflection_arguments(values):
-    """画面の文字列と mm 寸法を計算 API の引数に変換する（Tk に依存しない）。"""
-    def metres(key, label):
-        return _number(values, key, label) / 1000
-
-    taper = metres("taper_length", "テーパ長")
-    base = metres("base_length", "ベース長")
-    air = metres("air_length", "空気層")
-    width = metres("width", "ベース幅 W")
-    legacy = values["dimensions"] == LEGACY
-    if values["tip_mode"] == CUT_WIDTH:
-        cut = wa.cut_length_from_width(taper, width, metres("cut_width", CUT_WIDTH),
-                                       legacy=legacy)
-    else:
-        cut = metres("cut_length", CUT_LENGTH)
-    dimensions = (wa.from_legacy_dimensions(taper, base, air, cut, width) if legacy else
-                  dict(taper_length=taper, base_length=base, air_length=air,
-                       width=width, cut_length=cut))
-    thermal = "relaxation" if values["thermal"] == RELAXATION else "isothermal"
-    manual_thermal = thermal == "relaxation" and not values["auto_thermal"]
-    args = dict(
-        **dimensions, flow_resistance=_number(values, "flow_resistance", "流れ抵抗"),
-        ry_ratio=_number(values, "ry_ratio", "流れ抵抗比"),
-        temperature=_number(values, "temperature", "温度"),
-        reference_plane=metres("reference_plane", "位相の基準面"),
-        segments=_number(values, "segments", "段数", int),
-        modes=_number(values, "modes", "モード数", int),
-    )
-    wa._check_inputs(**args)
-    args.update(thermal=thermal, relaxation_frequency=(
-        _number(values, "relaxation_frequency", "熱緩和の周波数") if manual_thermal else None))
-    return args
+def scroll_panel(widget):
+    scroll = QScrollArea()
+    scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+    scroll.setWidgetResizable(True)
+    scroll.setWidget(widget)
+    return scroll
 
 
-@dataclass
-class ReflectionResult:
-    frequencies: np.ndarray
-    rows: dict
-    curve_frequencies: np.ndarray
-    curve_rows: dict
-    cutoff: float | None
-    mode: str
-    label: str
-    inputs: dict
+class NumericInput(QAbstractSpinBox):
+    """文字入力をそのままモデルに渡し、計算 API の検査結果を表示する。"""
 
+    textChanged = Signal(str)
 
-def _reflection_rows(reflection):
-    return {"|R|": abs(reflection), "位相_rad": np.angle(reflection),
-            "吸音率": wa.absorption_coefficient(reflection)}
+    def __init__(self, step, integer=False):
+        super().__init__()
+        self.step = step
+        self.convert = int if integer else float
+        self.lineEdit().textChanged.connect(self.textChanged)
 
+    def setText(self, text):
+        self.lineEdit().setText(text)
 
-def calculate(values, args):
-    """表の点と連続曲線を計算する。ワーカースレッドから呼び出す。"""
-    mode = values["frequency_mode"]
-    if mode == SINGLE:
+    def stepEnabled(self):
+        return self.StepEnabledFlag.StepUpEnabled | self.StepEnabledFlag.StepDownEnabled
+
+    def stepBy(self, steps):
         try:
-            frequencies = wa._check_frequencies(
-                [float(part.strip()) for part in values["frequencies"].split(",")])
+            value = self.convert(self.lineEdit().text())
         except ValueError:
-            raise ValueError("周波数は正の数をカンマで区切って入力してください") from None
-        low, high = min(frequencies), max(frequencies)
-    else:
-        low = _number(values, "f_min", "周波数の下限")
-        high = _number(values, "f_max", "周波数の上限")
-    curve_frequencies = wa.frequency_grid(low, high)
-    if mode in (THIRD, BAND, OCTAVE):
-        nominal = ab.THIRD_OCTAVE_NOMINAL if mode != OCTAVE else ab.THIRD_OCTAVE_NOMINAL[1::3]
-        frequencies = np.array([f for f in nominal if low <= f <= high])
-        if not frequencies.size:
-            raise ValueError("指定範囲に中心周波数の呼び値がありません")
-        if mode == BAND:
-            magnitude, absorption = wa.band_reflection(frequencies, **args)
-            rows = {"|R|": magnitude, "吸音率": absorption}
+            return
+        if math.isfinite(value):
+            updated = value + steps * self.step
+            self.setText(str(updated) if self.convert is int else f"{updated:.12g}")
+
+
+class ShapeNote(QLabel):
+    """形状図の注記を 1 行で表示し、全文はツールチップで読めるようにする。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def set_note(self, value):
+        self.setToolTip(value)
+        self.setAccessibleDescription(value)
+        self._fit()
+
+    def _fit(self):
+        self.setText(self.fontMetrics().elidedText(self.toolTip(), Qt.TextElideMode.ElideRight, self.width()))
+
+    def resizeEvent(self, event):
+        self._fit()
+        super().resizeEvent(event)
+
+
+class CalculationWorker(QObject):
+    completed = Signal(object, object)
+
+    def __init__(self, project):
+        super().__init__()
+        self.project = project
+
+    @Slot()
+    def run(self):
+        try:
+            results = model.calculate_project(self.project)
+        except Exception as error:
+            self.completed.emit(None, error)
         else:
-            rows = _reflection_rows(wa.wedge_reflection(ab.exact_midband(frequencies), **args))
-    elif mode == SINGLE:
-        rows = _reflection_rows(wa.wedge_reflection(frequencies, **args))
-    curve_rows = _reflection_rows(wa.wedge_reflection(curve_frequencies, **args))
-    if mode == CONTINUOUS:
-        frequencies, rows = curve_frequencies, curve_rows
-    cutoff = wa.cutoff_frequency(**args, f_min=min(10., low), f_max=high)
-    label = f"{args['flow_resistance']:g}・{values['thermal']}"
-    return ReflectionResult(frequencies, rows, curve_frequencies, curve_rows, cutoff,
-                            mode, label, values)
+            self.completed.emit(results, None)
 
 
-class WedgeApp:
-    def __init__(self, root):
-        self.root = root
-        root.title("吸音楔の計算 — NEA GeoSim")
-        root.geometry("1160x860")
-        root.minsize(820, 620)
-        plots.use_japanese_font()
-        self.inputs = {key: (tk.BooleanVar if isinstance(value, bool) else tk.StringVar)(
-            root, value=value) for key, value in DEFAULT_INPUTS.items()}
-        self.auto = tk.BooleanVar(root, value=True)
-        self.metric = tk.StringVar(root, value="|R|")
-        self.label = tk.StringVar(root)
-        self.status = tk.StringVar(root)
-        self.cut_note = tk.StringVar(root)
-        self.thermal_note = tk.StringVar(root)
-        self.shape_note = tk.StringVar(root)
-        self.result = None
-        self.comparisons = []
-        self._revision = 0
-        self._shape_timer = self._auto_timer = None
-        self._loading = self._working = False
-        self._pending = None
-        self._finished = Queue()
-        self.entries = {}
-        self._build()
-        for variable in self.inputs.values():
-            variable.trace_add("write", self._input_changed)
-        self._input_changed()
-        self._poll_results()
+class A4Canvas(FigureCanvasQTAgg):
+    """TubeAnalyzer の A4Canvas と同じく、用紙の寸法を保って表示の縮尺を変える。"""
 
-    def _build(self):
-        frame = ttk.Frame(self.root, padding=10)
-        frame.pack(fill="both", expand=True)
-        frame.columnconfigure(1, weight=1)
-        frame.rowconfigure(0, weight=1)
-        left = ttk.Frame(frame, padding=(0, 0, 10, 0))
-        left.grid(row=0, column=0, sticky="nsew")
-        left.rowconfigure(0, weight=1)
-        pane = tk.Canvas(left, width=343, highlightthickness=0)
-        pane.grid(row=0, column=0, sticky="nsew")
-        scrollbar = ttk.Scrollbar(left, orient="vertical", command=pane.yview)
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        pane.configure(yscrollcommand=scrollbar.set)
-        form = ttk.Frame(pane, padding=(0, 0, 6, 0))
-        window = pane.create_window(0, 0, anchor="nw", window=form)
-        form.bind("<Configure>", lambda event: pane.configure(scrollregion=pane.bbox("all")))
-        pane.bind("<Configure>", lambda event: pane.itemconfigure(window, width=event.width))
-        self._build_inputs(form)
-        for widget in (pane, form, *form.winfo_children()):
-            self._bind_scroll(widget, pane)
+    def __init__(self):
+        super().__init__(Figure(facecolor="white"))
 
-        actions = ttk.Frame(left, padding=(0, 8, 0, 0))
-        actions.grid(row=1, column=0, columnspan=2, sticky="ew")
-        ttk.Button(actions, text="計算", command=self.request_calculation).grid(
-            row=0, column=0, sticky="ew", padx=(0, 5), pady=2)
-        ttk.Checkbutton(actions, text="自動計算", variable=self.auto, command=self._auto_changed
-                        ).grid(row=0, column=1, sticky="w")
-        ttk.Button(actions, text="条件を開く…", command=self._open).grid(
-            row=1, column=0, sticky="ew", padx=(0, 5), pady=2)
-        self.save_button = ttk.Button(actions, text="結果を保存…", command=self._save)
-        self.save_button.grid(row=1, column=1, sticky="ew")
+    def resizeEvent(self, event):
+        width = self.figure.get_figwidth()
+        self.figure.set_dpi(max(10., event.size().width() * self.device_pixel_ratio / width))
+        super().resizeEvent(event)
 
-        tabs = ttk.Notebook(frame)
-        tabs.grid(row=0, column=1, sticky="nsew")
-        figures = ttk.Frame(tabs, padding=5)
-        table = ttk.Frame(tabs, padding=5)
-        tabs.add(figures, text="形状・グラフ")
-        tabs.add(table, text="表")
-        figures.columnconfigure(0, weight=1)
-        figures.rowconfigure(0, weight=1, uniform="figures")
-        figures.rowconfigure(3, weight=1, uniform="figures")
-        self.shape = Figure(figsize=(6.6, 3), layout="tight")
-        self.shape_ax = self.shape.subplots()
-        self.shape_canvas = FigureCanvasTkAgg(self.shape, master=figures)
-        self.shape_canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
-        # 計算条件の注記は狭い枠では楔に重なるので図の外に出す（保存する PNG には枠で入る）
-        ttk.Label(figures, textvariable=self.shape_note, foreground="#555", anchor="w").grid(
-            row=1, column=0, sticky="ew", padx=5, pady=(2, 4))
-        tools = ttk.Frame(figures, padding=(5, 0))
-        tools.grid(row=2, column=0, sticky="ew")
-        ttk.Label(tools, text="縦軸").pack(side="left")
-        axis = ttk.Combobox(tools, state="readonly", width=10, values=tuple(METRICS.values()))
-        axis.set(METRICS[self.metric.get()])
-        axis.pack(side="left", padx=(4, 10))
-        axis.bind("<<ComboboxSelected>>", lambda event: self._metric_changed(axis.current()))
-        self.axis_selector = axis
-        ttk.Label(tools, text="比較名").pack(side="left")
-        ttk.Entry(tools, textvariable=self.label, width=13).pack(side="left", padx=4)
-        self.compare_button = ttk.Button(tools, text="比較に残す", command=self._compare)
-        self.compare_button.pack(side="left", padx=(0, 4))
-        ttk.Button(tools, text="比較を消す", command=self._clear_comparisons).pack(side="left")
-        self.graph = Figure(figsize=(6.6, 3), layout="tight")
-        self.graph_ax = self.graph.subplots()
-        self.graph_canvas = FigureCanvasTkAgg(self.graph, master=figures)
-        self.graph_canvas.get_tk_widget().grid(row=3, column=0, sticky="nsew")
-        self._draw_graph()
+    def draw(self):
+        with rc_context(report.report_style()):
+            super().draw()
 
-        table.columnconfigure(0, weight=1)
-        table.rowconfigure(0, weight=1)
-        self.tree = ttk.Treeview(table, show=("tree", "headings"), selectmode="none")
-        self.tree.heading("#0", text="周波数 [Hz]")
-        self.tree.column("#0", width=105, stretch=False)
-        bar = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(xscrollcommand=bar.set)
-        self.tree.grid(row=0, column=0, sticky="nsew")
-        bar.grid(row=1, column=0, sticky="ew")
-        self.status_label = ttk.Label(frame, textvariable=self.status, anchor="w", wraplength=0)
-        self.status_label.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        self.status_label.bind("<Configure>", self._wrap_status)
 
-    def _wrap_status(self, event):
-        if event.width != self.root.winfo_pixels(self.status_label.cget("wraplength")):
-            self.status_label.configure(wraplength=event.width)
+class PaperPreview(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(300, 365)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setStyleSheet(f"background: {theme.BG};")
+        self.canvas = A4Canvas()
+        self.canvas.setParent(self)
+        self.canvas.hide()
+        self.message = theme.dim_label(QLabel("計算すると、ここで帳票を確認できます。", self))
+        self.message.setAlignment(ALIGN_CENTER)
+        self.message.setWordWrap(True)
+        self.size_mm = report.A4_DETAIL
 
-    def _bind_scroll(self, widget, pane):
-        if not isinstance(widget, ttk.Combobox):
-            widget.bind("<MouseWheel>", lambda event: pane.yview_scroll(
-                -1 if event.delta > 0 else 1, "units"))
-        widget.bind("<Button-4>", lambda event: pane.yview_scroll(-1, "units"))
-        widget.bind("<Button-5>", lambda event: pane.yview_scroll(1, "units"))
-        for child in widget.winfo_children():
-            self._bind_scroll(child, pane)
+    def sizeHint(self):
+        return QSize(590, 660)
 
-    def _build_inputs(self, form):
-        def group(title):
-            section = ttk.LabelFrame(form, text=title, padding=(7, 3))
-            section.pack(fill="x", pady=(0, 5))
-            section.columnconfigure(1, weight=1)
-            return section
+    def _place(self):
+        available = self.rect().adjusted(12, 12, -12, -12)
+        self.message.setGeometry(available)
+        width, height = self.size_mm
+        scale = min(available.width() / width, available.height() / height)
+        w, h = max(1, int(scale * width)), max(1, int(scale * height))
+        self.canvas.setGeometry(QRect((self.width() - w) // 2, (self.height() - h) // 2, w, h))
 
-        def field(section, row, key, label, choices=()):
-            caption = ttk.Label(section, text=label)
-            caption.grid(row=row, column=0, sticky="w", padx=(0, 5), pady=1)
-            widget = (ttk.Combobox(section, values=choices, state="readonly", width=19,
-                                   textvariable=self.inputs[key]) if choices else
-                      ttk.Entry(section, width=12, textvariable=self.inputs[key]))
-            widget.grid(row=row, column=1, sticky="ew", pady=1)
-            self.entries[key] = widget
-            return caption
+    def resizeEvent(self, event):
+        self._place()
+        super().resizeEvent(event)
 
-        material = group("材料")
-        field(material, 0, "flow_resistance", "流れ抵抗 [Pa·s/m²]")
-        field(material, 1, "ry_ratio", "流れ抵抗比 r_y/r_x")
-        field(material, 2, "thermal", "体積弾性率", (ISOTHERMAL, RELAXATION))
-        self.auto_thermal = ttk.Checkbutton(material, text="流れ抵抗から自動",
-                                            variable=self.inputs["auto_thermal"])
-        self.auto_thermal.grid(row=3, column=1, sticky="w")
-        field(material, 4, "relaxation_frequency", "熱緩和 f_T [Hz]")
-        ttk.Label(material, textvariable=self.thermal_note, foreground="#666").grid(
-            row=5, column=1, sticky="w")
-        field(material, 6, "temperature", "温度 [℃]")
+    def show_message(self, message):
+        self.canvas.hide()
+        self.message.setText(message)
+        self.message.show()
 
-        geometry = group("形状寸法 [mm]")
-        field(geometry, 0, "dimensions", "寸法の入れ方", (REMAINING, LEGACY))
-        self.taper_caption = field(geometry, 1, "taper_length", "残存テーパ長")
-        field(geometry, 2, "tip_mode", "先端の指定", (CUT_LENGTH, CUT_WIDTH))
-        self.cut_labels = [
-            field(geometry, 3, "cut_length", CUT_LENGTH),
-            field(geometry, 3, "cut_width", CUT_WIDTH),
-        ]
-        ttk.Label(geometry, textvariable=self.cut_note, foreground="#666").grid(
-            row=4, column=0, columnspan=2, sticky="w")
-        field(geometry, 5, "base_length", "ベース長")
-        field(geometry, 6, "air_length", "空気層")
-        field(geometry, 7, "width", "ベース幅 W")
-        field(geometry, 8, "reference_plane", "位相の基準面")
+    def show_page(self, project, results, pages, index):
+        self.size_mm = pages[index].size_mm
+        report.draw_page(self.canvas.figure, project, results, pages, index)
+        self._place()
+        self.message.hide()
+        self.canvas.show()
+        self.canvas.draw_idle()
 
-        solver = group("計算")
-        field(solver, 0, "segments", "段数")
-        field(solver, 1, "modes", "モード数")
-        frequency = group("周波数 [Hz]")
-        field(frequency, 0, "frequency_mode", "方式", FREQUENCY_MODES)
-        field(frequency, 1, "f_min", "下限")
-        field(frequency, 2, "f_max", "上限")
-        field(frequency, 3, "frequencies", "周波数（カンマ区切り）")
 
-    def _snapshot(self):
-        return {key: variable.get() for key, variable in self.inputs.items()}
+def wedge_icon(condition):
+    pixmap = QPixmap(59, 32)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    try:
+        a = model.reflection_arguments(condition)
+    except ValueError:
+        return QIcon(pixmap)
+    taper, cut, base = a["taper_length"], a["cut_length"], a["base_length"]
+    if not taper and not base:
+        return QIcon(pixmap)
+    depth = taper + base
+    start = 4
+    scale = min(50 / depth, 26 / a["width"])
+    knee, end = start + taper * scale, start + depth * scale
+    half = a["width"] * scale / 2
+    face = half * wa._taper_fraction(taper, cut, 0) if taper else half
+    points = ((start, 16 - face), (knee, 16 - half), (end, 16 - half),
+              (end, 16 + half), (knee, 16 + half), (start, 16 + face))
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(condition.color))
+    painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in points]))
+    painter.end()
+    icon = QIcon(pixmap)
+    icon.addPixmap(pixmap, QIcon.Mode.Selected)
+    return icon
 
-    def _set_status(self, message, error=False):
-        self.status.set(message)
-        self.status_label.configure(foreground="#a51e22" if error else "")
 
-    def _cancel_timer(self, name):
-        timer = getattr(self, name)
-        if timer is not None:
-            self.root.after_cancel(timer)
-            setattr(self, name, None)
+class MainWindow(QMainWindow):
+    def __init__(self, project=None):
+        super().__init__()
+        self.project = project if project is not None else model.Project()
+        self.path = None
+        self.dirty = False
+        self._loading = False
+        self._thread = self._worker = None
+        self._result_key = None
+        self.results = None
+        self.result_mode = None
+        self.preview_index = 0
+        self.pages = []
+        self._last_doc_edit = None
+        self._condition_index = 0
+        self.resize(1460, 874)
+        self.setMinimumSize(960, 630)
 
-    def _input_changed(self, *_):
-        if self._loading:
-            return
-        self._revision += 1
-        self._pending = None
-        self.label.set("")
-        self._cancel_timer("_shape_timer")
-        self._shape_timer = self.root.after(300, self._draw_shape)
-        values = self._snapshot()
-        thermal = values["thermal"] == RELAXATION
-        self.auto_thermal.state(["!disabled" if thermal else "disabled"])
-        self.entries["relaxation_frequency"].state(
-            ["!disabled" if thermal and not values["auto_thermal"] else "disabled"])
-        width_mode = values["tip_mode"] == CUT_WIDTH
-        for index, key in enumerate(("cut_length", "cut_width")):
-            for widget in (self.cut_labels[index], self.entries[key]):
-                if index == width_mode:
-                    widget.grid()
+        root = QWidget()
+        layout = QHBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.rail, self.tabs = StepRail(), PageStack()
+        self.rail.setFixedWidth(174)
+        layout.addWidget(self.rail)
+        layout.addWidget(self.tabs, 1)
+        self.setCentralWidget(root)
+        self.shape_timer = QTimer(self, singleShot=True, interval=300)
+        self.shape_timer.timeout.connect(self.draw_shape)
+        self.preview_timer = QTimer(self, singleShot=True, interval=200)
+        self.preview_timer.timeout.connect(self.redraw_preview)
+        self._build_conditions()
+        self._build_calculation()
+        self._build_output()
+        self.rail.currentChanged.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(self._page_changed)
+        self.rail.set_current(0)
+        self._build_menu()
+        self._refresh_project()
+
+    def _add_page(self, name, content, bar=None):
+        self.tabs.addWidget(Page(name, content, bar))
+        self.rail.add_step(name, self.tabs.count())
+
+    def _page_changed(self, index):
+        self.rail.set_current(index)
+        if index == 2:
+            self.redraw_preview()
+
+    def _build_conditions(self):
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+        listing = QWidget()
+        column = QVBoxLayout(listing)
+        listing.setMinimumWidth(252)
+        column.addWidget(theme.heading("条件一覧"))
+        self.condition_list = QListWidget()
+        self.condition_list.setIconSize(QSize(59, 32))
+        self.condition_list.setSpacing(3)
+        self.condition_list.currentRowChanged.connect(self._select_condition)
+        self.condition_list.itemDoubleClicked.connect(lambda _: self.rename_condition())
+        column.addWidget(self.condition_list, 1)
+        for actions in ((("追加", self.add_condition), ("複製", self.duplicate_condition),
+                         ("削除", self.delete_condition)),
+                        (("名前変更", self.rename_condition), ("↑", lambda: self.move_condition(-1)),
+                         ("↓", lambda: self.move_condition(1)))):
+            row = QHBoxLayout()
+            for label, callback in actions:
+                control = button(label, callback)
+                if label in ("↑", "↓"):
+                    control.setToolTip("条件を上へ移動" if label == "↑" else "条件を下へ移動")
+                    control.setFixedWidth(34)
+                row.addWidget(control)
+            column.addLayout(row)
+        split.addWidget(listing)
+
+        form = QWidget()
+        fields = QVBoxLayout(form)
+        self.condition_inputs, self.condition_labels = {}, {}
+        for name, specs in CONDITION_FIELDS:
+            group = QGroupBox(name)
+            grid = QFormLayout(group)
+            for key, label, spec in specs:
+                if isinstance(spec, tuple):
+                    edit = combo(spec, lambda value, k=key: self._change_condition(k, value))
+                elif isinstance(spec, str):
+                    edit = check_box(spec, lambda value, k=key: self._change_condition(k, value))
                 else:
-                    widget.grid_remove()
-        self.taper_caption.configure(text="切断前のテーパ長 TL" if values["dimensions"] == LEGACY
-                                     else "残存テーパ長")
-        single = values["frequency_mode"] == SINGLE
-        for key in ("f_min", "f_max", "frequencies"):
-            self.entries[key].state(["!disabled" if single == (key == "frequencies")
-                                     else "disabled"])
-        self._set_status("入力を更新しました（グラフと表は前回の結果）"
-                         if self.result is not None else "入力を更新しました")
-        self._update_actions()
-        self._auto_changed()
+                    edit = NumericInput(spec, key in ("segments", "modes"))
+                    edit.textChanged.connect(lambda value, k=key: self._change_condition(k, value))
+                self.condition_inputs[key] = edit
+                self.condition_labels[key] = QLabel(label)
+                grid.addRow(self.condition_labels[key], edit)
+            fields.addWidget(group)
+        fields.addStretch()
+        form_scroll = scroll_panel(form)
+        form_scroll.setMinimumWidth(322)
+        split.addWidget(form_scroll)
 
-    def _auto_changed(self):
-        self._cancel_timer("_auto_timer")
-        if self.auto.get():
-            self._auto_timer = self.root.after(800, self.request_calculation)
+        diagram = QWidget()
+        right = QVBoxLayout(diagram)
+        right.addWidget(theme.heading("寸法入り形状図"))
+        self.shape_canvas = FigureCanvasQTAgg(Figure(facecolor=theme.SURF))
+        self.shape_canvas.setMinimumSize(225, 340)
+        right.addWidget(self.shape_canvas, 1)
+        self.shape_note = theme.dim_label(ShapeNote())
+        right.addWidget(self.shape_note)
+        split.addWidget(diagram)
+        split.setStretchFactor(2, 1)
+        split.setSizes([252, 340, 620])
+        self._add_page("条件", split)
 
-    def _draw_shape(self):
-        self._shape_timer = None
-        values = self._snapshot()
-        self.cut_note.set("")
-        self.thermal_note.set("")
-        self.shape_note.set("")
-        ax = self.shape_ax
-        ax.clear()
-        try:
-            args = reflection_arguments(values)
-            wa.draw_wedge_shape(ax, **args, show_notes=False)
-            self.shape_note.set("条件：" + "／".join(wa.shape_notes(**args)))
-            if values["tip_mode"] == CUT_WIDTH:
-                self.cut_note.set(f"換算後の切り落とし長 {args['cut_length'] * 1000:.5g} mm")
-            if args["thermal"] == "relaxation" and values["auto_thermal"]:
-                ft = wa.relaxation_frequency_from_flow(args["flow_resistance"], args["temperature"])
-                self.thermal_note.set(f"見積り {ft:.5g} Hz")
-        except ValueError as error:
-            ax.set_axis_off()
-            self._set_status(str(error), error=True)
-        self.shape_canvas.draw_idle()
+    def _build_calculation(self):
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+        left = QWidget()
+        column = QVBoxLayout(left)
+        left.setMinimumWidth(245)
+        frequencies = QGroupBox("周波数（全条件共通）")
+        form = QFormLayout(frequencies)
+        self.frequency_inputs = {
+            "frequency_mode": combo(model.FREQUENCY_MODES,
+                                    lambda value: self._change_frequency("frequency_mode", value)),
+            "f_min": NumericInput(10), "f_max": NumericInput(10), "frequencies": QLineEdit(),
+        }
+        for key, label in (("frequency_mode", "方式"), ("f_min", "下限 [Hz]"),
+                           ("f_max", "上限 [Hz]"), ("frequencies", "周波数 [Hz]")):
+            edit = self.frequency_inputs[key]
+            if key != "frequency_mode":
+                edit.textChanged.connect(lambda value, k=key: self._change_frequency(k, value))
+            form.addRow(label, edit)
+        self.frequency_inputs["frequencies"].setToolTip("複数の周波数はカンマで区切ります。")
+        self.frequency_inputs["frequency_mode"].setMinimumWidth(188)
+        column.addWidget(frequencies)
+        column.addWidget(theme.heading("比較に入れる条件"))
+        self.comparison_list = QListWidget()
+        self.comparison_list.itemChanged.connect(self._toggle_comparison)
+        column.addWidget(self.comparison_list, 1)
+        split.addWidget(left)
 
-    def request_calculation(self):
-        self._cancel_timer("_auto_timer")
-        if self._working:
-            self._pending = self._revision
-            self._set_status("計算中…")
-            return
-        revision = self._revision
-        values = self._snapshot()
-        try:
-            args = reflection_arguments(values)
-        except ValueError as error:
-            self._set_status(str(error), error=True)
-            return
-        self._set_status("計算中…")
-        self._working = True
+        right = QWidget()
+        view = QVBoxLayout(right)
+        metric_row = QHBoxLayout()
+        metric_row.addWidget(QLabel("縦軸"))
+        self.metric_combo = QComboBox()
+        for key, label in model.METRICS.items():
+            self.metric_combo.addItem(label, key)
+        self.metric_combo.currentIndexChanged.connect(self._change_metric)
+        metric_row.addWidget(self.metric_combo)
+        metric_row.addStretch()
+        view.addLayout(metric_row)
+        self.result_canvas = FigureCanvasQTAgg(Figure(facecolor=theme.SURF))
+        self.result_canvas.setMinimumSize(380, 290)
+        view.addWidget(self.result_canvas, 4)
+        view.addWidget(theme.heading("計算値"))
+        self.result_table = QTableWidget()
+        self.result_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.result_table.verticalHeader().hide()
+        self.result_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.result_table.horizontalHeader().setDefaultSectionSize(82)
+        self.result_table.setMinimumHeight(155)
+        view.addWidget(self.result_table, 2)
+        split.addWidget(right)
+        split.setStretchFactor(1, 1)
+        split.setSizes([287, 860])
 
-        def work():
-            try:
-                result = calculate(values, args)
-            except Exception as error:
-                self._finished.put((revision, None, error))
+        bar = theme.ActionBar()
+        self.calculate_button = button("全条件を計算", self.request_calculation, "primary")
+        self.calculation_status = QLabel()
+        bar.add_status(self.calculation_status)
+        bar.add_buttons(self.calculate_button)
+        self._add_page("計算・比較", split, bar)
+
+    def _build_output(self):
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+        form = QWidget()
+        column = QVBoxLayout(form)
+        self.doc_inputs = {}
+        group = QGroupBox("ヘッダー・フッター")
+        grid = QGridLayout(group)
+        self.variable_combo = QComboBox()
+        self.variable_combo.addItems(("変数を入れる…", *report.VARIABLES))
+        self.variable_combo.activated.connect(self._insert_variable)
+        self.variable_target = theme.dim_label(QLabel("挿入先  フッター右"))
+        grid.addWidget(self.variable_target, 0, 0, 1, 2)
+        grid.addWidget(self.variable_combo, 0, 2, 1, 2)
+        for i, side in enumerate(("左", "中央", "右"), 1):
+            grid.addWidget(theme.dim_label(QLabel(side)), 1, i)
+            grid.setColumnStretch(i, 2 if i == 1 else 1)
+        self.document_edit_labels = {}
+        for row, (part, keys) in enumerate((("ヘッダー", HEADER_FIELDS), ("フッター", FOOTER_FIELDS)), 2):
+            grid.addWidget(QLabel(part), row, 0)
+            for i, key in enumerate(keys, 1):
+                edit = self._doc_edit(key)
+                self.document_edit_labels[edit] = part + ("左", "中央", "右")[i - 1]
+                grid.addWidget(edit, row, i)
+        self._last_doc_edit = self.doc_inputs["footer_right"]
+        QApplication.instance().focusChanged.connect(self._remember_doc_edit)
+        column.addWidget(group)
+
+        group = QGroupBox("宛先・物件名・表題・日付")
+        document = QFormLayout(group)
+        for key, label in DOCUMENT_FIELDS:
+            edit = self._doc_edit(key)
+            self.document_edit_labels[edit] = label
+            document.addRow(label, edit)
+        self.doc_inputs["recipient"].setPlaceholderText("宛先名（御中を付けて印字）")
+        self.doc_inputs["date"].setPlaceholderText("空欄の場合、{日付} は今日")
+        column.addWidget(group)
+
+        group = QGroupBox("文字・線の大きさ")
+        sizes = QGridLayout(group)
+        for index, (key, (low, high, label)) in enumerate(model.DOC_SIZES.items()):
+            edit = QSpinBox() if key == "decimals" else QDoubleSpinBox()
+            if key != "decimals":
+                edit.setDecimals(1)
+                edit.setSingleStep(.1 if key == "line_width" else .5)
+                edit.setSuffix(" pt")
+            edit.setRange(low, high)
+            edit.valueChanged.connect(lambda value, k=key: self._change_doc(k, value))
+            self.doc_inputs[key] = edit
+            sizes.addWidget(QLabel(label), index // 2, index % 2 * 2)
+            sizes.addWidget(edit, index // 2, index % 2 * 2 + 1)
+        column.addWidget(group)
+
+        group = QGroupBox("帳票")
+        options = QVBoxLayout(group)
+        for key, label in (("detail", "A4 縦  条件ごとの詳細"),
+                           ("comparison", "A4 横  条件どうしの比較")):
+            self.doc_inputs[key] = check_box(label, lambda value, k=key: self._change_doc(k, value))
+            options.addWidget(self.doc_inputs[key])
+        comparison_row = QHBoxLayout()
+        comparison_row.addWidget(QLabel("比較の縦軸"))
+        self.doc_inputs["comparison_metric"] = combo(("|R|", "吸音率"),
+                                                     lambda v: self._change_doc("comparison_metric", v))
+        comparison_row.addWidget(self.doc_inputs["comparison_metric"])
+        self.edit_pages = button("ページごとの条件…", self.edit_comparison_groups)
+        comparison_row.addWidget(self.edit_pages)
+        options.addLayout(comparison_row)
+        column.addWidget(group)
+        column.addStretch(1)
+        left = scroll_panel(form)
+        left.setMinimumWidth(398)
+        split.addWidget(left)
+
+        right = QWidget()
+        preview_layout = QVBoxLayout(right)
+        page_row = QHBoxLayout()
+        self.prev_page = button("◀", lambda: self._step_preview(-1))
+        self.prev_page.setAccessibleName("前のページ")
+        self.next_page = button("▶", lambda: self._step_preview(1))
+        self.next_page.setAccessibleName("次のページ")
+        self.page_label = QLabel()
+        page_row.addWidget(self.prev_page)
+        page_row.addWidget(self.page_label)
+        page_row.addWidget(self.next_page)
+        page_row.addStretch()
+        preview_layout.addLayout(page_row)
+        self.preview = PaperPreview()
+        preview_layout.addWidget(self.preview, 1)
+        split.addWidget(right)
+        split.setStretchFactor(1, 1)
+        split.setSizes([525, 650])
+
+        bar = theme.ActionBar()
+        self.doc_inputs["output_dir"] = theme.mono(self._doc_edit("output_dir"))
+        self.doc_inputs["output_dir"].setPlaceholderText("出力先のフォルダ")
+        self.doc_inputs["basename"] = self._doc_edit("basename")
+        self.doc_inputs["basename"].setMaximumWidth(220)
+        bar.add_row("出力先", self.doc_inputs["output_dir"], button("参照…", self.choose_folder),
+                    12, QLabel("ファイル名"), self.doc_inputs["basename"])
+        for key, label in FORMATS:
+            self.doc_inputs[key] = check_box(label, lambda value, k=key: self._change_doc(k, value))
+        bar.add_left(*(self.doc_inputs[key] for key, _ in FORMATS))
+        self.export_button = button("出力する", self.export, "primary")
+        self.output_status = QLabel()
+        bar.add_buttons(self.export_button)
+        bar.add_status(self.output_status)
+        self._add_page("体裁・出力", split, bar)
+
+    def _doc_edit(self, key):
+        edit = QLineEdit()
+        edit.textChanged.connect(lambda value: self._change_doc(key, value))
+        self.doc_inputs[key] = edit
+        return edit
+
+    def _remember_doc_edit(self, old, new):
+        if new in self.document_edit_labels:
+            self._last_doc_edit = new
+            self.variable_target.setText("挿入先  " + self.document_edit_labels[new])
+
+    def _insert_variable(self, index):
+        if index:
+            self._last_doc_edit.insert(self.variable_combo.itemText(index))
+            self._last_doc_edit.setFocus()
+            self.variable_combo.setCurrentIndex(0)
+
+    def _build_menu(self):
+        menu = self.menuBar().addMenu("ファイル")
+        for label, shortcut, callback in (
+            ("新規", QKeySequence.StandardKey.New, self.new_project),
+            ("開く…", QKeySequence.StandardKey.Open, self.open_project),
+            ("保存", QKeySequence.StandardKey.Save, self.save_project),
+            ("名前を付けて保存…", QKeySequence.StandardKey.SaveAs, lambda: self.save_project(True)),
+        ):
+            action = QAction(label, self)
+            action.setShortcut(shortcut)
+            action.triggered.connect(callback)
+            menu.addAction(action)
+
+    def _set_widgets(self, widgets, data):
+        for key, widget in widgets.items():
+            value = getattr(data, key)
+            if isinstance(widget, QComboBox):
+                setter = widget.setCurrentText
+            elif isinstance(widget, QCheckBox):
+                setter = widget.setChecked
+            elif isinstance(widget, (QSpinBox, QDoubleSpinBox)):
+                setter = widget.setValue
             else:
-                self._finished.put((revision, result, None))
+                setter = widget.setText
+            block(widget, setter, value)
+            if isinstance(widget, QLineEdit):
+                widget.setCursorPosition(0)
 
-        Thread(target=work, daemon=True).start()
-
-    def _poll_results(self):
-        try:
-            revision, result, error = self._finished.get_nowait()
-        except Empty:
-            pass
-        else:
-            self._working = False
-            if revision == self._revision:
-                if error is None:
-                    self.result = result
-                    if not self.label.get():
-                        self.label.set(result.label)
-                    self._draw_graph()
-                    self._fill_table()
-                    self._set_status(f"計算完了（{len(result.frequencies)} 周波数）")
-                else:
-                    self._set_status(str(error), error=True)
-                self._update_actions()
-            pending, self._pending = self._pending, None
-            if pending == self._revision and revision != self._revision:
-                self.request_calculation()
-        self.root.after(50, self._poll_results)
-
-    def _update_actions(self):
-        current = self.result is not None and self.result.inputs == self._snapshot()
-        self.save_button.state(["!disabled" if current else "disabled"])
-        self.compare_button.state(["!disabled" if current and len(self.comparisons) < 6
-                                   else "disabled"])
-
-    def _metric_changed(self, index):
-        self.metric.set(tuple(METRICS)[index])
-        self._draw_graph()
-
-    def _compare(self):
-        self.comparisons.append((self.label.get().strip() or self.result.label, self.result))
-        self._draw_graph()
-        self._update_actions()
-
-    def _clear_comparisons(self):
-        self.comparisons.clear()
-        self._draw_graph()
-        self._update_actions()
-
-    def _draw_graph(self):
-        ax = self.graph_ax
-        ax.clear()
-        metric = self.metric.get()
-        ax.set(xscale="log", xlabel="周波数 [Hz]", ylabel=METRICS[metric])
-        ax.xaxis.set_major_locator(FixedLocator(ab.THIRD_OCTAVE_NOMINAL))
-        ax.xaxis.set_major_formatter(FuncFormatter(lambda value, pos: f"{value:g}"))
-        ax.tick_params(axis="x", labelrotation=45, labelsize=8)
-        ax.grid(True, alpha=.25)
-        if metric != "位相_rad":
-            ax.axhline(.1 if metric == "|R|" else .99, color="#777", lw=.8, ls="--")
-        curves = [(name, result, f"C{index + 1}")
-                  for index, (name, result) in enumerate(self.comparisons)]
-        if self.result is not None:
-            curves.append(("現在", self.result, "C0"))
-        for name, result, color in curves:
-            cutoff = f"{result.cutoff:.3g} Hz" if result.cutoff is not None else "探索範囲で未到達"
-            label = f"{name}（fc {cutoff}）"
-            ax.plot(result.curve_frequencies, result.curve_rows[metric], color=color,
-                    lw=1.1, alpha=.55, label=label)
-            if metric in result.rows and result.mode != CONTINUOUS:
-                ax.plot(result.frequencies, result.rows[metric], color=color, ls="none",
-                        marker="s" if result.mode == BAND else "o", ms=4)
-            elif len(result.curve_frequencies) == 1:
-                ax.plot(result.curve_frequencies, result.curve_rows[metric], color=color,
-                        ls="none", marker="o", ms=4)
-        if curves:
-            ax.legend(fontsize=8, ncol=2 if len(curves) > 3 else 1, loc="best")
-        else:
-            ax.set_xlim(50, 1000)
-        if metric == "位相_rad":
-            ax.set_title("複素偏角（帯域平均の位相点なし）" if any(
-                result.mode == BAND for _, result, _ in curves) else "複素偏角", fontsize=9)
-        self.graph_canvas.draw_idle()
-
-    def _fill_table(self):
-        result = self.result
-        self.tree.delete(*self.tree.get_children())
-        columns = [f"f{index}" for index in range(len(result.frequencies))]
-        self.tree.configure(columns=columns)
-        for column, frequency in zip(columns, result.frequencies):
-            self.tree.heading(column, text=f"{frequency:.8g}")
-            self.tree.column(column, width=75, stretch=False, anchor="e")
-        for name, values in result.rows.items():
-            self.tree.insert("", "end", text=name, values=[f"{value:.7g}" for value in values])
-        self.tree.xview_moveto(0)
-
-    def _save(self):
-        path = filedialog.asksaveasfilename(
-            parent=self.root, title="結果を保存", initialdir=dd.base_dir(dd.OUTPUT),
-            initialfile="吸音楔.csv", defaultextension=".csv", filetypes=[("CSV", "*.csv")])
-        if not path:
-            return
-        path = Path(path)
-        result = self.result
-        if result is None or result.inputs != self._snapshot():
-            self._set_status("現在の入力で計算してから保存してください", error=True)
-            return
-        if self._shape_timer is not None:
-            self._cancel_timer("_shape_timer")
-            self._draw_shape()
-        try:
-            write_frequency_table(path, result.frequencies, result.rows, frequency_fmt=".15g")
-            # 保存する形状図は単独実行と同じ関数で描く（注記の枠も入る）
-            args = reflection_arguments(result.inputs)
-            wa.plot_wedge_shape(path.with_name(path.stem + "_形状.png"),
-                                **args)
-            self.graph.savefig(path.with_name(path.stem + "_グラフ.png"), dpi=150)
-            conditions = {"inputs": result.inputs, "auto_calculate": self.auto.get(),
-                          "metric": self.metric.get(), "comparison_label": self.label.get()}
-            path.with_name(path.stem + "_条件.json").write_text(
-                json.dumps(conditions, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        except (OSError, ValueError) as error:
-            self._set_status(f"保存できませんでした。{error}", error=True)
-            return
-        dd.remember(dd.OUTPUT, path)
-        self._set_status(f"保存しました（{path.name}、形状・グラフ PNG、条件 JSON）")
-
-    def _open(self):
-        path = filedialog.askopenfilename(
-            parent=self.root, title="条件を開く", initialdir=dd.base_dir(dd.IMPORT),
-            filetypes=[("条件 JSON", "*.json"), ("すべてのファイル", "*.*")])
-        if not path:
-            return
-        try:
-            conditions = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-            values = _read_conditions(conditions)
-        except (OSError, ValueError) as error:
-            self._set_status(f"条件を開けませんでした。{error}", error=True)
-            return
-        dd.remember(dd.IMPORT, path)
+    def _refresh_project(self):
         self._loading = True
         try:
-            for key, value in values.items():
-                self.inputs[key].set(value)
-            self.auto.set(conditions["auto_calculate"])
-            self.metric.set(conditions["metric"])
-            self.axis_selector.set(METRICS[self.metric.get()])
+            self._condition_index = 0
+            self.preview_index = 0
+            self.results = self._result_key = None
+            self._set_widgets(self.frequency_inputs, self.project.frequency)
+            self._set_widgets(self.doc_inputs, self.project.doc)
+            self._refresh_lists()
+            self._refresh_condition_form()
+            self._refresh_frequency_form()
+            index = self.metric_combo.findData(self.project.metric)
+            block(self.metric_combo, self.metric_combo.setCurrentIndex, index)
         finally:
             self._loading = False
-        self._input_changed()
-        self.label.set(conditions.get("comparison_label", ""))
-        self._draw_graph()
-        self._set_status(f"条件を開きました（{Path(path).name}）")
+        self.dirty = False
+        self._update_title()
+        self.draw_shape()
+        self.refresh_results()
+        self._update_state()
+        self.redraw_preview()
+
+    def _condition_item(self, c):
+        item = QListWidgetItem(wedge_icon(c), f"{c.name}\n{c.flow_resistance} Pa·s/m²  ／  {c.thermal}")
+        item.setToolTip(f"{c.name}\n流れ抵抗  {c.flow_resistance} Pa·s/m²\n体積弾性率  {c.thermal}")
+        item.setData(USER_ROLE, c.key)
+        item.setSizeHint(QSize(174, 53))
+        return item
+
+    def _refresh_lists(self):
+        selections = (self.condition_list, self.comparison_list)
+        for widget in selections:
+            widget.blockSignals(True)
+            widget.clear()
+        try:
+            for c in self.project.conditions:
+                self.condition_list.addItem(self._condition_item(c))
+                item = QListWidgetItem(wedge_icon(c), c.name)
+                item.setData(USER_ROLE, c.key)
+                item.setCheckState(CHECKED if c.compare else UNCHECKED)
+                self.comparison_list.addItem(item)
+            self.condition_list.setCurrentRow(self._condition_index)
+        finally:
+            for widget in selections:
+                widget.blockSignals(False)
+
+    def _select_condition(self, index):
+        if 0 <= index < len(self.project.conditions):
+            self._condition_index = index
+            self._refresh_condition_form()
+            self.shape_timer.start()
+
+    def _refresh_condition_form(self):
+        c = self.project.conditions[self._condition_index]
+        self._set_widgets(self.condition_inputs, c)
+        self._show_condition_fields()
+
+    def _show_condition_fields(self):
+        c = self.project.conditions[self._condition_index]
+        manual = c.thermal == model.RELAXATION and not c.auto_thermal
+        visible = {
+            "auto_thermal": c.thermal == model.RELAXATION,
+            "relaxation_frequency": manual,
+            "cut_length": c.tip_mode == model.CUT_LENGTH,
+            "cut_width": c.tip_mode == model.CUT_WIDTH,
+        }
+        for key, show in visible.items():
+            self.condition_inputs[key].setVisible(show)
+            self.condition_labels[key].setVisible(show)
+        self.condition_labels["taper_length"].setText(
+            "切断前のテーパ長 TL" if c.dimensions == model.LEGACY else "残存テーパ長 T")
+
+    def _change_condition(self, key, value):
+        if self._loading:
+            return
+        condition = self.project.conditions[self._condition_index]
+        setattr(condition, key, value)
+        self._show_condition_fields()
+        item = self.condition_list.item(self._condition_index)
+        updated = self._condition_item(condition)
+        item.setText(updated.text())
+        item.setToolTip(updated.toolTip())
+        item.setIcon(updated.icon())
+        compared = self.comparison_list.item(self._condition_index)
+        block(self.comparison_list, compared.setIcon, updated.icon())
+        self.shape_timer.start()
+        self._touch()
+
+    def _new_condition(self, original=None):
+        conditions = self.project.conditions
+        names = {c.name for c in conditions}
+        base = "条件" if original is None else original.name + " の複製"
+        index = 1
+        while f"{base} {index}" in names:
+            index += 1
+        name = f"{base} {index}" if original is None or base in names else base
+        used = {c.series for c in conditions}
+        series = next(i for i in range(len(conditions) + 1) if i not in used)
+        new = (model.Condition(name=name, series=series) if original is None
+               else replace(original, name=name, key=model.new_id(), series=series))
+        conditions.insert(self._condition_index + 1, new)
+        self._condition_index += 1
+        self._condition_order_changed()
+
+    def add_condition(self):
+        self._new_condition()
+
+    def duplicate_condition(self):
+        self._new_condition(self.project.conditions[self._condition_index])
+
+    def delete_condition(self):
+        if len(self.project.conditions) == 1:
+            self.statusBar().showMessage("条件を 1 件以上残してください。", 4000)
+            return
+        condition = self.project.conditions.pop(self._condition_index)
+        self._condition_index = min(self._condition_index, len(self.project.conditions) - 1)
+        self.project.doc.comparison_groups = [
+            [key for key in group if key != condition.key] for group in self.project.doc.comparison_groups
+        ]
+        self._condition_order_changed()
+
+    def rename_condition(self):
+        c = self.project.conditions[self._condition_index]
+        name, accepted = QInputDialog.getText(self, "条件名を変更", "条件名", text=c.name)
+        if accepted and name.strip() and name.strip() != c.name:
+            c.name = name.strip()
+            self._condition_order_changed()
+
+    def move_condition(self, offset):
+        index = self._condition_index
+        target = index + offset
+        conditions = self.project.conditions
+        if 0 <= target < len(conditions):
+            conditions[index], conditions[target] = conditions[target], conditions[index]
+            self._condition_index = target
+            self._condition_order_changed()
+
+    def _condition_order_changed(self):
+        self._refresh_lists()
+        self._refresh_condition_form()
+        self.draw_shape()
+        self._touch()
+        self.refresh_results()
+
+    def draw_shape(self):
+        c = self.project.conditions[self._condition_index]
+        fig = self.shape_canvas.figure
+        fig.clear()
+        ax = fig.add_axes((.04, .08, .92, .84))
+        try:
+            args = model.reflection_arguments(c)
+            notes = wa.shape_notes(**args)
+            wa.draw_wedge_shape(ax, **args, show_notes=False)
+            ax.set_title("")
+        except ValueError as error:
+            ax.set_axis_off()
+            self.shape_note.set_note(str(error))
+            theme.set_tone(self.shape_note, "error")
+        else:
+            if c.tip_mode == model.CUT_WIDTH:
+                notes.append(f"換算後の切り落とし長 {args['cut_length'] * 1000:.5g} mm")
+            self.shape_note.set_note(" ／ ".join(notes))
+            theme.set_tone(self.shape_note, None)
+        self.shape_canvas.draw_idle()
+
+    def _refresh_frequency_form(self):
+        single = self.project.frequency.frequency_mode == model.SINGLE
+        for key in ("f_min", "f_max", "frequencies"):
+            self.frequency_inputs[key].setEnabled(single == (key == "frequencies"))
+        phase_index = self.metric_combo.findData("位相_rad")
+        self.metric_combo.model().item(phase_index).setEnabled(self.project.frequency.frequency_mode != model.BAND)
+
+    def _change_frequency(self, key, value):
+        setattr(self.project.frequency, key, value)
+        self._refresh_frequency_form()
+        if self.project.frequency.frequency_mode == model.BAND and self.project.metric == "位相_rad":
+            self.metric_combo.setCurrentIndex(0)
+        self._touch()
+
+    def _toggle_comparison(self, item):
+        for c in self.project.conditions:
+            if c.key == item.data(USER_ROLE):
+                c.compare = item.checkState() == CHECKED
+                break
+        self._touch()
+        self.refresh_results()
+
+    def _change_metric(self):
+        self.project.metric = self.metric_combo.currentData()
+        self._touch()
+        self.refresh_results()
+
+    def _change_doc(self, key, value):
+        if not self._loading:
+            setattr(self.project.doc, key, value)
+            self._touch()
+
+    @property
+    def current_results(self):
+        return self.results is not None and self._result_key == self.project.calculation_key()
+
+    def _touch(self):
+        self.dirty = True
+        self._update_title()
+        self._update_state()
+        if self.tabs.currentIndex() == 2:
+            self.preview_timer.start()
+
+    def _update_title(self):
+        name = self.path.stem if self.path else "無題"
+        self.setWindowTitle(f"{name}{' *' if self.dirty else ''} — 吸音楔の計算 — NEA GeoSim")
+
+    def _update_state(self, error=None):
+        running = self._thread is not None
+        fresh = self.current_results
+        if running:
+            status = "計算中…"
+        elif error is not None:
+            condition_name = getattr(error, "condition_name", "")
+            status = f"{condition_name}  {error}" if condition_name else str(error)
+        elif fresh:
+            status = f"{len(self.results)} 条件の計算が完了しました。"
+        elif self.results is not None:
+            status = "計算結果が古いです。全条件を再計算してください。"
+        else:
+            status = "条件と周波数を設定して計算してください。"
+        self.calculation_status.setText(status)
+        theme.set_tone(self.calculation_status, "error" if error is not None else
+                       "warn" if self.results is not None and not fresh and not running else None)
+        self.calculate_button.setEnabled(not running)
+        self.rail.set_state(0, f"{len(self.project.conditions)} 条件")
+        self.rail.set_state(1, "計算中" if running else "計算済み" if fresh else
+                            "古い結果" if self.results is not None else "未計算",
+                            done=fresh, warn=self.results is not None and not fresh and not running)
+        doc = self.project.doc
+        has_report_format = doc.pdf or doc.png
+        enabled_formats = has_report_format or doc.excel or doc.csv
+        has_pages = bool(report.report_pages(self.project))
+        self.edit_pages.setEnabled(doc.comparison)
+        self.doc_inputs["comparison_metric"].setEnabled(doc.comparison)
+        self.export_button.setEnabled(fresh and not running and enabled_formats
+                                      and (not has_report_format or has_pages))
+        if not fresh:
+            self.output_status.setText("計算結果が古いため出力できません。" if self.results
+                                       else "出力するには全条件を計算してください。")
+        elif not enabled_formats:
+            self.output_status.setText("出力形式を選んでください。")
+        elif has_report_format and not has_pages:
+            self.output_status.setText("PDF・PNG に載せる帳票ページを選んでください。")
+        else:
+            self.output_status.clear()
+
+    def request_calculation(self):
+        if self._thread is not None:
+            return
+        snapshot = deepcopy(self.project)
+        self._pending_key = snapshot.calculation_key()
+        self._pending_mode = snapshot.frequency.frequency_mode
+        self._pending_result = None
+        self._thread = QThread(self)
+        self._worker = CalculationWorker(snapshot)
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.completed.connect(self._receive_calculation)
+        self._worker.completed.connect(self._thread.quit)
+        self._thread.finished.connect(self._worker.deleteLater)
+        self._thread.finished.connect(self._calculation_finished)
+        self._thread.finished.connect(self._thread.deleteLater)
+        self._thread.start()
+        self._update_state()
+
+    @Slot(object, object)
+    def _receive_calculation(self, results, error):
+        self._pending_result = results, error
+
+    @Slot()
+    def _calculation_finished(self):
+        self._thread = self._worker = None
+        results, error = self._pending_result
+        if self._pending_key == self.project.calculation_key():
+            if error is None:
+                self.results, self._result_key, self.result_mode = results, self._pending_key, self._pending_mode
+        else:
+            error = None
+        self._update_state(error)
+        self.refresh_results()
+        if self.tabs.currentIndex() == 2:
+            self.redraw_preview()
+
+    def refresh_results(self):
+        figure = self.result_canvas.figure
+        figure.clear()
+        ax = figure.add_axes((.105, .18, .84, .73))
+        table = self.result_table
+        table.clear()
+        table.setRowCount(0)
+        table.setColumnCount(0)
+        metric = self.project.metric
+        pairs = [(c, self.results[c.key]) for c in self.project.conditions
+                 if self.results and c.compare and c.key in self.results and metric in self.results[c.key].rows]
+        if not pairs:
+            ax.set_axis_off()
+            ax.text(.5, .5, "比較に入れる条件を選ぶと、ここに計算結果を表示します。"
+                    if self.results else "計算結果はここに表示されます。",
+                    ha="center", va="center", color=theme.SUB, transform=ax.transAxes)
+        else:
+            report.draw_result_plot(ax, pairs, metric, self.result_mode, fontsize=9.)
+            if len(pairs) <= report.MAX_SERIES:
+                ax.legend(loc="best", fontsize=8, ncols=2 if len(pairs) > 5 else 1)
+            frequencies = pairs[0][1].frequencies
+            table.setColumnCount(len(frequencies) + 2)
+            table.setRowCount(len(pairs))
+            table.setHorizontalHeaderLabels(["条件", "fc [Hz]", *[f"{f:.6g} Hz" for f in frequencies]])
+            table.setColumnWidth(0, 175)
+            for row, (c, result) in enumerate(pairs):
+                values = [c.name, f"{result.cutoff:.1f}" if result.cutoff is not None else "未到達",
+                          *[f"{v:.5g}" for v in result.rows[metric]]]
+                for col, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    if col == 0:
+                        item.setToolTip(c.name)
+                    else:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    table.setItem(row, col, item)
+        self.result_canvas.draw_idle()
+
+    def edit_comparison_groups(self):
+        editor = ComparisonPagesDialog(self.project, self)
+        if editor.exec() == QDialog.DialogCode.Accepted:
+            self.project.doc.comparison_groups = editor.result_groups
+            self.preview_index = 0
+            self._touch()
+
+    def redraw_preview(self):
+        all_pages = report.report_pages(self.project)
+        self.pages = all_pages if self.current_results else []
+        self.preview_index = max(0, min(self.preview_index, len(self.pages) - 1))
+        self.prev_page.setEnabled(self.preview_index > 0)
+        self.next_page.setEnabled(self.preview_index + 1 < len(self.pages))
+        if not self.pages:
+            self.page_label.setText("帳票プレビュー")
+            self.preview.show_message("計算結果が古いです。全条件を再計算してください。" if self.results
+                                      and not self.current_results else
+                                      "帳票の種類と載せる条件を選んでください。" if self.current_results else
+                                      "計算すると、ここで帳票を確認できます。")
+            return
+        page = self.pages[self.preview_index]
+        orientation = "A4 縦" if page.kind == "detail" else "A4 横"
+        self.page_label.setText(f"{self.preview_index + 1} / {len(self.pages)}  {orientation}  {page.title}")
+        self.preview.show_page(self.project, self.results, self.pages, self.preview_index)
+
+    def _step_preview(self, offset):
+        self.preview_index += offset
+        self.redraw_preview()
+
+    def choose_folder(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self, "出力先を選ぶ", self.project.doc.output_dir or dd.base_dir(dd.OUTPUT))
+        if chosen:
+            dd.remember(dd.OUTPUT, chosen)
+            self.doc_inputs["output_dir"].setText(chosen)
+
+    def export(self):
+        if not self.current_results or self._thread is not None:
+            self._update_state()
+            return
+        doc = self.project.doc
+        pages = report.report_pages(self.project)
+        try:
+            if not doc.output_dir.strip():
+                raise ValueError("出力先のフォルダを指定してください。")
+            folder = Path(doc.output_dir.strip())
+            if not folder.is_dir():
+                raise ValueError("指定した出力先のフォルダが見つかりません。")
+            name = doc.basename.strip()
+            if (not name or name in (".", "..") or name.endswith(".")
+                    or any(char in '<>:"/\\|?*' or ord(char) < 32 for char in name)):
+                raise ValueError("出力に使えるファイル名を入力してください。")
+            if (doc.pdf or doc.png) and not pages:
+                raise ValueError("PDF・PNG に載せる帳票ページを選んでください。")
+            names = ([f"{name}.pdf"] if doc.pdf else [])
+            if doc.png:
+                names.extend(f"{name}_{i + 1:02d}.png" for i in range(len(pages)))
+            names.extend(f"{name}.{ext}" for enabled, ext in ((doc.excel, "xlsx"), (doc.csv, "csv")) if enabled)
+            if not names:
+                raise ValueError("出力形式を選んでください。")
+            existing = [name for name in names if (folder / name).exists()]
+            if existing and QMessageBox.question(
+                self, "上書きの確認", f"同名のファイルが {len(existing)} 件あります。上書きしますか？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            # 各形式の描画・生成がすべて成功してから出力先へ移す。
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                with TemporaryDirectory(dir=folder, prefix=".wedge-") as temp:
+                    base = Path(temp) / name
+                    if doc.pdf or doc.png:
+                        report.save_report(base, self.project, self.results, pages, pdf=doc.pdf, png=doc.png)
+                    if doc.excel:
+                        report.export_excel(base.parent / f"{name}.xlsx", self.project, self.results)
+                    if doc.csv:
+                        report.export_csv(base.parent / f"{name}.csv", self.project, self.results)
+                    for filename in names:
+                        (base.parent / filename).replace(folder / filename)
+            finally:
+                QApplication.restoreOverrideCursor()
+        except (ValueError, OSError, ArithmeticError) as error:
+            QMessageBox.warning(self, "出力できません", str(error))
+            return
+        dd.remember(dd.OUTPUT, folder)
+        self.output_status.setText(f"{len(names)} ファイルを出力しました。  {folder}")
+
+    def _may_discard(self):
+        if not self.dirty:
+            return True
+        answer = QMessageBox.warning(
+            self, "保存の確認", "プロジェクトの変更を保存しますか？",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if answer == QMessageBox.StandardButton.Save:
+            return self.save_project()
+        return answer == QMessageBox.StandardButton.Discard
+
+    def new_project(self):
+        if self._may_discard():
+            self.path = None
+            self.project = model.Project()
+            previous_dir = dd.base_dir(dd.PROJECT)
+            dd.forget()
+            if previous_dir:
+                dd.remember(dd.PROJECT, previous_dir)
+            self._refresh_project()
+            self.rail.set_current(0)
+
+    def open_project(self):
+        if not self._may_discard():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "プロジェクトを開く", dd.base_dir(dd.PROJECT), PROJECT_FILTER)
+        if path:
+            try:
+                project = model.load_project(path)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "プロジェクトを開けません", str(error))
+                return
+            self.project, self.path = project, Path(path)
+            self._reset_dialog_dirs()
+            self._refresh_project()
+            self.rail.set_current(0)
+
+    def save_project(self, save_as=False):
+        path = self.path
+        if save_as or path is None:
+            suggested = dd.suggest(dd.PROJECT, path.name if path else "吸音楔.json")
+            dialog = QFileDialog(self, "プロジェクトを保存", str(Path(suggested).parent), PROJECT_FILTER)
+            dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+            dialog.setDefaultSuffix("json")
+            dialog.selectFile(Path(suggested).name)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return False
+            path = Path(dialog.selectedFiles()[0])
+        try:
+            model.save_project(path, self.project)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "プロジェクトを保存できません", str(error))
+            return False
+        self.path = path
+        self.dirty = False
+        self._reset_dialog_dirs()
+        self._update_title()
+        self.statusBar().showMessage(f"{path.name} を保存しました。", 3500)
+        return True
+
+    def _reset_dialog_dirs(self):
+        output = self.project.doc.output_dir
+        dd.reset_to_project(self.path, {dd.OUTPUT: [output]} if output else None)
+
+    def closeEvent(self, event):
+        if self._thread is not None:
+            self.statusBar().showMessage("計算完了後に閉じてください。", 4000)
+            event.ignore()
+        elif self._may_discard():
+            event.accept()
+        else:
+            event.ignore()
 
 
-def _read_conditions(conditions):
-    if not isinstance(conditions, dict) or not isinstance(conditions.get("inputs"), dict):
-        raise ValueError("吸音楔の条件 JSON を選んでください")
-    values = conditions["inputs"]
-    if any(not isinstance(values.get(key), type(default)) for key, default in DEFAULT_INPUTS.items()):
-        raise ValueError("条件 JSON の入力項目が不足しているか形式が違います")
-    choices = {
-        "dimensions": (REMAINING, LEGACY), "tip_mode": (CUT_LENGTH, CUT_WIDTH),
-        "thermal": (ISOTHERMAL, RELAXATION), "frequency_mode": FREQUENCY_MODES,
-    }
-    if (any(values[key] not in allowed for key, allowed in choices.items())
-            or not isinstance(conditions.get("auto_calculate"), bool)
-            or not isinstance(conditions.get("comparison_label", ""), str)
-            or conditions.get("metric") not in tuple(METRICS)):
-        raise ValueError("条件 JSON の選択項目を確認してください")
-    return {key: values[key] for key in DEFAULT_INPUTS}
+class ComparisonPagesDialog(QDialog):
+    """各 A4 横ページに載せる条件を選ぶ。"""
+
+    def __init__(self, project, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("比較帳票のページ")
+        self.resize(520, 455)
+        self.conditions = [c for c in project.conditions if c.compare]
+        self.groups = report.comparison_groups(project) or [[]]
+        self.result_groups = []
+        self.page = 0
+        layout = QVBoxLayout(self)
+        nav = QHBoxLayout()
+        self.pages = QComboBox()
+        self.pages.currentIndexChanged.connect(self._change_page)
+        nav.addWidget(self.pages, 1)
+        nav.addWidget(button("ページ追加", self._add_page))
+        nav.addWidget(button("ページ削除", self._delete_page))
+        layout.addLayout(nav)
+        self.listing = QListWidget()
+        self.listing.itemChanged.connect(self._check_item)
+        layout.addWidget(self.listing, 1)
+        self.count = QLabel()
+        self.count.setWordWrap(True)
+        layout.addWidget(self.count)
+        controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        controls.accepted.connect(self._save)
+        controls.rejected.connect(self.reject)
+        layout.addWidget(button("自動分割に戻す", self._reset, "link"))
+        layout.addWidget(controls)
+        self._reload()
+
+    def _reload(self):
+        self.pages.blockSignals(True)
+        self.pages.clear()
+        self.pages.addItems([f"比較ページ {i + 1}" for i in range(len(self.groups))])
+        self.pages.setCurrentIndex(self.page)
+        self.pages.blockSignals(False)
+        self._change_page(self.page)
+
+    def _change_page(self, index):
+        self.page = index
+        selected = set(self.groups[index])
+        self.listing.blockSignals(True)
+        self.listing.clear()
+        for c in self.conditions:
+            item = QListWidgetItem(wedge_icon(c), c.name)
+            item.setData(USER_ROLE, c.key)
+            item.setCheckState(CHECKED if c.key in selected else UNCHECKED)
+            self.listing.addItem(item)
+        self.listing.blockSignals(False)
+        self._show_count()
+
+    def _show_count(self):
+        self.count.setText(f"{len(self.groups[self.page])} / {report.MAX_SERIES} 条件" if self.conditions else
+                           "計算・比較画面で比較に入れる条件を選んでください。")
+
+    def _check_item(self, item):
+        group = self.groups[self.page]
+        key = item.data(USER_ROLE)
+        if item.checkState() == CHECKED:
+            if len(group) >= report.MAX_SERIES:
+                block(self.listing, item.setCheckState, UNCHECKED)
+                self.count.setText("1 ページに載せられる条件は最大 10 件です。")
+                return
+            group.append(key)
+        else:
+            group.remove(key)
+        self._show_count()
+
+    def _add_page(self):
+        self.groups.append([])
+        self.page = len(self.groups) - 1
+        self._reload()
+
+    def _delete_page(self):
+        self.groups.pop(self.page)
+        self.groups = self.groups or [[]]
+        self.page = min(self.page, len(self.groups) - 1)
+        self._reload()
+
+    def _save(self):
+        for group in self.groups:
+            included = set(group)
+            group[:] = [c.key for c in self.conditions if c.key in included]
+        self.result_groups = self.groups
+        self.accept()
+
+    def _reset(self):
+        self.result_groups = []
+        self.accept()
 
 
 def main():
-    dd.enable_persistence("nea-wedge-absorber", kinds=dd.ALL)
-    root = tk.Tk()
-    WedgeApp(root)
-    root.mainloop()
+    dd.enable_persistence("nea-wedge-absorber")
+    app = QApplication(sys.argv)
+    theme.apply(app)
+    plots.use_japanese_font()
+    window = MainWindow()
+    window.show()
+    return app.exec()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
