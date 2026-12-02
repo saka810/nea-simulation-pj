@@ -8083,7 +8083,8 @@ def test_wedge_absorber():
     # 同じ横モードを使い、短い楔で圧力和・速度差の転送行列を独立に縦続。
     k = omega[:, None]/c
     rx = 1.5-1j*5000/(omega[:, None]*rho)
-    sections = [wedge._section(t, 2, k*.1, rx, rx, .1, False) for t in (0,.25,.75,1)]
+    sections = [wedge._section(t, 2, k*.1, rx, rx, np.full_like(rx, 1.4), .1, False)
+                for t in (0,.25,.75,1)]
     pressure = np.broadcast_to(np.eye(2), (len(f),2,2))
     velocity = np.zeros_like(pressure)
     nodes, weights = np.polynomial.legendre.leggauss(24)
@@ -8146,6 +8147,40 @@ def test_wedge_absorber():
         check("旧EXE寸法：CL>TL を止める", False)
     except ValueError:
         check("旧EXE寸法：CL>TL を止める", True)
+
+    # 熱緩和（論文の式(2)）。κ* = κ0(1+jω/ωt)/(γ+jω/ωt)
+    x = 1j*f/700.
+    modulus = rho*c**2*(1+x)/(1.4+x)
+    impedance = np.sqrt(rho_x*modulus)/np.tanh(1j*omega*np.sqrt(rho_x/modulus)*.15)
+    r = wedge.wedge_reflection(f, 5000, 0, .15, 0, .2, thermal="relaxation",
+                               relaxation_frequency=700)
+    check("熱緩和：一様な吸音層の解析解", np.allclose(r, (impedance-rho*c)/(impedance+rho*c)))
+    geometry = (4000, .2, .1, 0, .2, .2/3)
+    near = wedge.wedge_reflection(f, *geometry, thermal="relaxation", relaxation_frequency=1e9)
+    check("熱緩和：f_T→∞ で等温に一致", np.allclose(near, wedge.wedge_reflection(f, *geometry),
+                                                  atol=1e-6))
+    check("熱緩和の周波数：σ=5300 で約 1 kHz（旧 EXE の固定値）",
+          abs(wedge.relaxation_frequency_from_flow(5300) - 1000) < 30)
+    # 旧 EXE（WedgeB.exe、九大の楔 W200・切断前テーパ 266.7・切落し 66.7・ベース 100、32K）の 2 モード値。
+    # 旧の前提（熱緩和 1 kHz・RY=1.2RX・切断前 40 段＝残存 30 段）にそろえると一致する
+    legacy_f = 20*2**(np.array([20, 32, 44])/12)
+    legacy_r = np.array([.910, .628, .172])
+    match = abs(wedge.wedge_reflection(legacy_f, *geometry, ry_ratio=1.2, segments=30,
+                                       thermal="relaxation", relaxation_frequency=1000))
+    check("熱緩和：旧 EXE の値を再現（|R| 差 0.003 以内）",
+          np.max(abs(match - legacy_r)) < .003, f"差 {np.max(abs(match - legacy_r)):.4f}")
+    averaged = wedge.wedge_reflection(f, *geometry, method="average", thermal="relaxation")
+    check("熱緩和：一次元近似でも計算できる", np.isfinite(averaged).all())
+    refused = 0
+    for options, sigma in [({"thermal": "adiabatic"}, 4000),
+                           ({"thermal": "relaxation"}, 0),
+                           ({"relaxation_frequency": 1000}, 4000),
+                           ({"thermal": "relaxation", "relaxation_frequency": -1}, 4000)]:
+        try:
+            wedge.wedge_reflection(f, sigma, .2, .1, 0, .2, **options)
+        except ValueError:
+            refused += 1
+    check("熱緩和：おかしな指定は理由を告げて止める", refused == 4)
 
     def figure7(freq, **options):
         return wedge.wedge_reflection(freq, 5300, 1.8, .3, 0, .4,

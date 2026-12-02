@@ -2998,4 +2998,4 @@ Edge / Chrome の**アプリ窓**（`--app=`）で開く。**追加のライブ�
 
 `plot_wedge_shape()` は入力した楔の側面図を寸法入り（mm）で PNG に描く（入力の確かめ用。計算と同じ `_taper_fraction` で形を作り、段近似も重ねる）。`from_legacy_dimensions()` は旧 EXE の TL（切断前）・CL を残存テーパ長に直す。
 
-`geosim/` での例は `python wedge_absorber.py 5300 1.8 0.3 0 0.4 20 40 80 --output 楔.csv`（`楔_形状.png` も書く。`--no-figure` で省略、`--legacy` でテーパ長を旧 EXE の TL として読む、`--cut-length`・`--ry-ratio`・`--reference-plane`）。引数は流れ抵抗、残存テーパ長、ベース長、背後空気層長、ベース全幅、周波数の順。試験 [74] は解析解、短い楔での転送行列、段数・モード数依存、論文図、CSV を確認する。
+`geosim/` での例は `python wedge_absorber.py 5300 1.8 0.3 0 0.4 20 40 80 --output 楔.csv`（`楔_形状.png` も書く。`--no-figure` で省略、`--legacy` でテーパ長を旧 EXE の TL として読む、`--cut-length`・`--ry-ratio`・`--reference-plane`、体積弾性率は `--thermal relaxation` と `--relaxation-frequency`。旧 EXE に合わせるなら `--ry-ratio 1.2 --thermal relaxation --relaxation-frequency 1000`）。`wedge_reflection(thermal=)` は `isothermal`（既定）か `relaxation`。f_T を省くと `relaxation_frequency_from_flow()` で流れ抵抗から見積もる。引数は流れ抵抗、残存テーパ長、ベース長、背後空気層長、ベース全幅、周波数の順。試験 [74] は解析解、短い楔での転送行列、段数・モード数依存、論文図、CSV を確認する。

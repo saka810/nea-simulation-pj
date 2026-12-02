@@ -15,7 +15,40 @@ def _branch(square):
     return np.where((root.real < 0) | ((root.real == 0) & (root.imag < 0)), -root, root)
 
 
-def _fem_seeds(t, count, k, rx, ry):
+PRANDTL = .71   # 空気のプラントル数（熱緩和の周波数の見積りに使う）
+
+
+def relaxation_frequency_from_flow(flow_resistance, temperature=20.):
+    """流れ抵抗から熱緩和の周波数 f_T [Hz] を見積もる。
+
+    円管の細孔・空隙率 1 で熱的な透過率を粘性の透過率 η/σ と同じとみなした値
+    f_T = σ/(2π ρ0 Pr)（Lafarge ら JASA 102(4), 1997 の式(30) で形状係数 M′→0）。
+    σ=5300 で約 1 kHz（旧 EXE の固定値）。実際のグラスウールではこの半分程度の報告もある。
+    """
+    if flow_resistance <= 0:
+        raise ValueError("流れ抵抗が 0 では熱緩和の周波数を見積もれません。"
+                         "relaxation_frequency を数値で指定してください")
+    return flow_resistance/(2*np.pi*density(temperature)*PRANDTL)
+
+
+def _compressibility_ratio(f, thermal, relaxation_frequency, flow_resistance, temperature):
+    """吸音材中の κ0/κ*（等温なら γ=1.4、断熱なら 1）。論文の式(2)。戻り値は (比, 使った f_T)。"""
+    if thermal == "isothermal":
+        if relaxation_frequency is not None:
+            raise ValueError("relaxation_frequency は thermal='relaxation' のときだけ使います")
+        return np.full(f.shape, 1.4+0j), None
+    if thermal != "relaxation":
+        raise ValueError("thermal は 'isothermal'（等温）か 'relaxation'（熱緩和）です")
+    ft = (relaxation_frequency_from_flow(flow_resistance, temperature)
+          if relaxation_frequency is None else float(relaxation_frequency))
+    if not np.isfinite(ft) or ft <= 0:
+        raise ValueError("熱緩和の周波数は正の数にしてください")
+    x = 1j*f/ft
+    # κ* = κ0 (1+jω/ωt)/(γ+jω/ωt) なので κ0/κ* = (γ+jω/ωt)/(1+jω/ωt)
+    return (1.4 + x)/(1 + x), ft
+
+
+def _fem_seeds(t, count, k, rx, ry, kr):
     """幅を半幅で無次元化。界面に節点を置いた線形要素で固有値の初期値を作る。"""
     cells = max(8, 2 * count)
     nodes = np.r_[np.linspace(0, t, cells + 1), np.linspace(t, 1, cells + 1)[1:]]
@@ -29,21 +62,22 @@ def _fem_seeds(t, count, k, rx, ry):
         inverse_y = 1 / ry if material else np.ones_like(k)
         inverse_x = 1 / rx if material else np.ones_like(k)
         lhs[local] += inverse_y[:, None, None] * np.array([[1, -1], [-1, 1]]) / h
-        lhs[local] -= ((1.4 if material else 1) * k**2)[:, None, None] * weights
+        lhs[local] -= ((kr if material else 1) * k**2)[:, None, None] * weights
         mass[local] += inverse_x[:, None, None] * weights
     roots = np.linalg.eigvals(np.linalg.solve(mass, lhs))
     order = np.argsort(roots.real, axis=1)
     return np.take_along_axis(roots, order[:, :count], axis=1)
 
 
-def _transverse(square, k, rx, ry):
-    return np.sqrt(-square - k**2 + 0j), np.sqrt(-square * ry/rx - 1.4*k**2*ry)
+def _transverse(square, k, rx, ry, kr):
+    """kr は吸音材中の κ0/κ*（等温なら 1.4）。"""
+    return np.sqrt(-square - k**2 + 0j), np.sqrt(-square * ry/rx - kr*k**2*ry)
 
 
-def _refine(t, seeds, k, rx, ry):
+def _refine(t, seeds, k, rx, ry, kr):
     """式(9)に両側の cosh を掛け、tanh の極を避けて解く。"""
     def determinant(square):
-        u, v = _transverse(square, k, rx, ry)
+        u, v = _transverse(square, k, rx, ry, kr)
         left = u*np.sinh(u*(1-t))*np.cosh(v*t)
         right = v/ry*np.sinh(v*t)*np.cosh(u*(1-t))
         return left + right, 1 + abs(left) + abs(right)
@@ -86,19 +120,19 @@ class _Section:
         return pressure, np.where(material, 1/self.rx, 1)[:, None]
 
 
-def _section(t, modes, k, rx, ry, half_width, averaged):
+def _section(t, modes, k, rx, ry, kr, half_width, averaged):
     transverse = np.arange(modes)*np.pi
     if averaged:
         # 式(12)。軸方向密度は調和平均、圧縮率は面積平均。
         effective = 1/(1-t+t/rx)
-        gamma = _branch(-k**2*(1+.4*t)*effective)/half_width
+        gamma = _branch(-k**2*(1+(kr-1)*t)*effective)/half_width
         return _Section(1, gamma, None, None, effective, True)
     if t in (0, 1):
-        square = transverse**2 - k**2 if t == 0 else rx/ry*transverse**2 - 1.4*rx*k**2
+        square = transverse**2 - k**2 if t == 0 else rx/ry*transverse**2 - kr*rx*k**2
         return _Section(t, _branch(square)/half_width, None, None, rx, True)
-    seeds = _fem_seeds(t, modes, k[:, 0], rx[:, 0], ry[:, 0])
-    square = _refine(t, seeds, k, rx, ry)
-    u, v = _transverse(square, k, rx, ry)
+    seeds = _fem_seeds(t, modes, k[:, 0], rx[:, 0], ry[:, 0], kr[:, 0])
+    square = _refine(t, seeds, k, rx, ry, kr)
+    u, v = _transverse(square, k, rx, ry, kr)
     return _Section(t, _branch(square)/half_width, u, v, rx, False)
 
 
@@ -163,11 +197,15 @@ def _taper_fraction(taper_length, cut_length, position):
 
 def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, air_length,
                      width, cut_length=0, *, modes=2, segments=20, ry_ratio=1.,
-                     temperature=20., reference_plane=0., method="modal"):
+                     temperature=20., reference_plane=0., method="modal",
+                     thermal="isothermal", relaxation_frequency=None):
     """複素音圧反射係数。長さは m、流れ抵抗は Pa·s/m²、周波数は Hz。
 
     taper_length は残存テーパ長、cut_length は仮想先端から切った軸方向長。
     reference_plane は実前面から入射側への距離 [m]。method='average' は式(12)。
+    thermal は吸音材の体積弾性率：'isothermal'（論文 3.3 節の等温・既定）か
+    'relaxation'（論文の式(2) の熱緩和）。relaxation_frequency [Hz] を省くと流れ抵抗から
+    見積もる（`relaxation_frequency_from_flow`）。旧 EXE に合わせるなら 1000・ry_ratio=1.2。
     """
     f = np.atleast_1d(np.asarray(frequencies, float))
     if f.ndim != 1 or not f.size or np.any(f <= 0) or not np.all(np.isfinite(f)):
@@ -184,6 +222,8 @@ def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, ai
     k = omega/sound_velocity(temperature)
     loss = flow_resistance/(omega*density(temperature))
     rx, ry = 1.5-1j*loss, 1.5-1j*loss*ry_ratio
+    kr = _compressibility_ratio(f, thermal, relaxation_frequency, flow_resistance,
+                                temperature)[0][:, None]
     layers = []
     if taper_length:
         for midpoint in (np.arange(segments)+.5)/segments:
@@ -194,7 +234,7 @@ def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, ai
     if air_length:
         layers.append((0, air_length))
     with np.errstate(over="raise", invalid="raise", divide="raise"):
-        sections = [_section(t, modes, k*half, rx, ry, half, averaged)
+        sections = [_section(t, modes, k*half, rx, ry, kr, half, averaged)
                     for t in [0]+[t for t, _ in layers]]
         load = np.broadcast_to(np.eye(modes), (len(f), modes, modes))
         nodes, weights = leggauss(max(16, 2*modes+4))
@@ -213,7 +253,8 @@ def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, ai
 
 def plot_wedge_shape(filename, taper_length, base_length, air_length, width, cut_length=0.,
                      *, flow_resistance=None, ry_ratio=1., modes=2, segments=20,
-                     reference_plane=0., show_segments=True, title=None):
+                     reference_plane=0., show_segments=True, title=None,
+                     thermal="isothermal", relaxation_frequency=None):
     """入力した楔の側面図を寸法入りで PNG に描く（入力の確かめ用）。
 
     計算と同じ関数（`_taper_fraction`）で形を作るので、図＝計算が解いている形。
@@ -222,6 +263,8 @@ def plot_wedge_shape(filename, taper_length, base_length, air_length, width, cut
     """
     _check_inputs(taper_length, base_length, air_length, width, cut_length,
                   flow_resistance or 0., ry_ratio, 20., reference_plane, segments, modes)
+    ft = _compressibility_ratio(np.ones(1), thermal, relaxation_frequency,
+                                flow_resistance or 0., 20.)[1]
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -333,6 +376,9 @@ def plot_wedge_shape(filename, taper_length, base_length, air_length, width, cut
 
     notes = [f"流れ抵抗 {flow_resistance:g} Pa·s/m²" if flow_resistance is not None else None,
              f"r_y/r_x = {ry_ratio:.3g}" if ry_ratio != 1 else "等方（r_y = r_x）",
+             ("体積弾性率：等温" if ft is None else
+              f"体積弾性率：熱緩和 f_T = {ft:.0f} Hz"
+              + ("（流れ抵抗から）" if relaxation_frequency is None else "")),
              (f"テーパ {segments} 段の階段近似（青線）・{modes} モード" if T
               else f"{modes} モード"),
              "寸法は mm"]
@@ -364,6 +410,10 @@ if __name__ == "__main__":
     parser.add_argument("--cut-length", type=float, default=0.)
     parser.add_argument("--reference-plane", type=float, default=0.)
     parser.add_argument("--ry-ratio", type=float, default=1.)
+    parser.add_argument("--thermal", choices=("isothermal", "relaxation"), default="isothermal",
+                        help="体積弾性率：isothermal＝等温（既定）、relaxation＝熱緩和")
+    parser.add_argument("--relaxation-frequency", type=float, default=None,
+                        help="熱緩和の周波数 f_T [Hz]（省略時は流れ抵抗から。旧 EXE は 1000）")
     parser.add_argument("--legacy", action="store_true",
                         help="テーパ長を旧 EXE の TL（切断前）として読む（残存＝TL−CL）")
     parser.add_argument("--no-figure", action="store_true", help="形状図を書かない")
@@ -384,5 +434,6 @@ if __name__ == "__main__":
         plot_wedge_shape(shape, args["taper_length"], args["base_length"], args["air_length"],
                          args["width"], args["cut_length"],
                          flow_resistance=args["flow_resistance"], ry_ratio=args["ry_ratio"],
-                         reference_plane=args["reference_plane"])
+                         reference_plane=args["reference_plane"], thermal=args["thermal"],
+                         relaxation_frequency=args["relaxation_frequency"])
         print(f"[楔] 形状図 → {shape}")
