@@ -2996,4 +2996,6 @@ Edge / Chrome の**アプリ窓**（`--app=`）で開く。**追加のライブ�
 | `wedge_absorber.py` | 流れ抵抗と楔断面から周波数別の複素反射係数を求める。中点段近似、横断面の有限要素初期値と式(9)の根の精密化、非共役モード射影、剛壁からの散乱行列の縦続を担当する。1 モードと断面平均も選べる。 |
 | `table.py` | 楔の単独実行は `write_frequency_table` の `frequency_fmt` で小数 Hz の列見出しを保存する。既存表の既定は整数 Hz。 |
 
-`geosim/` での例は `python wedge_absorber.py 5300 1.8 0.3 0 0.4 20 40 80 --output 楔.csv`。引数は流れ抵抗、残存テーパ長、ベース長、背後空気層長、ベース全幅、周波数の順。試験 [74] は解析解、短い楔での転送行列、段数・モード数依存、論文図、CSV を確認する。
+`plot_wedge_shape()` は入力した楔の側面図を寸法入り（mm）で PNG に描く（入力の確かめ用。計算と同じ `_taper_fraction` で形を作り、段近似も重ねる）。`from_legacy_dimensions()` は旧 EXE の TL（切断前）・CL を残存テーパ長に直す。
+
+`geosim/` での例は `python wedge_absorber.py 5300 1.8 0.3 0 0.4 20 40 80 --output 楔.csv`（`楔_形状.png` も書く。`--no-figure` で省略、`--legacy` でテーパ長を旧 EXE の TL として読む、`--cut-length`・`--ry-ratio`・`--reference-plane`）。引数は流れ抵抗、残存テーパ長、ベース長、背後空気層長、ベース全幅、周波数の順。試験 [74] は解析解、短い楔での転送行列、段数・モード数依存、論文図、CSV を確認する。

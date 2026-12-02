@@ -123,6 +123,44 @@ def _junction(left, right, nodes, weights):
     return s11, s12, velocity @ (identity-s11), identity-velocity @ s12
 
 
+def _check_inputs(taper_length, base_length, air_length, width, cut_length=0.,
+                  flow_resistance=0., ry_ratio=1., temperature=20., reference_plane=0.,
+                  segments=20, modes=2):
+    """計算と形状図で共通の入力検査。おかしな値は理由を告げて止める。"""
+    lengths = np.array([taper_length, base_length, air_length, cut_length], float)
+    others = np.array([width, flow_resistance, ry_ratio, temperature, reference_plane], float)
+    if not np.all(np.isfinite(np.r_[lengths, others])):
+        raise ValueError("寸法・流れ抵抗・温度・基準面に数でない値があります")
+    if np.any(lengths < 0):
+        raise ValueError("テーパ長・ベース長・空気層・切り落とし長は 0 以上にしてください")
+    if width <= 0 or ry_ratio <= 0 or flow_resistance < 0 or temperature <= -273.15:
+        raise ValueError("ベース幅・流れ抵抗比は正、流れ抵抗は 0 以上、"
+                         "温度は絶対零度より上にしてください")
+    if cut_length > 0 and taper_length == 0:
+        raise ValueError("テーパ長が 0 なのに切り落とし長が指定されています")
+    if taper_length + base_length + air_length <= 0:
+        raise ValueError("楔の奥行きが 0 です")
+    if any(not isinstance(n, (int, np.integer)) or n < 1 for n in (segments, modes)):
+        raise ValueError("段数とモード数には正の整数を指定してください")
+
+
+def from_legacy_dimensions(TL, BL, AL, CL, W):
+    """旧 EXE の寸法（TL＝切断前のテーパ長、CL＝先端の切り落とし長）を本モジュールの引数に直す。
+
+    旧出力 11 件との照合で最も合った読み方（設計メモ「吸音楔の寸法と位相」）。
+    旧表の FL は資料によって各寸法の和と合わないので使わない。
+    """
+    if CL > TL:
+        raise ValueError(f"切り落とし長 CL={CL} が切断前のテーパ長 TL={TL} より長いです")
+    return dict(taper_length=TL - CL, base_length=BL, air_length=AL,
+                width=W, cut_length=CL)
+
+
+def _taper_fraction(taper_length, cut_length, position):
+    """実前面から奥へ position [m] での材料半幅の比 t/a（計算と形状図で共通）。"""
+    return (cut_length + position) / (cut_length + taper_length)
+
+
 def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, air_length,
                      width, cut_length=0, *, modes=2, segments=20, ry_ratio=1.,
                      temperature=20., reference_plane=0., method="modal"):
@@ -132,14 +170,10 @@ def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, ai
     reference_plane は実前面から入射側への距離 [m]。method='average' は式(12)。
     """
     f = np.atleast_1d(np.asarray(frequencies, float))
-    lengths = np.array([taper_length, base_length, air_length, cut_length])
-    if (f.ndim != 1 or not f.size or np.any(f <= 0) or np.any(lengths < 0)
-            or not np.all(np.isfinite(np.r_[f, lengths, width, flow_resistance,
-                                            ry_ratio, temperature, reference_plane]))
-            or min(width, ry_ratio) <= 0 or flow_resistance < 0 or temperature <= -273.15):
-        raise ValueError("周波数・寸法・流れ抵抗・温度・基準面の指定を確認してください")
-    if any(not isinstance(n, (int, np.integer)) or n < 1 for n in (segments, modes)):
-        raise ValueError("段数とモード数には正の整数を指定してください")
+    if f.ndim != 1 or not f.size or np.any(f <= 0) or not np.all(np.isfinite(f)):
+        raise ValueError("周波数の指定を確認してください")
+    _check_inputs(taper_length, base_length, air_length, width, cut_length,
+                  flow_resistance, ry_ratio, temperature, reference_plane, segments, modes)
     if method not in ("average", "modal"):
         raise ValueError("計算法は modal または average です")
     averaged = method == "average"
@@ -153,7 +187,7 @@ def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, ai
     layers = []
     if taper_length:
         for midpoint in (np.arange(segments)+.5)/segments:
-            fraction = (cut_length+taper_length*midpoint)/(cut_length+taper_length)
+            fraction = _taper_fraction(taper_length, cut_length, taper_length*midpoint)
             layers.append((fraction, taper_length/segments))
     if base_length:
         layers.append((1, base_length))
@@ -177,22 +211,178 @@ def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, ai
     return result
 
 
+def plot_wedge_shape(filename, taper_length, base_length, air_length, width, cut_length=0.,
+                     *, flow_resistance=None, ry_ratio=1., modes=2, segments=20,
+                     reference_plane=0., show_segments=True, title=None):
+    """入力した楔の側面図を寸法入りで PNG に描く（入力の確かめ用）。
+
+    計算と同じ関数（`_taper_fraction`）で形を作るので、図＝計算が解いている形。
+    左が入射側、右が剛壁。楔 1 本を全幅 W で、中心線について上下対称に描く。
+    寸法は mm。テーパの段近似（segments 段）を青い細線で重ねる。
+    """
+    _check_inputs(taper_length, base_length, air_length, width, cut_length,
+                  flow_resistance or 0., ry_ratio, 20., reference_plane, segments, modes)
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Polygon, Rectangle
+    import plots
+
+    plots.use_japanese_font()
+    mm = 1000.
+    T, B, A, C, W = (v*mm for v in (taper_length, base_length, air_length, cut_length, width))
+    R = reference_plane*mm
+    a = W/2
+    tip = a*_taper_fraction(taper_length, cut_length, 0.) if T else a
+    depth = T + B + A
+    span = max(depth + C, W)
+    wall = .05*span                       # 剛壁の厚み（描画用）
+    off = .08*span                        # 寸法線の間隔
+    front = -max(C, R)                    # 図の左端に置くもの（仮想先端か基準面）
+
+    fig, ax = plt.subplots(figsize=(12, 6.5), facecolor="white")
+    ink = "#5a4220"
+    # 吸音材（テーパ＋ベース）
+    outline = [(0, tip), (T, a), (T+B, a), (T+B, -a), (T, -a), (0, -tip)]
+    ax.add_patch(Polygon(outline, closed=True, facecolor="#e2c89a", edgecolor=ink,
+                         linewidth=1.4, zorder=2))
+    ax.text(T + B/2 if B > .1*span else T*.7, 0, "吸音材", ha="center", va="center",
+            fontsize=10, color=ink, zorder=4)
+    # 切り落とした仮想先端（破線）
+    if C:
+        ax.plot([0, -C, 0], [tip, 0, -tip], ls="--", color=ink, lw=1, zorder=2)
+    # 段近似（計算が実際に解いている階段）
+    if show_segments and T:
+        edges = np.linspace(0, T, segments + 1)
+        for x0, x1 in zip(edges[:-1], edges[1:]):
+            h = a*_taper_fraction(taper_length, cut_length, (x0 + x1)/2/mm)
+            for sgn in (1, -1):
+                ax.plot([x0, x1], [sgn*h]*2, color="#2f6db5", lw=.8, alpha=.8, zorder=3)
+            ax.plot([x1, x1], [-a, a], color="#2f6db5", lw=.3, alpha=.25, zorder=3)
+    # 背後空気層
+    if A:
+        ax.add_patch(Rectangle((T + B, -a), A, W, facecolor="white", edgecolor="#888",
+                               lw=.8, ls=":", zorder=1))
+        ax.text(T + B + A/2, 0, "空気層", ha="center", va="center", fontsize=9, color="#555",
+                rotation=90 if A < .12*span else 0)
+    # 剛壁（ハッチング）
+    ax.add_patch(Rectangle((depth, -a - .1*W), wall, W*1.2, facecolor="white",
+                           edgecolor="black", hatch="////", lw=1, zorder=2))
+    ax.text(depth + wall/2, a + .1*W + .01*span, "剛壁", ha="center", va="bottom", fontsize=9)
+    # 隣の楔との境（計算では剛壁とみなす面）と中心線
+    for y in (a, -a):
+        ax.plot([front - .05*span, depth], [y, y], color="#aaa", lw=.6, ls=(0, (4, 3)),
+                zorder=0)
+    ax.plot([front - .05*span, depth], [0, 0], color="#aaa", lw=.6, ls="-.", zorder=0)
+
+    shorts = [0]
+
+    def hdim(x0, x1, y, label):
+        """横向きの寸法線。短い寸法の文字は上下に互い違いにずらして重ならないようにする。"""
+        ax.annotate("", (x0, y), (x1, y), arrowprops=dict(arrowstyle="<->", lw=.9,
+                                                          shrinkA=0, shrinkB=0))
+        short = abs(x1 - x0) < .12*span
+        lift = .012
+        if short:
+            lift = .012 + .03*(shorts[0] % 2)
+            shorts[0] += 1
+        ax.text((x0 + x1)/2, y + lift*span, label,
+                ha="center", va="bottom", fontsize=9 if not short else 8)
+
+    def vdim(y0, y1, x, label, side="right"):
+        ax.annotate("", (x, y0), (x, y1), arrowprops=dict(arrowstyle="<->", lw=.9,
+                                                          shrinkA=0, shrinkB=0))
+        dx = .012*span if side == "right" else -.012*span
+        ax.text(x + dx, (y0 + y1)/2, label, ha="left" if side == "right" else "right",
+                va="center", fontsize=9)
+
+    # 奥行き方向の寸法（上側に段を分ける）
+    y1, y2, y3 = a + off, a + 2*off, a + 3*off
+    pieces = [(-C, 0, f"切り落とし {C:.0f}")] if C else []
+    pieces += [(0, T, f"テーパ {T:.0f}")] if T else []
+    pieces += [(T, T + B, f"ベース {B:.0f}")] if B else []
+    pieces += [(T + B, depth, f"空気層 {A:.0f}")] if A else []
+    for x0, x1, label in pieces:
+        hdim(x0, x1, y1, label)
+    for x in sorted({p for x0, x1, _ in pieces for p in (x0, x1)}):
+        base = 0 if x < 0 else (tip if x == 0 else a)
+        ax.plot([x, x], [base, (y3 if (C and x in (-C, T)) else y2) + .01*span],
+                color="#888", lw=.4, zorder=0)
+    hdim(0, depth, y2, f"奥行き（{'カット面' if C else '先端'}〜剛壁） {depth:.0f}")
+    if C:
+        hdim(-C, T, y3, f"切断前のテーパ {C + T:.0f}")
+    # 幅方向
+    xw = depth + wall + .03*span
+    vdim(-a, a, xw, f"ベース幅 W\n{W:.0f}")
+    if C:
+        xc = -.012*span
+        ax.annotate("", (xc, -tip), (xc, tip), arrowprops=dict(arrowstyle="<->", lw=.9,
+                                                               shrinkA=0, shrinkB=0))
+        ax.annotate(f"カット面の幅 {2*tip:.0f}", (xc, -tip), (-C - .03*span, -.6*a),
+                    ha="right", va="center", fontsize=9,
+                    arrowprops=dict(arrowstyle="-", lw=.6, color="#555"))
+    # 入射と位相の基準面
+    ax.plot([-R, -R], [-a - .6*off, a + .3*off], color="#c0392b", lw=1.1, ls="-.", zorder=4)
+    ax.text(-R, -a - .7*off, "位相の基準面" + (f"\n（{'カット面' if C else '先端'}から {R:.0f} 手前）"
+            if R else ""), ha="center", va="top", fontsize=8, color="#c0392b")
+    xa = front - .08*span
+    ax.annotate("", (xa, 0), (xa - .14*span, 0),
+                arrowprops=dict(arrowstyle="-|>", lw=1.8, color="#c0392b"))
+    ax.text(xa - .07*span, .03*span, "入射\n（平面波）", ha="center", va="bottom",
+            fontsize=9, color="#c0392b")
+
+    notes = [f"流れ抵抗 {flow_resistance:g} Pa·s/m²" if flow_resistance is not None else None,
+             f"r_y/r_x = {ry_ratio:.3g}" if ry_ratio != 1 else "等方（r_y = r_x）",
+             (f"テーパ {segments} 段の階段近似（青線）・{modes} モード" if T
+              else f"{modes} モード"),
+             "寸法は mm"]
+    ax.text(.99, .01, "\n".join(n for n in notes if n), transform=ax.transAxes, fontsize=9,
+            va="bottom", ha="right", multialignment="left",
+            bbox=dict(facecolor="white", edgecolor="#bbb"))
+    ax.set_title(title or "吸音楔の形状（入力の確認用・側面図）", fontsize=12)
+    ax.set_aspect("equal")
+    ax.set_xlim(xa - .2*span, xw + .16*span)
+    ax.set_ylim(-a - 3*off, a + (3.6 if C else 2.6)*off)
+    ax.axis("off")
+    fig.tight_layout()
+    fig.savefig(filename, dpi=150)
+    plt.close(fig)
+    return filename
+
+
 def absorption_coefficient(reflection):
     """垂直入射吸音率。"""
     return 1 - np.abs(reflection)**2
 
 
 if __name__ == "__main__":
+    import os
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("flow_resistance", "taper_length", "base_length", "air_length", "width"):
         parser.add_argument(name, type=float)
     parser.add_argument("frequencies", type=float, nargs="+")
     parser.add_argument("--cut-length", type=float, default=0.)
     parser.add_argument("--reference-plane", type=float, default=0.)
+    parser.add_argument("--ry-ratio", type=float, default=1.)
+    parser.add_argument("--legacy", action="store_true",
+                        help="テーパ長を旧 EXE の TL（切断前）として読む（残存＝TL−CL）")
+    parser.add_argument("--no-figure", action="store_true", help="形状図を書かない")
     parser.add_argument("--output", default="吸音楔.csv")
     args = vars(parser.parse_args())
     output = args.pop("output")
+    figure = not args.pop("no_figure")
+    if args.pop("legacy"):
+        args.update(from_legacy_dimensions(args["taper_length"], args["base_length"],
+                                           args["air_length"], args["cut_length"],
+                                           args["width"]))
     reflection = wedge_reflection(**args)
     write_frequency_table(output, args["frequencies"], {
         "|R|": abs(reflection), "位相_rad": np.angle(reflection),
         "吸音率": absorption_coefficient(reflection)}, frequency_fmt=".15g")
+    if figure:
+        shape = os.path.splitext(output)[0] + "_形状.png"
+        plot_wedge_shape(shape, args["taper_length"], args["base_length"], args["air_length"],
+                         args["width"], args["cut_length"],
+                         flow_resistance=args["flow_resistance"], ry_ratio=args["ry_ratio"],
+                         reference_plane=args["reference_plane"])
+        print(f"[楔] 形状図 → {shape}")

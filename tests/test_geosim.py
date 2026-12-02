@@ -8120,6 +8120,32 @@ def test_wedge_absorber():
             rows = list(csv.reader(stream))
         check("楔単独実行の横並びCSVと小数周波数", rows[0][1:] == ["40.1","40.2"]
               and [row[0] for row in rows[1:]] == ["|R|","位相_rad","吸音率"])
+        check("楔単独実行で形状図も書く", (Path(folder) / "反射_形状.png").stat().st_size > 0)
+        written = []
+        for name, args, options in [("無切断", (1.8, .3, 0, .4), {}),
+                                    ("カット", (1.66, .3, 0, .4, .14), {"reference_plane": .05}),
+                                    ("空気層", (.2, .1, .02, .2, .07), {"flow_resistance": 5000}),
+                                    ("ベースのみ", (0, .15, 0, .2), {})]:
+            path = Path(folder) / f"{name}.png"
+            wedge.plot_wedge_shape(path, *args, **options)
+            written.append(path.stat().st_size > 0)
+        check("形状図：カット・空気層の有無で描ける", all(written))
+        refused = 0
+        for args in [(-.1, .3, 0, .4), (1.8, .3, 0, 0), (0, .3, 0, .4, .1), (0, 0, 0, .4)]:
+            try:
+                wedge.plot_wedge_shape(Path(folder) / "x.png", *args)
+            except ValueError:
+                refused += 1
+        check("形状図：不正な寸法は理由を告げて止める", refused == 4)
+    legacy = wedge.from_legacy_dimensions(.27, .1, .02, .07, .2)
+    check("旧EXE寸法の変換（残存テーパ＝TL−CL）",
+          np.isclose(legacy["taper_length"], .2) and legacy["cut_length"] == .07
+          and legacy["air_length"] == .02 and legacy["width"] == .2)
+    try:
+        wedge.from_legacy_dimensions(.1, .1, 0, .2, .2)
+        check("旧EXE寸法：CL>TL を止める", False)
+    except ValueError:
+        check("旧EXE寸法：CL>TL を止める", True)
 
     def figure7(freq, **options):
         return wedge.wedge_reflection(freq, 5300, 1.8, .3, 0, .4,
