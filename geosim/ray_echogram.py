@@ -1,5 +1,6 @@
 """音線が受音球へ運ぶ帯域別エネルギー。鏡面経路探索とは独立に追跡する。"""
 import csv
+from copy import copy
 from pathlib import Path
 
 import numpy as np
@@ -95,6 +96,9 @@ def trace(mesh, layers, table, placement, receivers, frequencies, air, emitter, 
     # 同じ材料を割り当てた別レイヤの散乱係数が混ざるのを防ぐ。
     faces = mm.collision_arrays(mesh, two_sided, patch_keys=[
         (face.material, layer) for face, layer in zip(mesh, layers)])
+    # 遮蔽は不透過面のどちら側からでも判定する。
+    barriers = copy(faces)
+    barriers.two_sided = True
     alpha = np.array([face.absorption_coefficient for face in mesh])
     mirror = np.zeros(len(frequencies))
     scattering = np.array([table.get(layer, mirror) for layer in layers])
@@ -119,6 +123,10 @@ def trace(mesh, layers, table, placement, receivers, frequencies, air, emitter, 
                 along = np.clip(along, 0, length[inside])
                 times = (distance[inside] + along) / speed
                 within = times < max_time
+                if mesh and within.any():
+                    rows = np.flatnonzero(inside)[within]
+                    within[within] = _visible(barriers, receiver, origins, directions, rows,
+                                              along[within], length, face, previous)
                 b = np.minimum((times[within] / dt).astype(int), bins - 1)
                 weights = energy[inside][within] * np.exp(-along[within, None] * loss)
                 np.add.at(hits[index], b, 1)
@@ -144,10 +152,38 @@ def trace(mesh, layers, table, placement, receivers, frequencies, air, emitter, 
     return sums / (np.pi * radius**2), hits, effective, reference
 
 
+def _visible(barriers, receiver, origins, directions, rows, reach, length, face, previous):
+    """球中心と線分上の最近点の間の遮蔽。反射点から始まる距離ゼロの交差も扱う。"""
+    ray = directions[rows]
+    closest = origins[rows] + reach[:, None] * ray
+    delta = receiver - closest
+    separation = np.linalg.norm(delta, axis=1)
+    blocked = np.zeros(len(rows), dtype=bool)
+    ignore = np.full(len(rows), -1)
+    for ids, endpoint, sign in ((face, reach == length[rows], 1),
+                                (previous, reach == 0, -1)):
+        if ids is None:
+            continue
+        end = endpoint & (ids[rows] >= 0)
+        ignore[end] = ids[rows[end]]
+        normal = barriers.normal[ignore[end]]
+        # 終点では進行方向へ壁を抜ける場合、始点では入射側へ戻る場合に遮蔽。
+        blocked[end] |= (sign * np.sum(normal * ray[end], axis=1)
+                         * np.sum(normal * delta[end], axis=1) > 0)
+    remote = (separation > 0) & ~blocked
+    if remote.any():
+        _, obstacle, _ = barriers.nearest_hit(
+            closest[remote], delta[remote] / separation[remote, None], ignore=ignore[remote])
+        blocked[remote] = obstacle < separation[remote]
+    return ~blocked
+
+
 def measures(fluence, dt):
     tail = np.cumsum(fluence[::-1], axis=0)[::-1]
     result = {name: [] for name in rv.DECAY_MEASURES}
-    for column in tail.T:
+    for energy, column in zip(fluence.T, tail.T):
+        arrivals = np.flatnonzero(energy > 0)
+        column = column[arrivals[0]:] if arrivals.size else column[:0]
         positive = column[column > 0]
         decay = 10 * np.log10(positive / positive[0]) if len(positive) else positive
         for name, span in rv.DECAY_MEASURES.items():

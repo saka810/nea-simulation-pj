@@ -106,11 +106,15 @@ def reflection_energy(cosine, alpha, model="impedance", *, batch_energy=None):
         return reflected if batch_energy is None else batch_energy * reflected
     if model != "impedance":
         raise ValueError(f"未対応の反射方式 {model!r}。使用できる方式は 'impedance' と 'random' です")
+    alpha = np.asarray(alpha)
     root = np.sqrt(1 - alpha)
     # 元コード 1091〜1094 行。分子の第 2 項は (1 - root)（2026-08-12 修正）。
     incident = (1 + root) * cosine
     difference = 1 - root
-    reflection = np.abs((incident - difference) / (incident + difference))
+    # 剛面は接線入射でも全反射。0/0 を評価する前に除外する。
+    reflection = np.ones_like(incident)
+    np.divide(incident - difference, incident + difference, out=reflection, where=alpha != 0)
+    reflection = np.abs(reflection)
     # Fortran は abs(...)**2.0d0 * enertmp(l)。束計算だけは旧版の左結合を保つ。
     if batch_energy is not None:
         return batch_energy * reflection * reflection

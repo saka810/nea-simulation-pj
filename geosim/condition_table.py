@@ -521,10 +521,10 @@ def library_from_book(file_name, kind=None, verbose=True):
 
 
 def absorption_table(library, assignment, factors=None, band_number=None,
-                     warn=True, model="impedance", frequencies=None):
+                     warn=True, model="impedance", frequencies=None, band_width="1/1"):
     """各方式の計算用吸音率に、レイヤ別の安全率を掛ける。"""
     table = library.absorption_table(assignment, band_number=band_number,
-                                     warn=warn, model=model, frequencies=frequencies)
+                                     warn=warn, model=model, frequencies=frequencies, band_width=band_width)
     if not factors:
         return table
     scaled = {}
@@ -820,7 +820,7 @@ def _build_absorption_sheet(book, project, library):
         if entry is not None:
             name, material = entry
             sheet.cell(row=row, column=2, value=name)
-            for i, value in enumerate(material.resample(project.band_number)):
+            for i, value in enumerate(material.resample(project.band_number, project.band_width)):
                 sheet.cell(row=row, column=first_alpha + i, value=float(value))
             sheet.cell(row=row, column=kind_column,
                        value=KIND_TEXT.get(material.kind, material.kind))

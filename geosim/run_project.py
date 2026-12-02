@@ -241,8 +241,10 @@ def run(project, verbose=True, make_figures=True, progress=None,
     project.ensure_dirs()
     grid_enabled = receiver_grid.enabled(project)
     opening_spec = opening_flux.read(project)
-    if type(project.ray_echogram) is not bool:
-        raise ValueError("ray_echogram は true または false で指定してください")
+    for name, default in pj.DEFAULTS.items():
+        value = getattr(project, name)
+        if type(default) is bool and type(value) is not bool:
+            raise ValueError(f"{name} は true または false で指定してください（指定値 {value!r}）")
     if save_settings:
         # 実行した条件を必ず残す（あとで再現できるように）。格子・開口・音線エコーグラムでも残す
         # （格子・開口の点は複製と `_openings` に持つだけなので、受音点は書き換わらない）。
@@ -322,6 +324,7 @@ def run(project, verbose=True, make_figures=True, progress=None,
         project._emitter = project._source_attributes.get("src1")
         result = _run_source(project, verbose=verbose, make_figures=make_figures,
                              progress=progress, reuse_paths=reuse_paths)
+        result["shelves"] = [None]
         sa.write_snapshot(project.result_path("source_attributes"), project._source_attributes)
     if grid_enabled:
         for index, item in enumerate(result.get("source_results", [result])):
@@ -422,12 +425,15 @@ def _run_sources(project, sources, verbose=True, make_figures=True,
                   verbose=verbose)
     import source_attributes as sa
     sa.write_snapshot(project.result_path("source_attributes"), project._source_attributes)
+    mixed_dirs = []
     try:
-        sx.write_all(project, verbose=verbose)
+        mixed_dirs = sx.write_all(project, verbose=verbose)
     except Exception as error:      # 合成が作れなくても音源ごとの結果は残る
         print(f"[run] 合成（音源のまとめ方）を作れませんでした: "
               f"{type(error).__name__}: {error}")
-    return {"sources": sources, "source_results": results, **results[0]}
+    shelves = [f"src{i + 1}" for i in range(len(sources))]
+    shelves.extend(dict.fromkeys(os.path.basename(os.path.dirname(path)) for path in mixed_dirs))
+    return {**results[0], "sources": sources, "source_results": results, "shelves": shelves}
 
 
 def _sub_source(project, order, point):
@@ -524,7 +530,7 @@ def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths,
             results.append(_run_one(sub, point, verbose=verbose,
                                     make_figures=make_figures,
                                     head_azimuth=project.head_azimuth_for(k),
-                                    reuse_paths=True,
+                                    reuse_paths=reuse_paths,
                                     statistical_result=shared_statistical,
                                     progress=_prefixed(progress,
                                                        f"受音点{k + 1}/{len(receivers)} ")))
@@ -665,10 +671,13 @@ def _paths_ready(project, receivers, verbose=True):
         placement = placement_for(project, model, source, verbose=False)
         if placement.on_surface:
             source = placement.point
+        air = Atmosphere(temperature=project.temperature, humidity=project.humidity,
+                         pressure=project.pressure)
         for index, point in enumerate(receivers):
             sub = _sub_project(project, index)
             mark = pc.fingerprint(mesh, faces, source, point, project.rays,
-                                  project.nref, project.radius, project.two_sided)
+                                  project.nref, project.radius, project.two_sided,
+                                  air.sound_velocity * project.max_time, placement)
             # ★測定点を全部渡す。位置が合わないとき「並びが入れ替わっただけ」
             #   かどうかを見て対処法を添えてもらう（2026-09-20。不具合報告 ⑯）
             known = {"source": list(model.source_points or []),
@@ -772,7 +781,7 @@ def _source_of(project, model):
 
 
 def run_conditions(project, conditions=None, verbose=True, make_figures=True,
-                   progress=None):
+                   progress=None, reuse_paths=True):
     """**複数の条件（材料条件表）をまとめて回す**（依頼 2026-08-21）。
 
     > 複数条件やる場合、一括で回せると嬉しいです。
@@ -800,10 +809,20 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
             print(f"[run] 条件表が見つかりません。1 条件として回します")
         return {"conditions": [], "results": [run(project, verbose=verbose,
                                                   make_figures=make_figures,
-                                                  progress=progress)]}
+                                                  progress=progress, reuse_paths=reuse_paths)]}
 
     results, done = [], []
-    for i, (file_name, sheet) in enumerate(conditions):
+    expanded = []
+    for item in conditions:
+        if isinstance(item, str):
+            path = project.path(item)
+            sheets = ct.sheets(path)
+            if not sheets:
+                raise ValueError(f"条件表に計算できるシートがありません: {path}")
+            expanded.extend((path, sheet) for sheet in sheets)
+        else:
+            expanded.append(item)
+    for i, (file_name, sheet) in enumerate(expanded):
         sub = pj.Project(project.folder,
                          **{k: getattr(project, k) for k in pj.DEFAULTS})
         sub.condition_csv = file_name
@@ -811,11 +830,11 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
         if verbose:
             print("")
             print("=" * 70)
-            print(f"[run] 条件 {i + 1}/{len(conditions)}: "
+            print(f"[run] 条件 {i + 1}/{len(expanded)}: "
                   f"{ct.label_of(file_name, sheet)} → 結果の頭 "
                   f"{sub.file_prefix!r}")
             print("=" * 70)
-        stage = _prefixed(progress, f"条件{i + 1}/{len(conditions)} ")
+        stage = _prefixed(progress, f"条件{i + 1}/{len(expanded)} ")
         # ★★**条件ごとの複製から `project.json` を書かせない**
         #   （2026-09-06 不具合報告 WIN240377 の ③）。
         #   `sub` は `folder` が同じなので、`run()` の中の `save()` が
@@ -823,7 +842,7 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
         #   次に単発で回すと、選んでいたつもりの条件と違うものが使われる。
         #   設定はループのあとに**利用者が選んでいた条件のまま**1 回だけ書く
         results.append(run(sub, verbose=verbose, make_figures=make_figures,
-                           progress=stage, save_settings=False))
+                           progress=stage, save_settings=False, reuse_paths=reuse_paths))
         done.append((file_name, sheet))
 
     # 設定を 1 回だけ残す。★条件は**呼ばれたときのまま**（一括で回した最後の条件に
@@ -841,12 +860,15 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
     import source_mix as sx
 
     models = {tuple(condition): result["reflection_model"] for condition, result in zip(done, results)}
-    shelves = project.source_folders() or [None]
+    shelves = {}
+    for condition, result in zip(done, results):
+        for tag in result["shelves"]:
+            shelves.setdefault(tag, []).append(condition)
     comparisons = {}
     for tag in shelves:
         base = sx.tagged(project, tag=tag) if tag else project
         try:
-            comparisons[tag] = sm.write_condition_summary(base, done, verbose=verbose,
+            comparisons[tag] = sm.write_condition_summary(base, shelves[tag], verbose=verbose,
                                                           models=models)
         except Exception as error:
             comparisons[tag] = None
@@ -862,7 +884,7 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
         for tag in shelves:
             if comparisons.get(tag) is None:
                 continue
-            for file_name, sheet in done:
+            for file_name, sheet in shelves[tag]:
                 # ★**棚を引き継ぐ**（`pj.DEFAULTS` に `source_tag` は入らないので、
                 #   素直に組み直すと棚が落ちて `結果/` 直下を見てしまう）
                 sub = sx.tagged(project, tag=tag)
@@ -872,7 +894,7 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
                 made += 1
         if verbose and made:
             print(f"[run] 条件ごとの Excel に比較シートを入れました（{made} 件"
-                  f"{f' / 棚 {len(shelves)} 個' if shelves != [None] else ''}）")
+                  f"{f' / 棚 {len(shelves)} 個' if list(shelves) != [None] else ''}）")
     except Exception as error:
         print(f"[run] 結果一式（Excel）を作れませんでした: "
               f"{type(error).__name__}: {error}")
@@ -1622,10 +1644,17 @@ def _absorption_table_for(project, verbose=False, *, calculation=False):
         return None
     import absorption as ab
     frequencies = ab.frequency_bands(project.band_number, project.band_width, project.band_start)
-    return ct.absorption_table(library, _assignment_for(project),
-                               factors=ct.factors_for(project, verbose=verbose),
-                               band_number=project.band_number, warn=verbose or calculation,
-                               model=ct.reflection_model(project), frequencies=frequencies)
+    table = ct.absorption_table(library, _assignment_for(project),
+                                factors=ct.factors_for(project, verbose=verbose),
+                                band_number=project.band_number, warn=verbose or calculation,
+                                model=ct.reflection_model(project), frequencies=frequencies,
+                                band_width=project.band_width)
+    timing = getattr(project, "_timing", None)
+    if (table and timing and ab.is_third_octave(project.band_width)
+            and not getattr(timing, "material_band_notice", False)):
+        print("[run] 注意: 材料の吸音率は計算の帯域の順に並んでいるものとして使います")
+        timing.material_band_notice = True
+    return table
 
 
 def _absorption_stages_for(project):
@@ -1768,7 +1797,7 @@ def main():
         redraw(project)
         return
     if a.conditions is not None:
-        run_conditions(project, a.conditions or None,
+        run_conditions(project, a.conditions or None, reuse_paths=not a.no_reuse,
                        make_figures=not a.no_figures, progress=cli_progress())
         return
     run(project, make_figures=not a.no_figures, reuse_paths=not a.no_reuse,

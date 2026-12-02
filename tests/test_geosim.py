@@ -3357,7 +3357,7 @@ def test_path_reuse():
           "absorption" not in pc.FINGERPRINT_KEYS
           and set(pc.FINGERPRINT_KEYS) == {"geometry", "patches", "source",
                                            "receiver", "rays", "nref", "radius",
-                                           "two_sided"},
+                                           "two_sided", "max_length", "surface_normal"},
           str(pc.FINGERPRINT_KEYS))
 
     shutil.rmtree(folder, ignore_errors=True)
@@ -8627,6 +8627,162 @@ def test_cli_progress():
           lines[-2:] == ["[進捗] バックトレース 0%", "[進捗] 開口点 1/200 0%"])
 
 
+def test_review_regressions():
+    import tempfile
+    import shutil
+    from pathlib import Path
+    from contextlib import redirect_stdout
+    from unittest.mock import patch
+    import project as pj
+    import run_project as rp
+    import ray_echogram as echo
+    import source_mix as sx
+    import sound_level as sl
+    from source_placement import Placement
+
+    def rejects(action, *words):
+        try:
+            action()
+        except ValueError as error:
+            return all(word in str(error) for word in words)
+        return False
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        shutil.copy(TEST_DXF, root / "箱.dxf")
+        project = pj.Project(folder, dxf="箱.dxf", source=[1, 1, .5], receiver=[1, 2, .5],
+                             rays=60, nref=2, radius=.3, max_time=.04, direct_only=True)
+        def run():
+            return rp.run(project, make_figures=False, verbose=False)
+
+        material = root / "材料.csv"
+        project.absorption_csv = material.name
+        project.band_width = "1/3"
+        project.band_number = 6
+        project.band_start = 125
+        material.write_text("壁材,.1,.2,.3,.4", encoding="utf-8-sig")
+        with redirect_stdout(io.StringIO()):
+            mismatch = rejects(run, "壁材", "4", "6")
+        check("1/3の材料帯域数不一致を計算入口で拒否", mismatch)
+        import condition_table as ct
+        from openpyxl import Workbook
+        library = ab.MaterialLibrary.from_csv(material, kind="normal")
+        check("条件表作成時にも異なる帯域数を1/3見出しに転記しない",
+              rejects(lambda: ct._build_absorption_sheet(Workbook(), project, library), "壁材", "4", "6"))
+        material.write_text("壁材,.1,.2,.3,.4,.5,.6", encoding="utf-8-sig")
+        log = io.StringIO()
+        with redirect_stdout(log):
+            run()
+        table = rp._absorption_table_for(project)
+        check("同数の1/3材料は入力順のまま使う", np.allclose(table["壁材"], [.1, .2, .3, .4, .5, .6]))
+        check("1/3の同数材料は計算帯域順を一度通知", log.getvalue().count("計算の帯域の順") == 1)
+        material.write_text("壁材,.1,nan,.3", encoding="utf-8-sig")
+        with redirect_stdout(io.StringIO()):
+            # 条件表があればそちらの材料が優先されるため、CSVを選んだ設定で確認する。
+            with patch.object(project, "condition_csv", "条件A.csv"):
+                invalid = rejects(run, "壁材", "2")
+        check("CSV材料登録で非有限値と帯域を特定", invalid)
+        project.absorption_csv = ""
+        project.band_number, project.band_width, project.band_start = 8, "1/1", None
+        for key in ("direct_only", "source_on_surface", "two_sided", "statistical", "ray_echogram"):
+            with patch.object(project, key, "false"), redirect_stdout(io.StringIO()):
+                bad = rejects(run, key, "false", "'false'")
+            check(f"{key} の文字列を値付きで拒否", bad)
+
+        # 箱の中の2音源から距離1 m・0.5 mの直接音。合成表を書き出す直前で読む。
+        project.source_combination = sx.MIX_SUM_ALIGNED
+        sources = np.array([[1, 1, .5], [1, 1.5, .5]])
+        results = []
+        for delay in (0., .003):
+            with patch.object(rp, "_sources", return_value=list(sources)), \
+                    patch("source_attributes.saved_delays", return_value={"src1": delay, "src2": delay}), \
+                    patch.object(sl, "write_levels", wraps=sl.write_levels) as writer, redirect_stdout(io.StringIO()):
+                run()
+            results.append(writer.call_args.args[1])
+        check("時間差なし複素和は全音源共通の遅延で不変",
+              np.allclose(results[0]["coherent"], results[1]["coherent"]))
+        air = at.Atmosphere(temperature=project.temperature, pressure=project.pressure,
+                            humidity=project.humidity)
+        f = results[0]["frequencies"]
+        loss = air.absorption_coefficient(ab.exact_midband(f))
+        # 2本の直接音は同相。距離1 mと0.5 mの音圧を加算してから二乗する。
+        pressure = np.exp(-loss / 2) + 2 * np.exp(-loss / 4)
+        expected = 20 * np.log10(pressure) - 10 * np.log10(4 * np.pi) + sl.level_constant(air)
+        check("時間を揃えた複素和が距離別の同相音圧和に一致",
+              np.allclose(results[0]["coherent"], expected))
+        check("直接音のみの合成では反射エネルギーがない",
+              np.isneginf(results[0]["reflected"]).all())
+        project.level_method = "coherent"
+        with patch.object(rp, "_sources", return_value=list(sources)), \
+                patch.object(sl, "write_levels", wraps=sl.write_levels) as writer, redirect_stdout(io.StringIO()):
+            run()
+        check("直接音のみの合成では反射複素和がない",
+              np.isneginf(writer.call_args.args[1]["reflected"]).all())
+
+        # 2音源の結果を残したまま単音源に戻す。
+        with redirect_stdout(io.StringIO()):
+            batch = rp.run_conditions(project, [("条件A.csv", "")], make_figures=False)
+        check("条件比較は今回の単音源の結果だけを参照", list(batch["comparisons"]) == [None])
+        project.direct_only = False
+        with redirect_stdout(io.StringIO()):
+            run()
+            project.max_time *= 2
+            with patch.object(lr, "loop", wraps=lr.loop) as tracer:
+                run()
+        check("応答延長で手動音線数・反射数でも再追跡", tracer.called)
+        project.save()
+        (root / "条件A.csv").write_text("レイヤー名,材料番号\n1,7\n", encoding="utf-8-sig")
+        with patch.object(sys, "argv", ["run_project", folder, "--conditions", "条件A.csv", "--no-reuse"]), \
+                patch.object(rp, "run", wraps=rp.run) as runner, redirect_stdout(io.StringIO()):
+            rp.main()
+        check("一括CLIの再利用禁止が条件実行へ届く", runner.call_args.kwargs.get("reuse_paths") is False)
+
+        with patch("condition_table.discover", return_value=[]), \
+                patch.object(rp, "run", return_value={}) as runner:
+            rp.run_conditions(project, reuse_paths=False, verbose=False)
+        check("条件のない一括実行でも再利用禁止を維持", runner.call_args.kwargs["reuse_paths"] is False)
+
+        project.direct_only = True
+        project.receiver = [1, 1.01, .5]
+        project.max_time = .001  # 受音点には届くが開口点には届かない
+        (root / "開口.json").write_text('{"layers":["1"],"spacing":3,"windows_ms":[[0,0.01]]}', encoding="utf8")
+        with patch.object(ip, "impulse_response_from_pulses", wraps=ip.impulse_response_from_pulses) as synth, \
+                redirect_stdout(io.StringIO()):
+            run()
+        check("開口点は波形を作らず通常受音点だけで合成", synth.call_count == 1)
+        with next(root.rglob("*開口収支.csv")).open(encoding="utf-8-sig") as stream:
+            rows = list(csv.reader(stream))[1:]
+        check("短い応答の開口表で流出・戻りゼロ、実効吸音率は備考付き空欄",
+              all(float(v) == 0 for row in rows[:2] for v in row[5:])
+              and rows[2][4] == "流出なし" and not any(rows[2][5:]))
+
+    import path_cache as pc
+    room = rd.read_model(TEST_DXF, band_number=1, verbose=False)
+    wall = mm.collision_arrays(room.mesh)
+    point = [1., 1., .5]
+    def mark(normal):
+        return pc.fingerprint(room.mesh, wall, point, [1, 2, .5], 60, 2, .3, False,
+                              10., Placement(point, normal))
+    check("同一位置の全球・半球と反対向きの半球を区別",
+          pc.compare(mark(None), mark([0, 0, 1])) and
+          pc.compare(mark([0, 0, 1]), mark([0, 0, -1])))
+    fluence, hits, *_ = echo.trace(room.mesh, room.face_layers, {}, Placement([1, 1, .5]),
+        [np.array([1., 1., 1.08])], [1000.], at.Atmosphere(), None, count=2048,
+        radius=.2, max_time=.01, bin_ms=1., seed=0, reflection_model="random", two_sided=True)
+    check("壁をまたぐ受音球でも箱の外側は受音ゼロ", not hits.any() and not fluence.any())
+    decay = 10. ** (-np.arange(120) / 10)
+    bands = np.column_stack((np.pad(decay, (0, 20)), np.pad(decay, (20, 0))))
+    check("初到来が異なる各帯域のEDTはともに0.300秒",
+          np.allclose(echo.measures(bands, .005)["EDT"], .3))
+    # 直接音が遮られ、早着した経路も反射だった場合の内訳。
+    for method in (sl.band_levels, sl.coherent_levels):
+        level = method([.01], [[1.]], [3.], frequencies=[1000.], reflection_count=[1])
+        check(f"反射だけの受音は直接音ゼロ（{method.__name__}）",
+              np.isneginf(level["direct"]).all() and np.array_equal(level["levels"], level["reflected"]))
+    check("剛面への接線入射は両反射方式で全反射",
+          all(sr.reflection_energy(0., 0., mode) == 1 for mode in ("impedance", "random")))
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -8661,7 +8817,7 @@ def main():
                test_reflection_filter_and_contribution, test_plane_matching,
                test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models,
                test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber,
-               test_ray_echogram, test_sectioned_material_values, test_cli_progress):
+               test_ray_echogram, test_sectioned_material_values, test_cli_progress, test_review_regressions):
         fn()
 
     failed = [name for name, ok in _results if not ok]

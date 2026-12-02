@@ -132,7 +132,7 @@ def summary_rows(totals, windows):
 
 
 def write(project, openings, source, calculate, frequencies, air):
-    """各点のパルスと波形は計算直後に解放し、細目は順番に書く。"""
+    """開口点のパルスを窓ごとに集計し、細目は順番に書く。"""
     paths = [Path(project.result_path(key)) for key in ("opening_points", "opening_flux", "opening_book")]
     with TemporaryDirectory(dir=paths[0].parent) as folder:
         staged = [Path(folder) / path.name for path in paths]

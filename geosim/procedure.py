@@ -259,7 +259,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     if absorption_table is None and material_library is not None:
         absorption_table = material_library.absorption_table(layer_assignment,
                                                              band_number=band_number, model=reflection_model,
-                                                             frequencies=frequencies)
+                                                             frequencies=frequencies, band_width=band_width)
 
     if reflection_model == "random" and absorption_table is not None:
         # 外部から出来あいの表を渡す入口にも同じ上限を適用する。
@@ -366,7 +366,8 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         faces_for_mark = mm.collision_arrays(mesh, two_sided=two_sided)
         mark = pc.fingerprint(mesh, faces_for_mark, soundsource_point,
                               receiver_point, soundray_number, nref,
-                              sphere_radius, two_sided)
+                              sphere_radius, two_sided,
+                              sound_velocity * max_time if limit_length else None, source_placement)
     if reuse_paths and paths_filename is not None and traced_history is None:
         reused = pc.reuse(paths_filename, mesh, mark, len(frequencies),
                           sound_velocity, model=reflection_model)
@@ -494,7 +495,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     # 離散的なパルス列を、バンドパスフィルタを通して自然なインパルス応答に変換する
     # 元コード make_ipls_freq_monaural_fortran.f90 に対応
     impulse = None
-    if impulse_filename is not None or opening_faces is not None:
+    if impulse_filename is not None:
         if len(pulses) == 0:
             print("[procedure] 受音した経路が無いのでインパルス応答は作れません")
         else:

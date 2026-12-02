@@ -318,13 +318,14 @@ def write_superposed(project, tags, mode, verbose=True):
         level = sl.band_levels(pulses.time, pulses.energy, pulses.distance, air,
                                frequencies,
                                source_power_db=project.source_power_db,
-                               verbose=False)
+                               reflection_count=pulses.reflection_count, verbose=False)
         if str(getattr(project, "level_method", "both")).lower() in ("coherent", "both"):
             coherent = sl.coherent_levels(pulses.time, pulses.energy,
                                           pulses.distance, air, frequencies,
                                           band_width=band_width,
                                           source_power_db=project.source_power_db,
-                                          use_arrival_phase=any(delays))
+                                          use_arrival_phase=True,
+                                          reflection_count=pulses.reflection_count)
             level["coherent"] = coherent["levels"]
             if str(project.level_method).lower() == "coherent":
                 level.update(coherent)

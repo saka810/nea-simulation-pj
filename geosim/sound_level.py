@@ -209,7 +209,7 @@ def _power_levels(source_power_db, band_number):
 
 def band_levels(times, energies, distances=None, atmosphere=None,
                 frequencies=None, source_power_db=None, source_distance=None,
-                early_limit=None, verbose=True):
+                early_limit=None, verbose=True, reflection_count=None):
     """帯域別の音圧レベルを求める。
 
     引数:
@@ -250,16 +250,17 @@ def band_levels(times, energies, distances=None, atmosphere=None,
             return np.where(total > 0.0, power + 10.0 * np.log10(total) + constant,
                             -np.inf)
 
-    # 直接音＝いちばん早く届くパルス（反射回数 0 のものがあればそれ）
+    # 時間窓は最初の到来を基準とし、直接音の分類は反射回数で行う。
     direct_index = int(np.argmin(times))
     direct_time = float(times[direct_index])
     if source_distance is None:
         source_distance = float(distances[direct_index])
     limit = direct_time + (0.05 if early_limit is None else early_limit)
 
-    direct = np.zeros(len(frequencies))
-    direct[:] = received[direct_index]
-    reflected = received.sum(axis=0) - direct
+    direct_mask = (np.arange(len(times)) == direct_index if reflection_count is None
+                   else np.asarray(reflection_count) == 0)
+    direct = received[direct_mask].sum(axis=0)
+    reflected = received[~direct_mask].sum(axis=0)
     early = received[times <= limit].sum(axis=0)
     late = received[times > limit].sum(axis=0)
 
@@ -380,7 +381,8 @@ def coherent_band_levels(times, energies, distances=None, atmosphere=None,
 
 def coherent_levels(times, energies, distances=None, atmosphere=None,
                     frequencies=None, band_width="1/1", lines=COHERENT_LINES,
-                    source_power_db=None, early_limit=None, use_arrival_phase=False):
+                    source_power_db=None, early_limit=None, use_arrival_phase=False,
+                    reflection_count=None):
     """複素和で **`band_levels()` と同じ内訳**を出す（2026-09-05 に追加）。
 
     戻り値は `band_levels()` と同じ鍵を持つ dict:
@@ -408,12 +410,12 @@ def coherent_levels(times, energies, distances=None, atmosphere=None,
                                     lines=lines, source_power_db=source_power_db,
                                     subset=subset, use_arrival_phase=use_arrival_phase)
 
-    # 区切り方は `band_levels()` とそろえる（直接音＝いちばん早く届くパルス）
+    # エネルギー和と同じ到来時間窓・反射回数で区分する。
     direct_index = int(np.argmin(times))
     limit = float(times[direct_index]) + (0.05 if early_limit is None
                                           else early_limit)
-    direct_mask = np.zeros(len(times), dtype=bool)
-    direct_mask[direct_index] = True
+    direct_mask = (np.arange(len(times)) == direct_index if reflection_count is None
+                   else np.asarray(reflection_count) == 0)
 
     levels = levels_of(None)
     weighted = levels + a_weighting(frequencies)

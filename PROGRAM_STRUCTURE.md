@@ -2476,7 +2476,7 @@ openpyxl が無い環境では Excel だけ作れずに済む（CSV は書ける
 ・`test.dxf` 改（音源 2 点）で、平均 6.868 dB / 重ね合わせ 9.879 dB
   ＝ 平均 + 3.01 dB（音源が 2 つなので合う）
 
-音源.xlsx の利得は共通 PWL に対する音源別の相対値。`procedure.process` は `PulseList.emission_direction`（経路キャッシュ版3）から帯域別の放射重みを求める。`RayRecorder` と `reweight_log` も同じ重みを初期方向に適用する。
+音源.xlsx の利得は共通 PWL に対する音源別の相対値。`procedure.process` は `PulseList.emission_direction`（経路キャッシュ版3以降）から帯域別の放射重みを求める。`RayRecorder` と `reweight_log` も同じ重みを初期方向に適用する。
 
 ★**`project.json` に音源を書き戻さない**（`_run_sources` は `save_settings=False`）。
 書き戻すと `source` が 1 点に固定され、次回から 1 点目しか回らない
@@ -2987,7 +2987,7 @@ Edge / Chrome の**アプリ窓**（`--app=`）で開く。**追加のライブ�
 
 - `opening_flux.py` が開口.jsonを検証し、DXF の元レイヤで透明面を選ぶ。パッチの外周・穴から面内格子を作り、各到来を `sound_level.received_energy` で換算して、開口・時間窓・帯域別の収支表にする。
 - `run_project.py`・`procedure.py` が音源ごとに通常点と開口点の追跡を共有する。閉じ判定・容積・統計残響は元のモデル、交差・反射回数の試し追跡・経路指紋は透明面を除いたメッシュを使う。`mesh_method.py` は全ての面が開口のとき自由空間として交差を返す。
-- 開口点は `loop_noredundancy.py` の交差用配列を共有し、通常と同じインパルス応答をメモリ内で合成する。保存した経路・軌跡には元の面番号との対応を持たせ、壁別寄与・軌跡表示で使用する。
+- 開口点は `loop_noredundancy.py` の交差用配列を共有し、到来したパルス列だけを流束集計に渡す。保存した経路・軌跡には元の面番号との対応を持たせ、壁別寄与・軌跡表示で使用する。
 
 ## 吸音楔の垂直入射反射係数（単独計算）
 
@@ -3009,3 +3009,12 @@ Edge / Chrome の**アプリ窓**（`--app=`）で開く。**追加のライブ�
 ## H-7 音線による帯域別エコーグラム
 
 `run_project._run_source` は鏡面計算終了後、要求された音源ごとに `ray_echogram.trace` を一度呼ぶ。全受音点を同じ線分で判定する。開口には既存の透過メッシュを使用する。`mesh_method.collision_arrays(patch_keys=…)` で材料と面レイヤを組にしてパッチを作る。`ray_echogram.write` は受音点別の二つの CSV と Excel、`run_timing.StageTimes` は追加本数と所要時間を担当する。試験 [75] は受音密度、方向分布、エネルギー保存、残響時間、入力と出力を検証する。
+
+## 評価後の計算経路と回帰試験（2026-12-03）
+
+- `absorption.Material` は登録時に非有限値を拒否する。`resample` は 1/3 オクターブの帯域数違いを拒否し、計算表と新規条件表で同じ検査を使う。
+- `source_mix.write_superposed` は合成到来時刻と反射回数を `sound_level` に渡す。剛面の接線入射は `sound_ray.reflection_energy` で全反射として扱う。
+- `ray_echogram.trace` は最近点から受音中心への両面遮蔽を検査する。`measures` は帯域ごとの初到来から逆積分曲線を評価する。
+- `path_cache` 版4は、追跡距離と放射法線（全球なら空配列）を記録する。`procedure.process` と全受音点の再利用判定で同じ指紋を用いる。
+- `run_project.run` は真偽設定の型を検査し、今回作った音源・合成フォルダを返す。`run_conditions` は各フォルダを出力した条件だけで比較表と Excel を作り、CLI の経路再利用指定を各実行へ渡す。
+- `tests/test_geosim.py` の `test_review_regressions` で評価12件を検証。全1389項目。

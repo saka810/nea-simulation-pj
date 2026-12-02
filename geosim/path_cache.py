@@ -53,12 +53,12 @@ import numpy as np
 
 # 指紋に入れる項目（ここが 1 つでも違えば経路が変わる）
 FINGERPRINT_KEYS = ("geometry", "patches", "source", "receiver",
-                    "rays", "nref", "radius", "two_sided")
+                    "rays", "nref", "radius", "two_sided", "max_length", "surface_normal")
 
 # ★2 … 2026-10-21。経路の照合をパッチから平面に替えた（同じ平面の別レイヤに当たる
 #   経路を捨てなくなった）。版 1 の経路はその分が欠けているので使わずに作り直す
-# 版3から音源→最初の反射点（直接音は受音点）の単位方向を持つ。
-CACHE_VERSION = 3
+# 版3で放射方向、版4で追跡距離と面上音源の放射条件を追加。
+CACHE_VERSION = 4
 
 
 def _digest(*arrays):
@@ -72,7 +72,8 @@ def _digest(*arrays):
     return h.hexdigest()
 
 
-def fingerprint(mesh, faces, source, receiver, rays, nref, radius, two_sided):
+def fingerprint(mesh, faces, source, receiver, rays, nref, radius, two_sided,
+                max_length=None, placement=None):
     """経路が決まる条件の指紋。**吸音率の値は入れない**（変えても経路は同じ）。
 
     入れるもの:
@@ -91,6 +92,9 @@ def fingerprint(mesh, faces, source, receiver, rays, nref, radius, two_sided):
         "receiver": np.round(np.asarray(receiver, dtype=float), 9).tolist(),
         "rays": int(rays),
         "nref": int(nref),
+        "max_length": -1.0 if max_length is None else float(max_length),
+        "surface_normal": (np.asarray(placement.normal).tolist()
+                           if placement is not None and placement.on_surface else []),
         "radius": float(radius),
         "two_sided": bool(two_sided),
     }
@@ -114,12 +118,16 @@ def compare(saved, current, points=None):
         "receiver": "受音点の位置が違います",
         "rays": "音線の本数が違います",
         "nref": "最大反射回数が違います",
+        "max_length": "追跡の打ち切り距離が違います",
+        "surface_normal": "面上音源の判定または放射法線が違います",
         "radius": "受音球の半径が違います",
         "two_sided": "面の裏からの入射の扱いが違います",
     }
     for key in FINGERPRINT_KEYS:
         a, b = saved.get(key), current.get(key)
-        if isinstance(b, float):
+        if key in ("max_length", "surface_normal"):
+            same = a == b
+        elif isinstance(b, float):
             same = a is not None and np.isclose(float(a), b)
         elif isinstance(b, list):
             same = (a is not None and len(a) == len(b)
@@ -206,7 +214,9 @@ def load(filename, mark=None, sound_velocity=None, verbose=True, points=None):
     version = int(data.get("version", 0))
     if version != CACHE_VERSION:
         data.close()
-        if version == 2:
+        if version == 3:
+            print(f"[経路] 版3には追跡距離と面上音源の放射条件がないため追跡し直します: {filename}")
+        elif version == 2:
             print(f"[経路] 版2には放射方向がないため追跡から作り直します: {filename}")
         elif version == 1:
             print("[経路] 2026-10-21 の修正（同じ平面の別レイヤに当たる経路を捨てない）より前の"
@@ -228,6 +238,7 @@ def load(filename, mark=None, sound_velocity=None, verbose=True, points=None):
             if verbose:
                 print(f"[経路] 保存した経路は使えません: {reason}")
                 print("[経路] 音線追跡からやり直します")
+            data.close()
             return None
 
     pulses = ln.PulseList(0, sound_velocity or ln.SOUND_VELOCITY)

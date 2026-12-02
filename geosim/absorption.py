@@ -455,6 +455,9 @@ class Material:
         self.coefficients = np.asarray(coefficients, dtype=float).ravel()
         if self.coefficients.size == 0:
             raise ValueError(f"材料 {name!r} の吸音率が空です")
+        invalid = np.flatnonzero(~np.isfinite(self.coefficients))
+        if invalid.size:
+            raise ValueError(f"材料 {name!r} の第{invalid[0] + 1}帯域の吸音率は有限値が必要です")
         if np.any(self.coefficients < 0.0):
             raise ValueError(f"材料 {name!r} に負の吸音率があります")
         self.kind = kind
@@ -481,7 +484,7 @@ class Material:
         normal = self.normal_incidence()
         return np.where(normal == 0, 0.0, normal_to_random(normal))
 
-    def resample(self, band_number):
+    def resample(self, band_number, band_width="1/1"):
         """バンド数を合わせる（TODO E-14。2026-08-15 に対数軸の補間へ変更）。
 
         8 バンド（63〜8k Hz）と 6 バンド（125〜4k Hz）を混ぜて使えるようにするためのもの。
@@ -499,10 +502,14 @@ class Material:
         8 kHz は 4 kHz のコピー**になる。これは補間ではなく「その帯域のデータが無い」
         という事実の表れなので、値を鵜呑みにしないこと。
         """
+        if self.band_number == band_number:
+            return self.coefficients.copy()
+        if is_third_octave(band_width):
+            raise ValueError(f"材料 {self.name!r} は {self.band_number} 帯域、"
+                             f"1/3 オクターブ計算は {band_number} 帯域です。"
+                             "材料の中心周波数が不明なため補間できません")
         source = np.asarray(octave_bands(self.band_number), dtype=float)
         target = np.asarray(octave_bands(band_number), dtype=float)
-        if len(source) == len(target) and np.allclose(source, target):
-            return self.coefficients.copy()
         return np.interp(np.log2(target), np.log2(source), self.coefficients)
 
     def to_dict(self):
@@ -729,7 +736,7 @@ class MaterialLibrary:
 
     # ---- 計算側へ渡す ----
     def absorption_table(self, assignment=None, band_number=None, warn=True,
-                         model="impedance", frequencies=None):
+                         model="impedance", frequencies=None, band_width="1/1"):
         """`read_dxffile.read_model(absorption_table=...)` に渡す辞書を作る。
 
         戻り値は {レイヤ名またはキー: ndarray(band_number,)}。
@@ -744,7 +751,7 @@ class MaterialLibrary:
                               default=len(DEFAULT_OCTAVE_BANDS))
 
         resampled = {m.band_number for m in self.materials.values()} - {band_number}
-        if resampled and warn:
+        if resampled and warn and not is_third_octave(band_width):
             print(f"[absorption] 注意: 材料表は {sorted(resampled)} バンドですが "
                   f"{band_number} バンドで計算します。"
                   f"{'両端を複製して伸ばします' if min(resampled) < band_number else '端を切り詰めます'}"
@@ -756,7 +763,7 @@ class MaterialLibrary:
             frequencies = octave_bands(band_number)
         table = {}
         for name, material in self.materials.items():
-            sampled = Material(name, material.resample(band_number), material.kind, material.note)
+            sampled = Material(name, material.resample(band_number, band_width), material.kind, material.note)
             if model == "impedance":
                 table[name] = sampled.normal_incidence(warn=warn)
             else:
