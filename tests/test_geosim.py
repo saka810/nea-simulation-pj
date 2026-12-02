@@ -8212,6 +8212,118 @@ def test_wedge_absorber():
         errors.append(abs(np.array(curves[:2])-curves[2]))
     check("図7(c) 50 Hzで流れ抵抗とともに近似の差が拡大", np.all(errors[1]>errors[0]))
 
+    from unittest.mock import patch
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    import wedge_gui as gui
+
+    air_only = (4000, 0, 0, .15, .2)
+    magnitude, alpha = wedge.band_reflection([63, 125, 250], *air_only)
+    check("帯域平均：空気層と剛壁で |R|=1、吸音率=0",
+          np.allclose(magnitude, 1) and np.allclose(alpha, 0))
+    layer = (4000, 0, .15, 0, .2)
+    lower, upper = ab.band_edges([63, 125], "1/3")
+    reflection = wedge.wedge_reflection(np.r_[lower, upper], *layer)
+    energy = np.mean(abs(reflection.reshape(2, -1))**2, axis=0)
+    magnitude, alpha = wedge.band_reflection([63, 125], *layer, points=2)
+    check("帯域平均：共通の厳密帯域端からエネルギー平均",
+          np.allclose(magnitude**2, energy) and np.allclose(alpha, 1-energy))
+    centre = ab.exact_midband(np.array([63, 125]))
+    with patch.object(wedge, "band_edges", return_value=(centre*(1-1e-5), centre*(1+1e-5))):
+        magnitude, _ = wedge.band_reflection([63, 125], *layer)
+    check("帯域平均：帯域を狭めると中心周波数の値に近づく",
+          np.allclose(magnitude, abs(wedge.wedge_reflection(centre, *layer)), atol=1e-9))
+    cutoff = wedge.cutoff_frequency(5300, 1.8, .3, 0, .4, f_max=80)
+    check("遮断周波数：図7(a) の楔で 35〜45 Hz",
+          cutoff is not None and 35 < cutoff < 45, f"{cutoff} Hz")
+    check("遮断周波数：空気層と剛壁では未到達",
+          wedge.cutoff_frequency(*air_only, f_max=80) is None)
+
+    figure = Figure()
+    canvas = FigureCanvasAgg(figure)
+    axis = figure.subplots()
+    wedge.draw_wedge_shape(axis, .2, .1, .02, .2, .07, reference_plane=.05)
+    canvas.draw()
+    check("形状図：渡した Axes に寸法・材料・空気層・剛壁を描く",
+          len(axis.patches) == 3 and any("カット面の幅" in t.get_text() for t in axis.texts))
+    notes = wedge.shape_notes(.2, flow_resistance=4000, thermal="relaxation")
+    bare = Figure().subplots()
+    wedge.draw_wedge_shape(bare, .2, .1, 0, .2, flow_resistance=4000, show_notes=False)
+    check("形状図：注記の文面を共有し、画面向けには注記枠を省ける",
+          any("熱緩和 f_T = 747 Hz" in n for n in notes)
+          and not any("流れ抵抗 4000" in t.get_text() for t in bare.texts))
+
+    values = dict(gui.DEFAULT_INPUTS, dimensions=gui.LEGACY, taper_length="270",
+                  cut_length="70", air_length="20", reference_plane="50")
+    args = gui.reflection_arguments(values)
+    check("GUI 入力：旧 EXE 寸法と位相の基準面を mm から m に変換",
+          np.allclose([args[key] for key in ("taper_length", "cut_length", "air_length",
+                                           "reference_plane")], [.2, .07, .02, .05]))
+    for mode, taper in [(gui.REMAINING, "200"), (gui.LEGACY, "250")]:
+        args = gui.reflection_arguments(dict(values, dimensions=mode, tip_mode=gui.CUT_WIDTH,
+                                             taper_length=taper, cut_width="40"))
+        check(f"GUI 入力：カット面の幅から切り落とし長へ換算（{mode}）",
+              np.allclose([args["taper_length"], args["cut_length"]], [.2, .05]))
+    refused = 0
+    for invalid in ({"cut_length": "300"}, {"segments": "2.5"}, {"temperature": "nan"},
+                    {"tip_mode": gui.CUT_WIDTH, "cut_width": "200"}):
+        try:
+            gui.reflection_arguments(dict(values, **invalid))
+        except ValueError:
+            refused += 1
+    check("GUI 入力：不正な寸法・整数・非有限値に ValueError", refused == 4)
+
+    import tkinter as tk
+    try:
+        root = tk.Tk()
+    except tk.TclError as error:
+        print(f"  GUI 確認は省略（Tk を起動できません: {error}）")
+    else:
+        root.withdraw()
+        try:
+            errors = []
+            root.report_callback_exception = lambda kind, error, tb: errors.append(str(error))
+            app = gui.WedgeApp(root)
+            app.auto.set(False)
+            app.inputs["taper_length"].set("0")
+            app.inputs["frequency_mode"].set(gui.BAND)
+            app.inputs["f_min"].set("125")
+            app.inputs["f_max"].set("125")
+            app.request_calculation()
+
+            def wait_for_result():
+                if app.result is not None or errors:
+                    root.quit()
+                else:
+                    root.after(50, wait_for_result)
+
+            root.after(50, wait_for_result)
+            root.after(12000, root.quit)
+            root.mainloop()
+            check("GUI：Tk で帯域平均を計算し表から位相行を省く",
+                  app.result is not None and len(app.tree.get_children()) == 2 and not errors,
+                  app.status.get())
+            with tempfile.TemporaryDirectory() as folder:
+                output = Path(folder) / "楔.csv"
+                with patch.object(gui.filedialog, "asksaveasfilename", return_value=str(output)), \
+                     patch.object(gui.dd, "remember"):
+                    app._save()
+                condition_file = output.with_name("楔_条件.json")
+                outputs = [output, condition_file, output.with_name("楔_形状.png"),
+                           output.with_name("楔_グラフ.png")]
+                check("GUI：CSV、形状とグラフの PNG、条件 JSON を保存",
+                      all(path.is_file() and path.stat().st_size > 0 for path in outputs),
+                      app.status.get())
+                app.inputs["flow_resistance"].set("5000")
+                with patch.object(gui.filedialog, "askopenfilename",
+                                  return_value=str(condition_file)), patch.object(gui.dd, "remember"):
+                    app._open()
+                check("GUI：条件 JSON の読み戻しで全入力と自動計算を復元",
+                      app.result is not None and app._snapshot() == app.result.inputs
+                      and not app.auto.get())
+        finally:
+            root.destroy()
+
 
 def main():
     print("geosim 数値検証")

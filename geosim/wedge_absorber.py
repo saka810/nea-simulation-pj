@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 
+from absorption import OCTAVE_RATIO, band_edges
 from atmosphere import density, sound_velocity
 from table import write_frequency_table
 
@@ -190,6 +191,15 @@ def from_legacy_dimensions(TL, BL, AL, CL, W):
                 width=W, cut_length=CL)
 
 
+def cut_length_from_width(taper_length, width, cut_width, *, legacy=False):
+    """カット面の全幅から軸方向の切り落とし長を求める。旧 EXE 方式の長さは切断前。"""
+    if not np.isfinite([width, cut_width]).all() or not 0 <= cut_width < width:
+        raise ValueError("カット面の幅は 0 以上、ベース幅 W 未満にしてください")
+    if cut_width > 0 and taper_length == 0:
+        raise ValueError("テーパ長が 0 なのにカット面の幅が指定されています")
+    return taper_length * (cut_width / (width if legacy else width - cut_width))
+
+
 def _taper_fraction(taper_length, cut_length, position):
     """実前面から奥へ position [m] での材料半幅の比 t/a（計算と形状図で共通）。"""
     return (cut_length + position) / (cut_length + taper_length)
@@ -207,9 +217,7 @@ def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, ai
     'relaxation'（論文の式(2) の熱緩和）。relaxation_frequency [Hz] を省くと流れ抵抗から
     見積もる（`relaxation_frequency_from_flow`）。旧 EXE に合わせるなら 1000・ry_ratio=1.2。
     """
-    f = np.atleast_1d(np.asarray(frequencies, float))
-    if f.ndim != 1 or not f.size or np.any(f <= 0) or not np.all(np.isfinite(f)):
-        raise ValueError("周波数の指定を確認してください")
+    f = _check_frequencies(frequencies)
     _check_inputs(taper_length, base_length, air_length, width, cut_length,
                   flow_resistance, ry_ratio, temperature, reference_plane, segments, modes)
     if method not in ("average", "modal"):
@@ -251,23 +259,118 @@ def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, ai
     return result
 
 
+def _check_frequencies(frequencies):
+    f = np.atleast_1d(np.asarray(frequencies, float))
+    if f.ndim != 1 or not f.size or np.any(f <= 0) or not np.all(np.isfinite(f)):
+        raise ValueError("周波数の指定を確認してください")
+    return f
+
+
+def band_reflection(centres, flow_resistance, taper_length, base_length, air_length,
+                    width, cut_length=0., *, band_width="1/3", points=21, **options):
+    """呼び中心周波数ごとに（帯域反射振幅、帯域吸音率）を返す。
+
+    IEC 61260-1 の帯域端を含め、対数等間隔の点で |R|² を平均する。
+    """
+    centres = _check_frequencies(centres)
+    if not isinstance(points, (int, np.integer)) or points < 2:
+        raise ValueError("帯域平均の点数は 2 以上の整数にしてください")
+    lower, upper = band_edges(centres, band_width)
+    energy = []
+    batch_size = max(1, 128 // points)
+    for start in range(0, len(centres), batch_size):
+        end = start + batch_size
+        frequencies = np.geomspace(lower[start:end], upper[start:end], points, axis=1)
+        reflection = wedge_reflection(frequencies.ravel(), flow_resistance, taper_length,
+                                      base_length, air_length, width, cut_length, **options)
+        energy.extend(np.mean(abs(reflection.reshape(frequencies.shape))**2, axis=1))
+    energy = np.asarray(energy)
+    return np.sqrt(energy), 1 - energy
+
+
+def frequency_grid(f_min, f_max, divisions=24):
+    """両端を含む対数周波数列。刻みは 1/divisions オクターブ（IEC の周波数比）。"""
+    f_min, f_max = _check_frequencies([f_min, f_max])
+    if f_max < f_min:
+        raise ValueError("周波数の上限は下限以上にしてください")
+    if f_min == f_max:
+        return np.array([f_min])
+    if not isinstance(divisions, (int, np.integer)) or divisions < 1:
+        raise ValueError("オクターブの分割数は正の整数にしてください")
+    steps = int(np.ceil(divisions * (np.log(f_max) - np.log(f_min)) / np.log(OCTAVE_RATIO)))
+    grid = f_min * OCTAVE_RATIO ** (np.arange(steps) / divisions)
+    return np.r_[grid[grid < f_max], f_max]
+
+
+def cutoff_frequency(flow_resistance, taper_length, base_length, air_length, width,
+                     cut_length=0., *, f_min=10., f_max=1000., **options):
+    """1/96 オクターブ刻みで最初に |R| < 0.1 となる周波数 [Hz]。未到達なら None。"""
+    frequencies = frequency_grid(f_min, f_max, divisions=96)
+    for start in range(0, len(frequencies), 128):
+        chunk = frequencies[start:start+128]
+        reflection = wedge_reflection(chunk, flow_resistance, taper_length,
+                                      base_length, air_length, width, cut_length, **options)
+        below = np.flatnonzero(abs(reflection) < .1)
+        if below.size:
+            return float(chunk[below[0]])
+    return None
+
+
 def plot_wedge_shape(filename, taper_length, base_length, air_length, width, cut_length=0.,
                      *, flow_resistance=None, ry_ratio=1., modes=2, segments=20,
                      reference_plane=0., show_segments=True, title=None,
-                     thermal="isothermal", relaxation_frequency=None):
+                     thermal="isothermal", relaxation_frequency=None, temperature=20.):
+    """入力した楔の側面図を寸法入りで PNG に描く。"""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=(12, 6.5), facecolor="white")
+    FigureCanvasAgg(fig)
+    draw_wedge_shape(fig.subplots(), taper_length, base_length, air_length, width, cut_length,
+                     flow_resistance=flow_resistance, ry_ratio=ry_ratio, modes=modes,
+                     segments=segments, reference_plane=reference_plane, show_segments=show_segments,
+                     title=title, thermal=thermal, relaxation_frequency=relaxation_frequency,
+                     temperature=temperature)
+    fig.tight_layout()
+    fig.savefig(filename, dpi=150)
+    return filename
+
+
+def shape_notes(taper_length, *, flow_resistance=None, ry_ratio=1., modes=2, segments=20,
+                thermal="isothermal", relaxation_frequency=None, temperature=20., **_):
+    """形状図に添える計算条件の注記（行のリスト）。PNG と GUI で同じ文面を使う。"""
+    ft = _compressibility_ratio(np.ones(1), thermal, relaxation_frequency,
+                                flow_resistance or 0., temperature)[1]
+    notes = [f"流れ抵抗 {flow_resistance:g} Pa·s/m²" if flow_resistance is not None else None,
+             f"r_y/r_x = {ry_ratio:.3g}" if ry_ratio != 1 else "等方（r_y = r_x）",
+             ("体積弾性率：等温" if ft is None else
+              f"体積弾性率：熱緩和 f_T = {ft:.0f} Hz"
+              + ("（流れ抵抗から）" if relaxation_frequency is None else "")),
+             (f"テーパ {segments} 段の階段近似（青線）・{modes} モード" if taper_length
+              else f"{modes} モード"),
+             "寸法は mm"]
+    return [n for n in notes if n]
+
+
+def draw_wedge_shape(ax, taper_length, base_length, air_length, width, cut_length=0.,
+                     *, flow_resistance=None, ry_ratio=1., modes=2, segments=20,
+                     reference_plane=0., show_segments=True, title=None,
+                     thermal="isothermal", relaxation_frequency=None, temperature=20.,
+                     show_notes=True):
     """入力した楔の側面図を寸法入りで PNG に描く（入力の確かめ用）。
+
+    show_notes=False は計算条件の注記枠を描かない（GUI は狭い枠に描くので注記を図の外に出す。
+    注記の文面は `shape_notes()` で同じものを得る）。
 
     計算と同じ関数（`_taper_fraction`）で形を作るので、図＝計算が解いている形。
     左が入射側、右が剛壁。楔 1 本を全幅 W で、中心線について上下対称に描く。
     寸法は mm。テーパの段近似（segments 段）を青い細線で重ねる。
     """
     _check_inputs(taper_length, base_length, air_length, width, cut_length,
-                  flow_resistance or 0., ry_ratio, 20., reference_plane, segments, modes)
+                  flow_resistance or 0., ry_ratio, temperature, reference_plane, segments, modes)
     ft = _compressibility_ratio(np.ones(1), thermal, relaxation_frequency,
-                                flow_resistance or 0., 20.)[1]
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+                                flow_resistance or 0., temperature)[1]
+    from matplotlib import rcParams
     from matplotlib.patches import Polygon, Rectangle
     import plots
 
@@ -283,7 +386,6 @@ def plot_wedge_shape(filename, taper_length, base_length, air_length, width, cut
     off = .08*span                        # 寸法線の間隔
     front = -max(C, R)                    # 図の左端に置くもの（仮想先端か基準面）
 
-    fig, ax = plt.subplots(figsize=(12, 6.5), facecolor="white")
     ink = "#5a4220"
     # 吸音材（テーパ＋ベース）
     outline = [(0, tip), (T, a), (T+B, a), (T+B, -a), (T, -a), (0, -tip)]
@@ -374,26 +476,20 @@ def plot_wedge_shape(filename, taper_length, base_length, air_length, width, cut
     ax.text(xa - .07*span, .03*span, "入射\n（平面波）", ha="center", va="bottom",
             fontsize=9, color="#c0392b")
 
-    notes = [f"流れ抵抗 {flow_resistance:g} Pa·s/m²" if flow_resistance is not None else None,
-             f"r_y/r_x = {ry_ratio:.3g}" if ry_ratio != 1 else "等方（r_y = r_x）",
-             ("体積弾性率：等温" if ft is None else
-              f"体積弾性率：熱緩和 f_T = {ft:.0f} Hz"
-              + ("（流れ抵抗から）" if relaxation_frequency is None else "")),
-             (f"テーパ {segments} 段の階段近似（青線）・{modes} モード" if T
-              else f"{modes} モード"),
-             "寸法は mm"]
-    ax.text(.99, .01, "\n".join(n for n in notes if n), transform=ax.transAxes, fontsize=9,
-            va="bottom", ha="right", multialignment="left",
-            bbox=dict(facecolor="white", edgecolor="#bbb"))
-    ax.set_title(title or "吸音楔の形状（入力の確認用・側面図）", fontsize=12)
+    if show_notes:
+        notes = shape_notes(taper_length, flow_resistance=flow_resistance, ry_ratio=ry_ratio,
+                            modes=modes, segments=segments, thermal=thermal,
+                            relaxation_frequency=relaxation_frequency, temperature=temperature)
+        ax.text(.99, .01, "\n".join(notes), transform=ax.transAxes, fontsize=9,
+                va="bottom", ha="right", multialignment="left",
+                bbox=dict(facecolor="white", edgecolor="#bbb"))
+    ax.set_title(title or "吸音楔の形状（入力の確認用・側面図）", fontsize=12,
+                 fontfamily=rcParams["font.family"])
     ax.set_aspect("equal")
     ax.set_xlim(xa - .2*span, xw + .16*span)
     ax.set_ylim(-a - 3*off, a + (3.6 if C else 2.6)*off)
     ax.axis("off")
-    fig.tight_layout()
-    fig.savefig(filename, dpi=150)
-    plt.close(fig)
-    return filename
+    return ax
 
 
 def absorption_coefficient(reflection):

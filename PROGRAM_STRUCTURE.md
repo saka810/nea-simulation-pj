@@ -2994,8 +2994,9 @@ Edge / Chrome の**アプリ窓**（`--app=`）で開く。**追加のライブ�
 | モジュール | 役割 |
 |---|---|
 | `wedge_absorber.py` | 流れ抵抗と楔断面から周波数別の複素反射係数を求める。中点段近似、横断面の有限要素初期値と式(9)の根の精密化、非共役モード射影、剛壁からの散乱行列の縦続を担当する。1 モードと断面平均も選べる。 |
+| `wedge_gui.py` | 吸音楔の計算画面（tkinter＋matplotlib）。左に材料・寸法（mm）・周波数の入力、右に形状図（入力変更で 300 ms 後に描き直す）と |R|・吸音率・位相のグラフ（800 ms のまとめ打ちで別スレッド計算）、表タブ。比較に残す（最大 6 本）、結果の保存（CSV＋`_形状.png`＋`_グラフ.png`＋`_条件.json`）、条件 JSON の読み戻し。入力→引数の変換は Tk に依存しない `reflection_arguments()`。起動は直下の `吸音楔計算.bat`。 |
 | `table.py` | 楔の単独実行は `write_frequency_table` の `frequency_fmt` で小数 Hz の列見出しを保存する。既存表の既定は整数 Hz。 |
 
 `plot_wedge_shape()` は入力した楔の側面図を寸法入り（mm）で PNG に描く（入力の確かめ用。計算と同じ `_taper_fraction` で形を作り、段近似も重ねる）。`from_legacy_dimensions()` は旧 EXE の TL（切断前）・CL を残存テーパ長に直す。
 
-`geosim/` での例は `python wedge_absorber.py 5300 1.8 0.3 0 0.4 20 40 80 --output 楔.csv`（`楔_形状.png` も書く。`--no-figure` で省略、`--legacy` でテーパ長を旧 EXE の TL として読む、`--cut-length`・`--ry-ratio`・`--reference-plane`、体積弾性率は `--thermal relaxation` と `--relaxation-frequency`。旧 EXE に合わせるなら `--ry-ratio 1.2 --thermal relaxation --relaxation-frequency 1000`）。`wedge_reflection(thermal=)` は `isothermal`（既定）か `relaxation`。f_T を省くと `relaxation_frequency_from_flow()` で流れ抵抗から見積もる。引数は流れ抵抗、残存テーパ長、ベース長、背後空気層長、ベース全幅、周波数の順。試験 [74] は解析解、短い楔での転送行列、段数・モード数依存、論文図、CSV を確認する。
+`geosim/` での例は `python wedge_absorber.py 5300 1.8 0.3 0 0.4 20 40 80 --output 楔.csv`（`楔_形状.png` も書く。`--no-figure` で省略、`--legacy` でテーパ長を旧 EXE の TL として読む、`--cut-length`・`--ry-ratio`・`--reference-plane`、体積弾性率は `--thermal relaxation` と `--relaxation-frequency`。旧 EXE に合わせるなら `--ry-ratio 1.2 --thermal relaxation --relaxation-frequency 1000`）。`wedge_reflection(thermal=)` は `isothermal`（既定）か `relaxation`。f_T を省くと `relaxation_frequency_from_flow()` で流れ抵抗から見積もる。画面向けに `draw_wedge_shape(ax, …)`（`plot_wedge_shape` の描画本体。`show_notes=False` で注記枠を省く）、`shape_notes()`（注記の文面）、`band_reflection()`（1/3・1/1 オクターブ帯域の |R|² 平均。帯域端は `absorption.band_edges()`）、`cutoff_frequency()`（1/96 oct 刻みで初めて |R|<0.1）、`frequency_grid()`、`cut_length_from_width()`（カット面の幅→切り落とし長）を持つ。引数は流れ抵抗、残存テーパ長、ベース長、背後空気層長、ベース全幅、周波数の順。試験 [74] は解析解、短い楔での転送行列、段数・モード数依存、論文図、CSV を確認する。
