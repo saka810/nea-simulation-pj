@@ -13,6 +13,8 @@ class StageTimes:
         self.seconds = dict.fromkeys(STAGES, 0.0)
         self.calls = dict.fromkeys(STAGES, 0)
         self.cache_hits = 0
+        self.echogram_seconds = 0.0
+        self.echogram_rays = 0
         self.opening_seconds = 0.0
         self.pairs = 0
         self.start = perf_counter()
@@ -31,6 +33,9 @@ class StageTimes:
         rows = [("計算モード", "直接音のみ" if project.direct_only else "反射あり"),
                 ("音源数", sources), ("音源×受音点の組数", self.pairs),
                 ("経路再利用の組数", self.cache_hits)]
+        if project.ray_echogram:
+            rows.extend([("音線エコーグラム [s]", self.echogram_seconds),
+                         ("音線エコーグラムの本数（全音源計）", self.echogram_rays)])
         for stage in STAGES:
             state = "実測" if self.calls[stage] else "未実行"
             if stage == "DXF読込" and not self.calls[stage]:

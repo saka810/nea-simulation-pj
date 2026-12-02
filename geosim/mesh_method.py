@@ -308,11 +308,11 @@ def anchor_faces(triangles, labels):
 # 本番でどちらを使うか。**音線追跡とバックトレースで必ず同じもの**を使うこと
 # （反射面の番号を突き合わせるので、片方だけパッチにすると経路が全部却下される）。
 # 三角形版に戻したいときはここを FaceArrays にする
-def collision_arrays(mesh, two_sided=False):
+def collision_arrays(mesh, two_sided=False, *, patch_keys=None):
     """本番で使う交差判定の入れ物を作る。既定は同一平面パッチ単位。"""
     if not mesh:
         return _FreeSpace(two_sided)
-    return PatchArrays(mesh, two_sided=two_sided)
+    return PatchArrays(mesh, two_sided=two_sided, patch_keys=patch_keys)
 
 
 class _FreeSpace:
@@ -343,7 +343,7 @@ class PatchArrays:
     ので、穴の開いた面もそのまま正しく判定できる。
     """
 
-    def __init__(self, mesh, two_sided=False, tol=1.0e-9):
+    def __init__(self, mesh, two_sided=False, tol=1.0e-9, *, patch_keys=None):
         self.two_sided = bool(two_sided)
         self.face_count = len(mesh)
         if self.face_count == 0:
@@ -352,7 +352,7 @@ class PatchArrays:
         triangles = [tuple(np.asarray(m.vertexes, dtype=float)) for m in mesh]
         face_normal = np.array([np.asarray(m.normal, dtype=float) for m in mesh])
         self.patch_of_face = coplanar_patches(
-            triangles, face_normal, [m.material for m in mesh], tol=tol)
+            triangles, face_normal, [m.material for m in mesh] if patch_keys is None else patch_keys, tol=tol)
         self.count = int(self.patch_of_face.max()) + 1
 
         self.face_of_patch = np.zeros(self.count, dtype=np.int64)

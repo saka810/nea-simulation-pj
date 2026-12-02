@@ -3005,3 +3005,7 @@ Edge / Chrome の**アプリ窓**（`--app=`）で開く。**追加のライブ�
 `plot_wedge_shape()` は入力した楔の側面図を寸法入り（mm）で PNG に描く（入力の確かめ用。計算と同じ `_taper_fraction` で形を作り、段近似も重ねる）。`from_legacy_dimensions()` は旧 EXE の TL（切断前）・CL を残存テーパ長に直す。
 
 `geosim/` での例は `python wedge_absorber.py 5300 1.8 0.3 0 0.4 20 40 80 --output 楔.csv`（`楔_形状.png` も書く。`--no-figure` で省略、`--legacy` でテーパ長を旧 EXE の TL として読む、`--cut-length`・`--ry-ratio`・`--reference-plane`、体積弾性率は `--thermal relaxation` と `--relaxation-frequency`。旧 EXE に合わせるなら `--ry-ratio 1.2 --thermal relaxation --relaxation-frequency 1000`）。`wedge_reflection(thermal=)` は `isothermal`（既定）か `relaxation`。f_T を省くと `relaxation_frequency_from_flow()` で流れ抵抗から見積もる。画面向けに `draw_wedge_shape(ax, …)`（`plot_wedge_shape` の描画本体。`show_notes=False` で注記枠を省く）、`shape_notes()`（注記の文面）、`band_reflection()`（1/3・1/1 オクターブ帯域の |R|² 平均。帯域端は `absorption.band_edges()`）、`cutoff_frequency()`（1/96 oct 刻みで初めて |R|<0.1）、`frequency_grid()`、`cut_length_from_width()`（カット面の幅→切り落とし長）を持つ。引数は流れ抵抗、残存テーパ長、ベース長、背後空気層長、ベース全幅、周波数の順。試験 [74] は解析解、短い楔での転送行列、段数・モード数依存、論文図、CSV を確認する。
+
+## H-7 音線による帯域別エコーグラム
+
+`run_project._run_source` は鏡面計算終了後、要求された音源ごとに `ray_echogram.trace` を一度呼ぶ。全受音点を同じ線分で判定する。開口には既存の透過メッシュを使用する。`mesh_method.collision_arrays(patch_keys=…)` で材料と面レイヤを組にしてパッチを作る。`ray_echogram.write` は受音点別の二つの CSV と Excel、`run_timing.StageTimes` は追加本数と所要時間を担当する。試験 [75] は受音密度、方向分布、エネルギー保存、残響時間、入力と出力を検証する。

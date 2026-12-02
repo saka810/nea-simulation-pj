@@ -81,6 +81,9 @@ PATHS_FILE = "経路.npz"
 RESULT_FILES = {
     "pulses": "pulses.csv",
     "ir": "ir.csv",
+    "echogram": "音線エコーグラム.csv",
+    "ray_comparison": "音線法と虚音源の比較.csv",
+    "echogram_book": "音線エコーグラム.xlsx",
     "rt": "rt.csv",
     "decay": "decay.csv",
     "clarity": "clarity.csv",
@@ -204,6 +207,10 @@ DEFAULTS = {
     #   `manual` … `nref` の回数で打ち切る
     #   ★昔の project.json（この項目が無い）は `manual` として読む（`rays_mode` と同じ約束）
     "direct_only": False,
+    "ray_echogram": False,
+    "ray_echogram_bin_ms": 5.0,
+    "ray_echogram_rays": None,
+    "ray_echogram_seed": 0,
     "nref_mode": "auto",
     "nref_margin": 1.25,
     "radius": 1.0,

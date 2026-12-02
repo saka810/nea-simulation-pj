@@ -8448,6 +8448,140 @@ def test_wedge_absorber():
 
 
 
+def test_ray_echogram():
+    """[75] 音線の受音密度・散乱・虚音源からの独立性。"""
+    import csv
+    import io
+    import shutil
+    import tempfile
+    from pathlib import Path
+    from contextlib import redirect_stdout
+    from unittest.mock import patch
+    from openpyxl import load_workbook
+    import project as pj
+    import run_project as rp
+    import ray_echogram as echo
+    from source_placement import Placement
+
+    print("\n[75] 音線エコーグラム")
+    air = at.Atmosphere()
+    f = np.array([1000.])
+    rng = np.random.default_rng(17)
+    normals = np.tile([0., 0., 1.], (50000, 1))
+    samples = echo.lambert(normals, rng)
+    check("Lambert 半球・単位長・平均余弦・方位対称",
+          np.allclose(np.linalg.norm(samples, axis=1), 1) and np.min(samples[:, 2]) >= 0
+          and np.allclose(samples.mean(axis=0), [0, 0, 2/3], atol=0.008))
+    energies = np.ones((len(samples), 3))
+    directions = echo.reflect(-normals, normals, np.tile([0., 0.5, 1.], (len(samples), 1)),
+                              energies, rng)
+    diffuse = directions[:, 2] < 1
+    check("帯域ごとの散乱枝のエネルギー配分",
+          np.allclose(energies[diffuse].sum(axis=0) / len(samples), [0, .5, 1], atol=.015)
+          and np.allclose(energies.mean(axis=0), 1, atol=.015))
+
+    options = dict(count=160000, radius=.25, max_time=.05, bin_ms=5., seed=17,
+                   reflection_model="random", two_sided=False)
+    with patch.object(air, "absorption_coefficient", return_value=np.zeros(1)):
+        energy, hits, eff, ref = echo.trace([], [], {}, Placement([0, 0, 0]),
+            [np.array([d, 0, 0]) for d in (2, 4)], f, air, None, **options)
+        check("自由音場の受音量（2 m・4 m、5%以内）",
+              np.allclose(energy.sum(axis=1).ravel(), 1/(4*np.pi*np.array([2, 4])**2), rtol=.05))
+        check("等重みの有効標本数は命中数", np.allclose(eff, hits))
+        from source_attributes import SourceAttributes
+        from unittest.mock import Mock
+        for directional in (False, True):
+            emitter = SourceAttributes("src1")
+            if directional:
+                emitter.pattern = Mock()
+                emitter.pattern.levels.side_effect = lambda rays, *args: np.zeros((len(rays), 1))
+            face_energy, *_ = echo.trace([], [], {}, Placement([0, 0, 0], [1, 0, 0]),
+                [np.array([2, 0, 0])], f, air, emitter, **options)
+            gain = 1 if directional else 2
+            check(f"面上音源の半球密度と指向性の補正（Q={gain}）",
+                  np.isclose(face_energy.sum(), gain / (4*np.pi*2**2), rtol=.05))
+        model = rd.read_model(TEST_DXF, band_number=1, default_absorption=.16, verbose=False)
+        options.update(count=4096, radius=.18, max_time=.23, bin_ms=2.)
+        expected = -6*np.log(10) * (4*6/22) / (air.sound_velocity*np.log(.84))
+        # 箱の方向別の自由行程・有限ビン幅を考慮し、拡散場近似との許容を15%とする。
+        totals = []
+        for scatter in (0., .7):
+            history = []
+            original = echo.reflect
+            def record(incoming, normals, coeff, energy, rng):
+                outgoing = original(incoming, normals, coeff, energy, rng)
+                history.append(energy.sum(axis=0)[0])
+                return outgoing
+            with patch.object(echo, "reflect", side_effect=record):
+                energy, *_ = echo.trace(model.mesh, model.face_layers,
+                    {name: [scatter] for name in model.face_layers}, Placement([.8, 1.2, .45]),
+                    [np.array([1.3, 2., .65])], f, air, None, **options)
+            totals.append(history[:10])
+            if scatter:
+                t30 = echo.measures(energy[0], .002)["T30"][0]
+                check("閉じた箱の後期T30とEyring", abs(t30/expected-1) < .15,
+                      f"{t30:.4f} s、理論 {expected:.4f} s")
+        check("閉じた箱の全音線の残存量（1〜10反射、鏡面・散乱）",
+              np.allclose(totals, .84**np.arange(1, 11)))
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        path = root / "散乱係数.csv"
+        for row in ("壁,1.01", "壁,nan", "別,0.1", "壁,0.1,0"):
+            path.write_text("レイヤー名,s_1000Hz\n" + row, encoding="utf8")
+            try:
+                echo.scattering_table(folder, {"壁"}, f)
+                failed = False
+            except ValueError:
+                failed = True
+            check("不正な散乱係数を拒否 " + row, failed)
+        shutil.copy(TEST_DXF, root / "箱.dxf")
+        project = pj.Project(folder, dxf="箱.dxf", rays=180, nref=2, max_time=.035,
+                             radius=.18, source=[1, 1, .5], receiver=[1.5, 2, .6])
+        def run():
+            with redirect_stdout(io.StringIO()):
+                return rp.run(project, save_settings=False, reuse_paths=False,
+                              make_figures=False, verbose=False)
+        settings = root / pj.PROJECT_FILE
+        settings.write_text('{"dxf":"箱.dxf","rays":180}', encoding="utf8")
+        initial = settings.read_bytes()
+        result = run()
+        sub = rp._sub_project(project, 0)
+        pulses = Path(sub.result_path("pulses")).read_bytes()
+        bands = result["frequencies"]
+        with path.open("w", encoding="utf8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["レイヤー名", *[echo.band_column("s", v) for v in bands]])
+            writer.writerow([result["model"].face_layers[0], *[.8]*len(bands)])
+        project.ray_echogram = True
+        project.ray_echogram_rays = 500
+        with redirect_stdout(io.StringIO()):
+            rp.run(project, verbose=False, make_figures=False)
+        stored = __import__("json").loads(settings.read_text(encoding="utf-8-sig"))
+        check("エコーグラムの計算でも設定は保存し、音源・受音点は書き換えない",
+              settings.read_bytes() != initial and stored.get("ray_echogram") is True
+              and np.allclose(stored.get("source"), [1, 1, .5])
+              and np.allclose(stored.get("receiver"), [1.5, 2, .6]))
+        with Path(sub.result_path("echogram")).open(encoding="utf-8-sig") as stream:
+            rows = list(csv.reader(stream))[1:]
+        check("35 msを5 ms幅の7ビンに集計", len(rows) == 7 and float(rows[-1][1]) == 35)
+        with next(root.rglob("*計算情報.csv")).open(encoding="utf-8-sig") as stream:
+            timing = dict(csv.reader(stream))
+        check("独立追跡の秒数と本数", float(timing["音線エコーグラム [s]"]) > 0 and
+              int(timing["音線エコーグラムの本数（全音源計）"]) == 500)
+        check("散乱を有効にしても虚音源パルス列はバイト一致",
+              pulses == Path(sub.result_path("pulses")).read_bytes())
+        book = load_workbook(sub.result_path("echogram_book"), read_only=True)
+        check("エコーグラムと比較表のExcelは数値セル",
+              book.worksheets[0]["E2"].data_type == "n" and book.worksheets[1]["D1"].data_type == "n")
+        book.close()
+        project.direct_only = True
+        run()
+        check("直接音のみでは前回のエコーグラムも残らない",
+              all(not Path(sub.result_path(key)).exists() for key in
+                  ("echogram", "ray_comparison", "echogram_book")))
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -8481,7 +8615,8 @@ def main():
                test_auralize, test_result_viewer, test_dialog_dirs,
                test_reflection_filter_and_contribution, test_plane_matching,
                test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models,
-               test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber):
+               test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber,
+               test_ray_echogram):
         fn()
 
     failed = [name for name, ok in _results if not ok]

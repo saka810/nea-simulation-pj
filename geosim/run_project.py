@@ -240,9 +240,12 @@ def run(project, verbose=True, make_figures=True, progress=None,
     project.ensure_dirs()
     grid_enabled = receiver_grid.enabled(project)
     opening_spec = opening_flux.read(project)
+    if type(project.ray_echogram) is not bool:
+        raise ValueError("ray_echogram は true または false で指定してください")
     if save_settings:
-        # 実行した条件を必ず残す（あとで再現できるように）。格子・開口でも残す
-        # （格子・開口の点は複製と `_openings` に持つだけなので、受音点は書き換わらない）
+        # 実行した条件を必ず残す（あとで再現できるように）。格子・開口・音線エコーグラムでも残す
+        # （格子・開口の点は複製と `_openings` に持つだけなので、受音点は書き換わらない）。
+        # ★★ここを条件付きにしない（2026-12-02〜03 に 3 回、機能追加のたびに保存を止める取り違えがあった）
         project.save()
     if grid_enabled and verbose:
         print(f"[run] 警告: {receiver_grid.FILENAME} があるので受音点は格子を使います。"
@@ -259,6 +262,8 @@ def run(project, verbose=True, make_figures=True, progress=None,
     if project.nref_mode == "manual" and project.nref == 0 and not project.direct_only:
         print("[run] 警告: nref=0 は直接音のみで計算します。direct_only を指定してください")
         project.direct_only = True
+    if project.direct_only and project.ray_echogram:
+        print("[run] 直接音のみのため、反射を評価する音線エコーグラムは出力しません")
     if not project.direct_only:
         _freeze_ray_count(project, verbose=verbose)
 
@@ -275,6 +280,14 @@ def run(project, verbose=True, make_figures=True, progress=None,
         for source in sources:
             for patch in project._openings.patches:
                 patch.outward(source)
+    if project.ray_echogram and not project.direct_only:
+        import absorption as ab
+        import ray_echogram as echo
+        frequencies = ab.frequency_bands(project.band_number, project.band_width, project.band_start)
+        project._scattering = echo.scattering_table(project.folder, set(_model_for(project).face_layers),
+                                                     frequencies)
+        echo.validate(project.rays if project.ray_echogram_rays is None else project.ray_echogram_rays,
+                      project.ray_echogram_seed, project.radius, project.max_time, project.ray_echogram_bin_ms)
     if not project.direct_only:
         _freeze_reflection_limit(project, verbose=verbose)
 
@@ -426,6 +439,7 @@ def _sub_source(project, order, point):
     sub._workbooks = getattr(project, "_workbooks", None)
     sub._receiver_counts = getattr(project, "_receiver_counts", None)
     sub._reflection_model = getattr(project, "_reflection_model", None)
+    sub._scattering = getattr(project, "_scattering", None)
     sub.source = np.asarray(point, dtype=float).tolist()
     sub._emitter = getattr(project, "_source_attributes", {}).get(f"src{order + 1}")
     sub.source_index = order + 1
@@ -434,6 +448,36 @@ def _sub_source(project, order, point):
 
 def _run_source(project, verbose=True, make_figures=True, progress=None,
                 reuse_paths=True, write_points=True):
+    result = _run_source_receivers(project, verbose, make_figures, progress, reuse_paths, write_points)
+    pairs = result.get("results", [result])
+    if project.ray_echogram and not project.direct_only and pairs:
+        import ray_echogram as echo
+
+        started = perf_counter()
+        if progress:
+            progress("音線エコーグラムを計算中", None)
+        model = result["model"]
+        frequencies = result["frequencies"]
+        openings = getattr(project, "_openings", None)
+        layers = (model.face_layers if openings is None else
+                  [model.face_layers[i] for i in openings.retained])
+        count = project.rays if project.ray_echogram_rays is None else project.ray_echogram_rays
+        fluence, hits, effective, reference = echo.trace(
+            _tracing_mesh(project, model), layers, project._scattering, project._placement,
+            [item["receiver_point"] for item in pairs], frequencies, result["atmosphere"],
+            project._emitter, count=count, radius=project.radius, max_time=project.max_time,
+            bin_ms=project.ray_echogram_bin_ms, seed=project.ray_echogram_seed,
+            reflection_model=project._reflection_model, two_sided=project.two_sided)
+        for k, item in enumerate(pairs):
+            measures = (item["reverberation"] or {}).get("measures", {})
+            echo.write(_sub_project(project, k), frequencies, fluence[k], hits[k],
+                       effective[k], reference, measures)
+        project._timing.echogram_rays += count
+        project._timing.echogram_seconds += perf_counter() - started
+    return result
+
+
+def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths, write_points):
     """**音源 1 点ぶん**の計算（受音点は全部）。従来の `run()` の中身。"""
     receivers = _receivers(project)
     openings = getattr(project, "_openings", None)
