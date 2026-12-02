@@ -257,9 +257,10 @@ class ReflectionResult:
     args: dict
 
 
-def _reflection_rows(reflection):
-    return {"|R|": abs(reflection), "位相_rad": np.angle(reflection),
-            "吸音率": wa.absorption_coefficient(reflection)}
+def _reflection_rows(response):
+    # 吸音率は全反射モードのパワーから（f ≥ c/W の回折を吸音と数えない）。
+    reflection, absorption = response
+    return {"|R|": abs(reflection), "位相_rad": np.angle(reflection), "吸音率": absorption}
 
 
 def _frequency_points(settings):
@@ -301,7 +302,7 @@ def calculate_project(project):
         args_by_key[condition.key] = args
     results = {}
     for key, args in args_by_key.items():
-        curve_rows = _reflection_rows(wa.wedge_reflection(curve, **args))
+        curve_rows = _reflection_rows(wa.wedge_reflection(curve, **args, with_absorption=True))
         if mode == CONTINUOUS:
             rows = curve_rows
         elif mode == BAND:
@@ -310,7 +311,7 @@ def calculate_project(project):
             curve_rows.pop("位相_rad")
         else:
             points = ab.exact_midband(frequencies) if mode in (THIRD, OCTAVE) else frequencies
-            rows = _reflection_rows(wa.wedge_reflection(points, **args))
+            rows = _reflection_rows(wa.wedge_reflection(points, **args, with_absorption=True))
         cutoff = wa.cutoff_frequency(**args, f_min=min(10., low), f_max=high)
         results[key] = ReflectionResult(frequencies, rows, curve, curve_rows, cutoff, args)
     return results

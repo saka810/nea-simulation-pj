@@ -8237,6 +8237,24 @@ def test_wedge_absorber():
           cutoff is not None and 35 < cutoff < 45, f"{cutoff} Hz")
     check("遮断周波数：空気層と剛壁では未到達",
           wedge.cutoff_frequency(*air_only, f_max=80) is None)
+    # 2026-12-03 Astra の指摘：探索下限ですでに 0.1 未満でも下限を fc と言わない
+    low_fc = wedge.cutoff_frequency(530, 18, 3, 0, 4, f_min=10, f_max=20)
+    check("遮断周波数：探索下限より下の横断を探す", low_fc is not None and 3 < low_fc < 5,
+          f"{low_fc} Hz")
+    # 2026-12-03 Astra の指摘：f ≥ c/W の斜めの反射波を吸音と数えない（損失 0・剛壁なら α=0）
+    _, lossless = wedge.wedge_reflection([1000., 2000., 3000.], 0, .2, .1, 0, .2, modes=4,
+                                         with_absorption=True)
+    plane, normal = wedge.wedge_reflection([100., 500.], 4000, .2, .1, 0, .2, .2/3,
+                                           with_absorption=True)
+    check("吸音率：c/W 以上でも反射モード全体のパワーで数える（損失 0 で α=0）",
+          np.allclose(lossless, 0, atol=1e-9)
+          and np.allclose(normal, wedge.absorption_coefficient(plane)),
+          f"最大 {np.max(abs(lossless)):.1e}")
+    try:
+        wedge.wedge_reflection([1800.], 4000, .2, .1, 0, .4)
+        check("吸音率：計算に入れていない反射モードが伝わる周波数は止める", False)
+    except ValueError:
+        check("吸音率：計算に入れていない反射モードが伝わる周波数は止める", True)
 
     figure = Figure()
     canvas = FigureCanvasAgg(figure)

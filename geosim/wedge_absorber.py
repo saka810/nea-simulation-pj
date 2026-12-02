@@ -208,8 +208,13 @@ def _taper_fraction(taper_length, cut_length, position):
 def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, air_length,
                      width, cut_length=0, *, modes=2, segments=20, ry_ratio=1.,
                      temperature=20., reference_plane=0., method="modal",
-                     thermal="isothermal", relaxation_frequency=None):
-    """複素音圧反射係数。長さは m、流れ抵抗は Pa·s/m²、周波数は Hz。
+                     thermal="isothermal", relaxation_frequency=None, with_absorption=False):
+    """複素音圧反射係数（平面波＝鏡面方向の成分 R00）。長さは m、流れ抵抗は Pa·s/m²、周波数は Hz。
+
+    with_absorption=True なら (R00, 吸音率) を返す。吸音率は入射側の空気中を伝わる
+    すべての反射モードのパワーを引いた値。f ≥ c/W では楔の並びで斜めの反射波（回折）が
+    生じ、1−|R00|² はその分まで吸音と数えてしまうため（2026-12-03 Astra の指摘）。
+    伝わる反射モードがモード数の外に出る周波数（f ≥ modes·c/W）は理由を告げて止める。
 
     taper_length は残存テーパ長、cut_length は仮想先端から切った軸方向長。
     reference_plane は実前面から入射側への距離 [m]。method='average' は式(12)。
@@ -227,7 +232,14 @@ def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, ai
         modes = 1
     omega = 2*np.pi*f[:, None]
     half = width/2
-    k = omega/sound_velocity(temperature)
+    c = sound_velocity(temperature)
+    k = omega/c
+    limit = modes*c/width
+    if np.any(f >= limit):
+        raise ValueError(
+            f"ベース幅 W={width*1000:g} mm では {limit:.0f} Hz 以上で、計算に入れていない斜めの"
+            f"反射波（{modes} 次以上の回折モード）が伝わります。周波数の上限を {limit:.0f} Hz 未満にするか、"
+            "モード数を増やしてください")
     loss = flow_resistance/(omega*density(temperature))
     rx, ry = 1.5-1j*loss, 1.5-1j*loss*ry_ratio
     kr = _compressibility_ratio(f, thermal, relaxation_frequency, flow_resistance,
@@ -254,9 +266,23 @@ def wedge_reflection(frequencies, flow_resistance, taper_length, base_length, ai
             # Redheffer 星積の終端反射ブロック。剛壁から手前へ縦続。
             load = s11 + s12 @ load @ np.linalg.solve(np.eye(modes)-s22 @ load, s21)
         result = load[:, 0, 0]*np.exp(-2j*k[:, 0]*reference_plane)
+        reflected = _reflected_power(load[:, :, 0], sections[0].gamma, k[:, 0])
     if not np.isfinite(result).all():
         raise ArithmeticError("吸音楔の反射係数に非有限値があります")
+    if with_absorption:
+        return result, 1 - reflected
     return result
+
+
+def _reflected_power(amplitudes, gamma, k):
+    """平面波の入射パワーで割った、入射側の空気中を伝わる反射モードのパワーの和。
+
+    空気側のモード分布は cos(mπy/a)（a＝半幅）で、幅方向の 2 乗平均は m=0 で 1、m≥1 で 1/2。
+    伝わるモード（γ が純虚数 jβ）のパワーは |b_m|² (β_m/k) × その平均。減衰するモードは運ばない。
+    """
+    beta = np.where(abs(gamma.real) <= 1e-9*abs(gamma), gamma.imag, 0.)
+    weight = np.where(np.arange(gamma.shape[1]) == 0, 1., .5)
+    return np.sum(abs(amplitudes)**2 * beta/k[:, None] * weight, axis=1)
 
 
 def _check_frequencies(frequencies):
@@ -270,22 +296,24 @@ def band_reflection(centres, flow_resistance, taper_length, base_length, air_len
                     width, cut_length=0., *, band_width="1/3", points=21, **options):
     """呼び中心周波数ごとに（帯域反射振幅、帯域吸音率）を返す。
 
-    IEC 61260-1 の帯域端を含め、対数等間隔の点で |R|² を平均する。
+    IEC 61260-1 の帯域端を含め、対数等間隔の点で |R|² を平均する（帯域反射振幅＝√平均）。
+    帯域吸音率は各点の吸音率（全反射モードのパワーから求めたもの）の平均。
     """
     centres = _check_frequencies(centres)
     if not isinstance(points, (int, np.integer)) or points < 2:
         raise ValueError("帯域平均の点数は 2 以上の整数にしてください")
     lower, upper = band_edges(centres, band_width)
-    energy = []
+    energy, absorbed = [], []
     batch_size = max(1, 128 // points)
     for start in range(0, len(centres), batch_size):
         end = start + batch_size
         frequencies = np.geomspace(lower[start:end], upper[start:end], points, axis=1)
-        reflection = wedge_reflection(frequencies.ravel(), flow_resistance, taper_length,
-                                      base_length, air_length, width, cut_length, **options)
+        reflection, alpha = wedge_reflection(
+            frequencies.ravel(), flow_resistance, taper_length, base_length, air_length, width,
+            cut_length, with_absorption=True, **options)
         energy.extend(np.mean(abs(reflection.reshape(frequencies.shape))**2, axis=1))
-    energy = np.asarray(energy)
-    return np.sqrt(energy), 1 - energy
+        absorbed.extend(np.mean(alpha.reshape(frequencies.shape), axis=1))
+    return np.sqrt(np.asarray(energy)), np.asarray(absorbed)
 
 
 def frequency_grid(f_min, f_max, divisions=24):
@@ -304,7 +332,18 @@ def frequency_grid(f_min, f_max, divisions=24):
 
 def cutoff_frequency(flow_resistance, taper_length, base_length, air_length, width,
                      cut_length=0., *, f_min=10., f_max=1000., **options):
-    """1/96 オクターブ刻みで最初に |R| < 0.1 となる周波数 [Hz]。未到達なら None。"""
+    """1/96 オクターブ刻みで最初に |R| < 0.1 となる周波数 [Hz]。未到達なら None。
+
+    探索の下限ですでに 0.1 を下回るときは、下限を 1/10 ずつ下げて横切る点を探す
+    （下限をそのまま fc と言わない。2026-12-03 Astra の指摘）。1 Hz でも下回るなら 1.0 を返す。
+    """
+    if f_min > 1:
+        first = wedge_reflection([f_min], flow_resistance, taper_length, base_length,
+                                 air_length, width, cut_length, **options)
+        if abs(first[0]) < .1:
+            return cutoff_frequency(flow_resistance, taper_length, base_length, air_length,
+                                    width, cut_length, f_min=max(1., f_min/10), f_max=f_min,
+                                    **options)
     frequencies = frequency_grid(f_min, f_max, divisions=96)
     for start in range(0, len(frequencies), 128):
         chunk = frequencies[start:start+128]
@@ -493,7 +532,11 @@ def draw_wedge_shape(ax, taper_length, base_length, air_length, width, cut_lengt
 
 
 def absorption_coefficient(reflection):
-    """垂直入射吸音率。"""
+    """平面波成分だけから見た垂直入射吸音率 1−|R00|²。
+
+    f < c/W（斜めの反射波が無い範囲）でだけ正しい。それより上は
+    `wedge_reflection(..., with_absorption=True)` の吸音率を使う。
+    """
     return 1 - np.abs(reflection)**2
 
 
@@ -521,10 +564,10 @@ if __name__ == "__main__":
         args.update(from_legacy_dimensions(args["taper_length"], args["base_length"],
                                            args["air_length"], args["cut_length"],
                                            args["width"]))
-    reflection = wedge_reflection(**args)
+    reflection, absorption = wedge_reflection(**args, with_absorption=True)
     write_frequency_table(output, args["frequencies"], {
         "|R|": abs(reflection), "位相_rad": np.angle(reflection),
-        "吸音率": absorption_coefficient(reflection)}, frequency_fmt=".15g")
+        "吸音率": absorption}, frequency_fmt=".15g")
     if figure:
         shape = os.path.splitext(output)[0] + "_形状.png"
         plot_wedge_shape(shape, args["taper_length"], args["base_length"], args["air_length"],
