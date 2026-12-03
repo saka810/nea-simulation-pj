@@ -1328,32 +1328,22 @@ def self_test(folder):
     return 0
 
 
-def app_icon():
-    """アプリのアイコン（3 山の楔。資料/アイコン候補/吸音楔計算 の S_D を採用。2026-12-03 ユーザー）。
+def run_self_test():
+    """環境変数 WEDGE_SELF_TEST のフォルダに自己点検の出力を書く（起動画面は出さない）。"""
+    app = QApplication.instance() or QApplication(sys.argv)  # noqa: F841  EXE の Qt の読み込みも確かめる
+    return self_test(os.environ["WEDGE_SELF_TEST"])
 
-    EXE では _internal（sys._MEIPASS）に、リポジトリでは geosim/ にある。無ければ Qt の既定のまま。
-    """
-    folder = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    path = folder / "wedge_icon.ico"
-    return QIcon(str(path)) if path.exists() else QIcon()
+
+def create_main_window():
+    """本画面を作る（QApplication・アイコン・テーマ・起動画面は wedge_entry が先に用意する）。"""
+    wa.use_japanese_font()
+    return MainWindow()
 
 
 def main():
-    if os.environ.get("WEDGE_SELF_TEST"):
-        app = QApplication(sys.argv)  # noqa: F841  帳票の書体選びに Qt は要らないが、EXE の Qt の読み込みも確かめる
-        return self_test(os.environ["WEDGE_SELF_TEST"])
-    dd.enable_persistence("nea-wedge-absorber")
-    if sys.platform == "win32":
-        # python.exe から起動しても、タスクバーに Python でなく楔のアイコンを出す
-        import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("NEA.WedgeAbsorber")
-    app = QApplication(sys.argv)
-    app.setWindowIcon(app_icon())
-    theme.apply(app)
-    wa.use_japanese_font()
-    window = MainWindow()
-    window.show()
-    return app.exec()
+    """直接起動（python wedge_gui.py）も起動画面つきの wedge_entry に回す。"""
+    import wedge_entry
+    return wedge_entry.main()
 
 
 if __name__ == "__main__":

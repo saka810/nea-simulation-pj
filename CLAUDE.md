@@ -69,7 +69,7 @@
   DXF は `read_dxffile.py`（ACIS は `dxf_faces.py`）、追跡は `loop_reflectionmesh.py`、
   バックトレースは `loop_noredundancy.py`、合成は `impulse.py`、指標は `reverberation.py`・`sound_level.py`、
   条件表は `condition_table.py`、画面は `app.py`（設定）・`face_editor.py`（面の確認）・
-  `view_model_gui.py`／`view_rays.py`／`view_images.py`（PyVista）・`view_model.py`（HTML 書き出し）・`wedge_gui.py`（PySide6 の吸音楔計算・条件比較・帳票。`吸音楔計算.bat`。入力の注意と標準値は `wedge_help.py` の 1 か所から画面と `docs/吸音楔計算_取説.md` に出す。EXE は `tools/build_wedge_exe.py --deploy` で OneDrive（E ドライブ）の `00_Python\EXE_計算・選定` へ）、
+  `view_model_gui.py`／`view_rays.py`／`view_images.py`（PyVista）・`view_model.py`（HTML 書き出し）・`wedge_gui.py`（PySide6 の吸音楔計算・条件比較・帳票。`吸音楔計算.bat`→起動画面を先に出す `wedge_entry.py`。入力の注意と標準値は `wedge_help.py` の 1 か所から画面と `docs/吸音楔計算_取説.md` に出す。EXE は `tools/build_wedge_exe.py --deploy` で OneDrive（E ドライブ）の `00_Python\EXE_計算・選定` へ）、
   ブラウザ画面は `auralize.py`（可聴化）・`result_viewer.py`（見比べ）。一覧は `PROGRAM_STRUCTURE.md`
 - `requirements.txt` / `requirements-lock.txt` / `.python-version` … 実行環境の定義（下記）
 - `PROGRAM_STRUCTURE.md` … 各モジュールの役割・Fortran との変数対応・実装状況・既知のバグ一覧。

@@ -9,7 +9,7 @@ title 吸音楔の計算
 
 set "HERE=%~dp0"
 set "PY=%HERE%.venv\Scripts\python.exe"
-set "APP=%HERE%geosim\wedge_gui.py"
+set "APP=%HERE%geosim\wedge_entry.py"
 
 if not exist "%APP%" goto NOAPP
 if not exist "%PY%" goto NOVENV
@@ -25,7 +25,7 @@ exit /b 0
 
 :NOAPP
 echo.
-echo  [エラー] geosim\wedge_gui.py が見つかりません。
+echo  [エラー] geosim\wedge_entry.py が見つかりません。
 echo.
 echo   この起動ファイルは、リポジトリ（nea-simulation-pj）の直下に
 echo   置いたまま使ってください。別の場所へコピーすると動きません。

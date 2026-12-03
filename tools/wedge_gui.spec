@@ -16,11 +16,11 @@ APP_VERSION = re.search(r'^APP_VERSION = "([^"]+)"', (GEOSIM / "wedge_gui.py").r
                         re.M).group(1)
 
 a = Analysis(
-    [str(GEOSIM / "wedge_gui.py")],
+    [str(GEOSIM / "wedge_entry.py")],  # 起動画面を先に出す軽い入口（wedge_gui は中で読む）
     # geosim はベア名インポート（from mesh import Mesh）なので、探す場所に足す
     pathex=[str(GEOSIM)],
     binaries=[],
-    # 窓・タスクバーのアイコン（wedge_gui.app_icon() が _internal から読む）
+    # 窓・タスクバーのアイコン（wedge_entry.app_icon() が _internal から読む。起動画面にも描く）
     datas=[(str(GEOSIM / "wedge_icon.ico"), ".")],
     hiddenimports=[
         "openpyxl",
