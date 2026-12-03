@@ -20,7 +20,8 @@ a = Analysis(
     # geosim はベア名インポート（from mesh import Mesh）なので、探す場所に足す
     pathex=[str(GEOSIM)],
     binaries=[],
-    datas=[],
+    # 窓・タスクバーのアイコン（wedge_gui.app_icon() が _internal から読む）
+    datas=[(str(GEOSIM / "wedge_icon.ico"), ".")],
     hiddenimports=[
         "openpyxl",
         "matplotlib.backends.backend_agg",
@@ -66,6 +67,7 @@ exe = EXE(
     upx=False,
     console=False,
     disable_windowed_traceback=False,
+    icon=str(GEOSIM / "wedge_icon.ico"),  # EXE ファイル自体のアイコン
 )
 
 coll = COLLECT(
