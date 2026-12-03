@@ -9,13 +9,13 @@ import re
 import sys
 from tempfile import TemporaryDirectory
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QSize, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QPointF, QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter, QSpinBox, QTableWidget,
+    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter, QSpinBox, QStackedWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from matplotlib import rc_context
@@ -208,8 +208,8 @@ class InputGuide(QFrame):
         self.reset_button.setVisible(changed)
 
 
-class ShapeNote(QLabel):
-    """形状図の注記を 1 行で表示し、全文はツールチップで読めるようにする。"""
+class ElidedLabel(QLabel):
+    """狭い欄では末尾を省略し、ツールチップで全文を表示する。"""
 
     def __init__(self):
         super().__init__()
@@ -266,42 +266,113 @@ class PaperPreview(QWidget):
     def __init__(self):
         super().__init__()
         self.setMinimumSize(300, 365)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.setStyleSheet(f"background: {theme.BG};")
+        self.size_mm = report.A4_DETAIL
+        self.fit_mode = "page"
+        self.scale = 1.
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        controls = QHBoxLayout()
+        self.zoom_out = button("−", lambda: self.zoom(1 / 1.2))
+        self.zoom_out.setAccessibleName("プレビューを縮小")
+        self.zoom_in = button("＋", lambda: self.zoom(1.2))
+        self.zoom_in.setAccessibleName("プレビューを拡大")
+        self.fit_page = button("ページ全体", lambda: self.fit("page"))
+        self.fit_width = button("幅に合わせる", lambda: self.fit("width"))
+        self.zoom_label = QLabel()
+        for control in (self.zoom_out, self.zoom_in, self.fit_page, self.fit_width, self.zoom_label):
+            controls.addWidget(control)
+        controls.addStretch()
+        layout.addLayout(controls)
+        self.stack = QStackedWidget()
+        layout.addWidget(self.stack, 1)
+        self.scroll = QScrollArea()
+        self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.scroll.setAlignment(ALIGN_CENTER)
+        self.scroll.viewport().setStyleSheet(f"background: {theme.BG};")
         self.canvas = A4Canvas()
-        self.canvas.setParent(self)
-        self.canvas.hide()
-        self.message = theme.dim_label(QLabel("計算すると、ここで帳票を確認できます。", self))
+        self.scroll.setWidget(self.canvas)
+        self.canvas.installEventFilter(self)
+        self.scroll.viewport().installEventFilter(self)
+        self.stack.addWidget(self.scroll)
+        self.message = theme.dim_label(QLabel("計算すると、ここで帳票を確認できます。"))
         self.message.setAlignment(ALIGN_CENTER)
         self.message.setWordWrap(True)
-        self.size_mm = report.A4_DETAIL
+        self.stack.addWidget(self.message)
+        self.show_message(self.message.text())
 
     def sizeHint(self):
         return QSize(590, 660)
 
     def _place(self):
-        available = self.rect().adjusted(12, 12, -12, -12)
-        self.message.setGeometry(available)
+        available = self.scroll.maximumViewportSize()
         width, height = self.size_mm
-        scale = min(available.width() / width, available.height() / height)
-        w, h = max(1, int(scale * width)), max(1, int(scale * height))
-        self.canvas.setGeometry(QRect((self.width() - w) // 2, (self.height() - h) // 2, w, h))
+        if self.fit_mode == "page":
+            self.scale = max(.1, min((available.width()-16)/width, (available.height()-16)/height))
+        elif self.fit_mode == "width":
+            pixels = available.width()-16
+            if pixels * height / width > available.height():
+                pixels -= self.scroll.verticalScrollBar().sizeHint().width()
+            self.scale = max(.1, pixels / width)
+        self.canvas.setFixedSize(max(1, round(self.scale * width)), max(1, round(self.scale * height)))
+        self.zoom_label.setText(f"{self.scale * 25.4 / self.canvas.logicalDpiX():.0%}")
+
+    def fit(self, mode):
+        self.fit_mode = mode
+        self._place()
+        self.scroll.horizontalScrollBar().setValue(0)
+        self.scroll.verticalScrollBar().setValue(0)
+
+    def zoom(self, factor, point=None):
+        if self.stack.currentWidget() is not self.scroll:
+            return
+        viewport = self.scroll.viewport()
+        point = viewport.rect().center() if point is None else point
+        local = self.canvas.mapFrom(viewport, point)
+        old_scale = self.scale
+        self.fit_mode = None
+        self.scale = min(12., max(.25, self.scale * factor))
+        self._place()
+        ratio = self.scale / old_scale
+        for bar, target, origin in ((self.scroll.horizontalScrollBar(), local.x(), point.x()),
+                                    (self.scroll.verticalScrollBar(), local.y(), point.y())):
+            bar.setValue(round(target * ratio - origin))
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Wheel:
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                delta = event.angleDelta().y() or event.pixelDelta().y()
+                point = self.scroll.viewport().mapFromGlobal(event.globalPosition().toPoint())
+                if delta:
+                    self.zoom(1.2 if delta > 0 else 1 / 1.2, point)
+                return True
+            if watched is self.canvas:
+                self.scroll.wheelEvent(event)
+                return True
+        return super().eventFilter(watched, event)
 
     def resizeEvent(self, event):
-        self._place()
         super().resizeEvent(event)
+        if self.stack.currentWidget() is self.scroll:
+            self._place()
+
+    def _set_controls_enabled(self, enabled):
+        for control in (self.zoom_out, self.zoom_in, self.fit_page, self.fit_width, self.zoom_label):
+            control.setEnabled(enabled)
 
     def show_message(self, message):
         self.canvas.hide()
         self.message.setText(message)
-        self.message.show()
+        self.stack.setCurrentWidget(self.message)
+        self.zoom_label.clear()
+        self._set_controls_enabled(False)
 
     def show_page(self, project, results, pages, index, room_result=None):
         self.size_mm = pages[index].size_mm
         report.draw_page(self.canvas.figure, project, results, pages, index, room_result)
+        self.stack.setCurrentWidget(self.scroll)
         self._place()
-        self.message.hide()
         self.canvas.show()
+        self._set_controls_enabled(True)
         self.canvas.draw_idle()
 
 
@@ -367,9 +438,9 @@ class MainWindow(QMainWindow):
         self.preview_timer.timeout.connect(self.redraw_preview)
         self._build_conditions()
         self._build_calculation()
-        self._build_output()
         self.room_page = RoomPage(self, NumericInput, InputGuide, CalculationWorker)
-        self._add_page("逆二乗", self.room_page, self.room_page.bar)
+        self.room_index = self._add_page("逆二乗", self.room_page, self.room_page.bar)
+        self._build_output()
         self.rail.currentChanged.connect(self.tabs.setCurrentIndex)
         self.tabs.currentChanged.connect(self._page_changed)
         self.rail.set_current(0)
@@ -378,13 +449,13 @@ class MainWindow(QMainWindow):
 
     def _add_page(self, name, content, bar=None):
         self.tabs.addWidget(Page(name, content, bar))
-        self.rail.add_step(name, self.tabs.count())
+        return self.rail.add_step(name, self.tabs.count())
 
     def _page_changed(self, index):
         self.rail.set_current(index)
-        if index == 2:
+        if index == self.output_index:
             self.redraw_preview()
-        elif index == 3:
+        elif index == self.room_index:
             self.room_page.redraw()
 
     def _build_conditions(self):
@@ -392,7 +463,7 @@ class MainWindow(QMainWindow):
         split.setChildrenCollapsible(False)
         listing = QWidget()
         column = QVBoxLayout(listing)
-        listing.setMinimumWidth(252)
+        listing.setMinimumWidth(218)
         column.addWidget(theme.heading("条件一覧"))
         self.condition_list = QListWidget()
         self.condition_list.setIconSize(QSize(59, 32))
@@ -465,11 +536,12 @@ class MainWindow(QMainWindow):
         self.shape_canvas = FigureCanvasQTAgg(Figure(facecolor=theme.SURF))
         self.shape_canvas.setMinimumSize(225, 340)
         right.addWidget(self.shape_canvas, 1)
-        self.shape_note = theme.dim_label(ShapeNote())
+        self.shape_note = theme.dim_label(ElidedLabel())
         right.addWidget(self.shape_note)
+        self.shape_canvas.mpl_connect("resize_event", lambda _: self.draw_shape())
         split.addWidget(diagram)
         split.setStretchFactor(2, 1)
-        split.setSizes([252, 390, 570])
+        split.setSizes([218, 370, 600])
         self._add_page("条件", split)
 
     def _build_calculation(self):
@@ -589,10 +661,10 @@ class MainWindow(QMainWindow):
             sizes.addWidget(edit, index // 2, index % 2 * 2 + 1)
         column.addWidget(group)
 
-        group = QGroupBox("帳票")
+        group = QGroupBox("出力する結果")
         options = QVBoxLayout(group)
-        for key, label in (("detail", "A4 縦  条件ごとの詳細"),
-                           ("comparison", "A4 横  条件どうしの比較")):
+        for key, label in (("detail", "楔（各条件）"), ("comparison", "条件比較"),
+                           ("inverse_square", "逆二乗")):
             self.doc_inputs[key] = check_box(label, lambda value, k=key: self._change_doc(k, value))
             options.addWidget(self.doc_inputs[key])
         comparison_row = QHBoxLayout()
@@ -616,11 +688,10 @@ class MainWindow(QMainWindow):
         self.prev_page.setAccessibleName("前のページ")
         self.next_page = button("▶", lambda: self._step_preview(1))
         self.next_page.setAccessibleName("次のページ")
-        self.page_label = QLabel()
+        self.page_label = ElidedLabel()
         page_row.addWidget(self.prev_page)
-        page_row.addWidget(self.page_label)
+        page_row.addWidget(self.page_label, 1)
         page_row.addWidget(self.next_page)
-        page_row.addStretch()
         preview_layout.addLayout(page_row)
         self.preview = PaperPreview()
         preview_layout.addWidget(self.preview, 1)
@@ -642,7 +713,7 @@ class MainWindow(QMainWindow):
         self.output_status = QLabel()
         bar.add_buttons(self.export_button)
         bar.add_status(self.output_status)
-        self._add_page("体裁・出力", split, bar)
+        self.output_index = self._add_page("体裁・出力", split, bar)
 
     def _doc_edit(self, key):
         edit = QLineEdit()
@@ -919,11 +990,11 @@ class MainWindow(QMainWindow):
         c = self.project.conditions[self._condition_index]
         fig = self.shape_canvas.figure
         fig.clear()
-        ax = fig.add_axes((.04, .08, .92, .84))
+        ax = fig.add_axes((.02, .03, .96, .94))
         try:
             args = model.reflection_arguments(c)
             notes = wa.shape_notes(**args)
-            wa.draw_wedge_shape(ax, **args, ridges=model.ridge_count(c), show_notes=False)
+            wa.draw_wedge_shape(ax, **args, ridges=model.ridge_count(c), show_notes=False, fontsize=9)
             ax.set_title("")
         except ValueError as error:
             ax.set_axis_off()
@@ -978,7 +1049,7 @@ class MainWindow(QMainWindow):
         self._update_title()
         self._update_state()
         self.room_page.settings_changed()
-        if self.tabs.currentIndex() == 2:
+        if self.tabs.currentIndex() == self.output_index:
             self.preview_timer.start()
 
     def _update_title(self):
@@ -1013,20 +1084,24 @@ class MainWindow(QMainWindow):
         room_result = self.room_page.current_result
         room_stale = self.room_page.result is not None and room_result is None
         has_pages = bool(report.report_pages(self.project, room_result, wedge=fresh))
+        selection = doc.detail or doc.comparison or doc.inverse_square
         any_fresh = fresh or room_result is not None
         self.edit_pages.setEnabled(doc.comparison)
         self.doc_inputs["comparison_metric"].setEnabled(doc.comparison)
-        self.export_button.setEnabled(any_fresh and not running and self.room_page.thread is None and enabled_formats
-                                      and (not has_report_format or has_pages))
-        if not any_fresh:
+        self.export_button.setEnabled(has_pages and enabled_formats and not running
+                                      and self.room_page.thread is None)
+        if not selection:
+            self.output_status.setText("楔（各条件）・条件比較・逆二乗から出力する結果を選んでください。")
+        elif not any_fresh:
             self.output_status.setText("計算結果が古いため出力できません。" if self.results or room_stale
                                        else "出力するには楔または逆二乗を計算してください。")
+        elif not has_pages:
+            self.output_status.setText("選んだ結果を計算するか、比較に載せる条件を選んでください。")
         elif not enabled_formats:
             self.output_status.setText("出力形式を選んでください。")
-        elif has_report_format and not has_pages:
-            self.output_status.setText("PDF・PNG に載せる帳票ページを選んでください。")
-        elif room_stale or self.results is not None and not fresh:
-            self.output_status.setText(("逆二乗" if room_stale else "楔") + "の計算結果が古いため、最新の結果だけを出力します。")
+        elif (doc.inverse_square and room_stale
+              or (doc.detail or doc.comparison) and self.results is not None and not fresh):
+            self.output_status.setText("選んだ結果の一部が古いため、最新の結果を出力します。")
         else:
             self.output_status.clear()
 
@@ -1064,7 +1139,7 @@ class MainWindow(QMainWindow):
             error = None
         self._update_state(error)
         self.refresh_results()
-        if self.tabs.currentIndex() == 2:
+        if self.tabs.currentIndex() == self.output_index:
             self.redraw_preview()
 
     def refresh_results(self):
@@ -1118,15 +1193,15 @@ class MainWindow(QMainWindow):
         self.prev_page.setEnabled(self.preview_index > 0)
         self.next_page.setEnabled(self.preview_index + 1 < len(self.pages))
         if not self.pages:
-            self.page_label.setText("帳票プレビュー")
+            self.page_label.set_note("帳票プレビュー")
             self.preview.show_message("計算結果が古いです。全条件を再計算してください。" if self.results
                                       and not self.current_results else
                                       "帳票の種類と載せる条件を選んでください。" if self.current_results else
                                       "計算すると、ここで帳票を確認できます。")
             return
         page = self.pages[self.preview_index]
-        orientation = "A4 横" if page.kind == "comparison" else "A4 縦"
-        self.page_label.setText(f"{self.preview_index + 1} / {len(self.pages)}  {orientation}  {page.title}")
+        orientation = "A4 横" if page.size_mm == report.A4_COMPARISON else "A4 縦"
+        self.page_label.set_note(f"{self.preview_index + 1} / {len(self.pages)}  {orientation}  {page.title}")
         self.preview.show_page(self.project, self.results, self.pages, self.preview_index, room_result)
 
     def _step_preview(self, offset):
@@ -1148,6 +1223,12 @@ class MainWindow(QMainWindow):
             return
         doc = self.project.doc
         pages = report.report_pages(self.project, room_result, wedge=wedge)
+        if not pages:
+            self._update_state()
+            return
+        detail = any(page.kind == "detail" for page in pages)
+        comparison = [page for page in pages if page.kind == "comparison"]
+        room_selected = any(page.kind == "room" for page in pages)
         try:
             if not doc.output_dir.strip():
                 raise ValueError("出力先のフォルダを指定してください。")
@@ -1158,15 +1239,15 @@ class MainWindow(QMainWindow):
             if (not name or name in (".", "..") or name.endswith(".")
                     or any(char in '<>:"/\\|?*' or ord(char) < 32 for char in name)):
                 raise ValueError("出力に使えるファイル名を入力してください。")
-            if (doc.pdf or doc.png) and not pages:
-                raise ValueError("PDF・PNG に載せる帳票ページを選んでください。")
             names = ([f"{name}.pdf"] if doc.pdf else [])
             if doc.png:
                 names.extend(f"{name}_{i + 1:02d}.png" for i in range(len(pages)))
             formats = [ext for enabled, ext in ((doc.excel, "xlsx"), (doc.csv, "csv")) if enabled]
-            if wedge:
+            if detail:
                 names.extend(f"{name}.{ext}" for ext in formats)
-            if room_result is not None:
+            if comparison:
+                names.extend(f"{name}_条件比較.{ext}" for ext in formats)
+            if room_selected:
                 names.extend(f"{name}_逆二乗.{ext}" for ext in formats)
             if not names:
                 raise ValueError("出力形式を選んでください。")
@@ -1199,13 +1280,17 @@ class MainWindow(QMainWindow):
                     if doc.pdf or doc.png:
                         report.save_report(base, self.project, self.results, pages, pdf=doc.pdf, png=doc.png,
                                            room_result=room_result)
-                    if doc.excel and wedge:
+                    if doc.excel and detail:
                         report.export_excel(base.parent / f"{name}.xlsx", self.project, self.results)
-                    if doc.csv and wedge:
+                    if doc.csv and detail:
                         report.export_csv(base.parent / f"{name}.csv", self.project, self.results)
-                    if doc.excel and room_result is not None:
+                    if comparison:
+                        for ext in formats:
+                            report.export_comparison(base.parent / f"{name}_条件比較.{ext}",
+                                                     self.project, self.results, comparison, excel=ext == "xlsx")
+                    if doc.excel and room_selected:
                         room_report.export_excel(base.parent / f"{name}_逆二乗.xlsx", room_result, doc.decimals)
-                    if doc.csv and room_result is not None:
+                    if doc.csv and room_selected:
                         room_report.export_csv(base.parent / f"{name}_逆二乗.csv", room_result)
                     for filename in names:
                         (base.parent / filename).replace(folder / filename)

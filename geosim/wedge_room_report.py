@@ -5,8 +5,8 @@ import csv
 import numpy as np
 
 import wedge_project as model
-from wedge_room import NOTES
-from wedge_room_draw import draw_deviation, draw_room
+from wedge_room import NOTES, TRACE_NAMES
+from wedge_room_draw import BANDS_PER_PAGE, deviation_legend, draw_deviation_grid, draw_room
 from wedge_absorber import BAND_SAMPLE_COUNT
 
 
@@ -18,10 +18,15 @@ def room_pages(result):
 
     if result is None:
         return []
-    traces = range(len(result.geometry.traces))
-    return [ReportPage("room", "逆二乗　計算条件・結果", ())] + [
-        ReportPage("room_graph", f"逆二乗　偏差グラフ {i//2 + 1}", tuple(traces[i:i+2]))
-        for i in range(0, len(traces), 2)]
+    pages = [ReportPage("room", "逆二乗　計算条件・結果", ())]
+    starts = range(0, len(result.frequencies), BANDS_PER_PAGE)
+    for index, trace in enumerate(result.geometry.traces):
+        name = TRACE_NAMES[trace.index].replace("垂直（真上）方向", "真上方向")
+        for part, start in enumerate(starts, 1):
+            suffix = f"（{part}/{len(starts)}）" if len(starts) > 1 else ""
+            pages.append(ReportPage("room_graph", f"{name} シミュレーション結果{suffix}",
+                                    (index, start)))
+    return pages
 
 
 def _mm(values):
@@ -145,7 +150,7 @@ def draw_page(fig, project, page, result, expand):
 
     doc = project.doc
     with rc_context(report.report_style()):
-        report._prepare(fig, report.A4_DETAIL)
+        report._prepare(fig, page.size_mm)
         report._page_text(fig, doc, expand)
         if doc.recipient.strip():
             recipient = doc.recipient.strip()
@@ -154,52 +159,72 @@ def draw_page(fig, project, page, result, expand):
             fig.text(.065, .945, expand(recipient), fontsize=doc.font_size)
         if doc.project_name:
             fig.text(.93, .945, doc.project_name, ha="right", fontsize=doc.font_size)
-        fig.text(.5, .917, page.title, ha="center", fontsize=doc.title_font, weight="bold")
+        fig.text(.5, .905, page.title, ha="center", fontsize=doc.title_font, weight="bold")
         if page.kind == "room_graph":
-            for i, trace_index in enumerate(page.keys):
-                ax = fig.add_axes((.14, .55 - .40*i, .57, .32))
-                draw_deviation(ax, result, trace_index, compact=True, line_width=doc.line_width)
-                warning = result.geometry.traces[trace_index].warning
-                if warning:
-                    fig.text(.14, .495 - .40*i, warning, fontsize=6.5)
-            report._fix_mixed_fonts(fig)
-            return
-
-        fig.text(.07, .89, "表-1  計算条件", fontsize=8)
-        settings = specifications(result)
-        left, right = settings[:8], settings[8:]
-        ax = fig.add_axes((.07, .724, .86, .155))
-        ax.axis("off")
-        table = ax.table(cellText=[(*a, *b) for a, b in zip(left, right)], cellLoc="left",
-                         colWidths=(.21, .33, .14, .32), bbox=(0, 0, 1, 1))
-        table.auto_set_font_size(False)
-        for (_, col), cell in table.get_celld().items():
-            cell.set_fontsize(min(doc.font_size, 6.5))
-            cell.set_linewidth(.35)
-            cell.PAD = .035
-            if col % 2 == 0:
-                cell.set_facecolor("#edf1f5")
-        n_bands = len(result.frequencies)
-        blocks = np.array_split(np.arange(n_bands), (n_bands + 15)//16)
-        block_height = .055 + .008*len(result.geometry.traces)
-        table_top = .086 + len(blocks)*block_height
-        draw_room(fig, result.geometry, box=(.09, table_top+.024, .82, .695-table_top-.024), compact=True)
-        fig.text(.07, .709, "図-1  平面・断面（寸法は mm、矢印は測線の投影）", fontsize=8)
-        fig.text(.07, table_top+.009, "表-2  最大 |ΔL| [dB] と実評価範囲（着色は許容超過・参考）", fontsize=8)
-        for i, columns in enumerate(blocks):
-            ax = fig.add_axes((.07, table_top-(i+1)*block_height+.016, .86, block_height-.02))
-            labels = ["測線／帯域 [Hz]", *EVALUATION_HEADERS]
-            headers = [*labels, *(f"{result.frequencies[j]:g}" for j in columns)]
-            values = [["許容 [dB]", "", "", "", *(f"±{result.tolerance[j]:g}" for j in columns)]]
-            for trace, row in zip(result.geometry.traces, result.maximum):
-                extent, count, status = trace.evaluation_summary(result.settings.evaluation_range)
-                values.append([trace.name, extent, str(count), status, *(f"{row[j]:.2f}" for j in columns)])
-            table = report._table(ax, headers, values, 5.6,
-                                  [.17, .105, .042, .125] + [.558/len(columns)]*len(columns))
-            for row_index, row in enumerate(result.maximum, 2):
-                for column_index, j in enumerate(columns, len(labels)):
-                    if row[j] > result.tolerance[j]:
-                        table[row_index, column_index].set_facecolor("#f8ddd7")
-        for i, note in enumerate(NOTES):
-            fig.text(.07, .092-i*.008, note, fontsize=5.4)
+            index, start = page.keys
+            columns = range(start, min(start + BANDS_PER_PAGE, len(result.frequencies)))
+            draw_deviation_grid(fig, result, index, columns, rows=4, compact=True,
+                                line_width=doc.line_width)
+            deviation_legend(fig, y=.092, fontsize=7)
+        else:
+            _draw_overview(fig, doc, result, report)
         report._fix_mixed_fonts(fig)
+
+
+def _draw_overview(fig, doc, result, report):
+    g, r = result.geometry, result.settings
+    direction_names = [t.name for t in g.traces]
+    directions = "\n".join("、".join(direction_names[i:i+4]) for i in range(0, len(direction_names), 4))
+    fig.text(.5, .870, "表-1  計算条件", ha="center", fontsize=doc.font_size)
+    settings = [
+        ("室の種類", r.room_kind),
+        ("温度・湿度", f"{r.room_temperature} ℃・{r.humidity} %"),
+        ("躯体内寸 X×Y×Z [mm]", _mm(g.shell)),
+        ("楔先端間 X×Y×Z [mm]", _mm(g.size)),
+        ("音源 X・Y・Z [mm]", f"{r.source_mode}　{_mm(g.source)}"),
+        ("測定方向", directions),
+        ("対象帯域", f"{r.room_frequency}　{result.frequencies[0]:g}〜{result.frequencies[-1]:g} Hz"),
+        ("測定／成立範囲 [m]", f"{r.measurement_range}／{r.evaluation_range}"),
+    ]
+    ax = fig.add_axes((.07, .682, .86, .172))
+    ax.axis("off")
+    table = ax.table(cellText=settings, cellLoc="left", colWidths=(.25, .75), bbox=(0, 0, 1, 1))
+    table.auto_set_font_size(False)
+    for (row, col), cell in table.get_celld().items():
+        cell.set_fontsize(min(doc.font_size, 8))
+        cell.set_linewidth(.4)
+        cell.PAD = .04
+        if row == 5 and len(direction_names) > 4:
+            cell.set_height(cell.get_height()*1.65)
+        if col == 0:
+            cell.set_facecolor("#edf1f5")
+
+    lower = .114
+    top = .397
+    fig.text(.5, .658, "図-1  平面・断面（矢印は測定方向の投影）", ha="center", fontsize=doc.font_size)
+    draw_room(fig, g, box=(.065, .443, .87, .198), compact=True, side_by_side=True)
+    fig.text(.5, .429, "※吸音材の割り付けはイメージです。", ha="center", fontsize=7)
+    fig.text(.5, .409, "表-2  最大 |ΔL| [dB]（着色は許容超過・参考）", ha="center", fontsize=doc.font_size)
+    n_bands = len(result.frequencies)
+    blocks = np.array_split(np.arange(n_bands), (n_bands + 12)//13)
+    block_height = min(.022 * (len(g.traces) + 2), (top - lower) / len(blocks))
+    for i, columns in enumerate(blocks):
+        ax = fig.add_axes((.07, top-(i+1)*block_height+.009, .86, block_height-.01))
+        headers = ["測線／帯域 [Hz]", *(f"{result.frequencies[j]:g}" for j in columns)]
+        values = [["許容 [dB]", *(f"±{result.tolerance[j]:g}" for j in columns)]]
+        for trace, row in zip(g.traces, result.maximum):
+            values.append([trace.name, *(f"{row[j]:.2f}" for j in columns)])
+        table = report._table(ax, headers, values, 6.1, [.22] + [.78/len(columns)]*len(columns))
+        for row_index, row in enumerate(result.maximum, 2):
+            for column_index, j in enumerate(columns, 1):
+                if row[j] > result.tolerance[j]:
+                    table[row_index, column_index].set_facecolor("#f8ddd7")
+
+    short = [f"{t.name}（{t.distances[t.evaluate][-1]:g} m）" for t in g.traces
+             if t.evaluation_summary(r.evaluation_range)[2]]
+    if short:
+        y = top - len(blocks)*block_height - .008
+        fig.text(.07, y, f"※指定の成立範囲 {float(r.evaluation_range):g} m に未到達の測線",
+                 fontsize=7)
+        for i in range(0, len(short), 3):
+            fig.text(.085, y-.014*(i//3+1), "、".join(short[i:i+3]), fontsize=7)

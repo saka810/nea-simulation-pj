@@ -138,6 +138,7 @@ class DocSettings:
     decimals: int = 3
     detail: bool = True
     comparison: bool = True
+    inverse_square: bool = True
     comparison_metric: str = "|R|"
     # 空なら比較チェックの順に自動分割。編集中も条件名変更に追従する。
     comparison_groups: list[list[str]] = field(default_factory=list)

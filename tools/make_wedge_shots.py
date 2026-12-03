@@ -36,7 +36,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     os.environ["DIALOG_DIRS_NO_PERSIST"] = "1"
     app = QApplication([])
-    if not QFontDatabase.families() and os.name == "nt":
+    if "BIZ UDGothic" not in QFontDatabase.families() and os.name == "nt":
         # Windows のオフスクリーン環境ではシステムフォントが列挙されないことがある。
         fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
         for path in sorted(fonts.glob("BIZ-UDGothic*.ttc")):
@@ -69,12 +69,12 @@ def main():
             raise RuntimeError(window.calculation_status.text())
         window._show_guide("f_max")
         capture(window, app, out / "wedge_comparison.png")
-        window.rail.set_current(2)
+        window.rail.set_current(window.output_index)
         capture(window, app, out / "wedge_output.png")
         window._step_preview(2)
         capture(window, app, out / "wedge_output_comparison.png")
         report.save_report(out / "wedge_report", project, window.results, window.pages, pdf=False, png=True)
-        window.rail.set_current(3)
+        window.rail.set_current(window.room_index)
         room_page = window.room_page
         window._show_guide("room_kind")
         capture(window, app, out / "wedge_room_plan.png")

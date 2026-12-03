@@ -389,12 +389,11 @@ def plot_wedge_shape(filename, taper_length, base_length, air_length, width, cut
 
     fig = Figure(figsize=(12, 6.5), facecolor="white")
     FigureCanvasAgg(fig)
-    draw_wedge_shape(fig.subplots(), taper_length, base_length, air_length, width, cut_length,
+    draw_wedge_shape(fig.add_axes((.03, .04, .94, .89)), taper_length, base_length, air_length, width, cut_length,
                      flow_resistance=flow_resistance, ry_ratio=ry_ratio, modes=modes,
                      segments=segments, reference_plane=reference_plane, show_segments=show_segments,
                      title=title, thermal=thermal, relaxation_frequency=relaxation_frequency,
                      temperature=temperature)
-    fig.tight_layout()
     fig.savefig(filename, dpi=150)
     return filename
 
@@ -410,8 +409,7 @@ def shape_notes(taper_length, *, flow_resistance=None, ry_ratio=1., modes=2, seg
               f"体積弾性率：熱緩和 f_T = {ft:.0f} Hz"
               + ("（流れ抵抗から）" if relaxation_frequency is None else "")),
              (f"テーパ {segments} 段の階段近似（青線）・{modes} モード" if taper_length
-              else f"{modes} モード"),
-             "寸法は mm"]
+              else f"{modes} モード")]
     return [n for n in notes if n]
 
 
@@ -419,152 +417,192 @@ def draw_wedge_shape(ax, taper_length, base_length, air_length, width, cut_lengt
                      *, flow_resistance=None, ry_ratio=1., modes=2, segments=20,
                      reference_plane=0., show_segments=True, title=None,
                      thermal="isothermal", relaxation_frequency=None, temperature=20.,
-                     show_notes=True, ridges=1):
-    """入力した楔の側面図を寸法入りで PNG に描く（入力の確かめ用）。
-
-    show_notes=False は計算条件の注記枠を描かない（GUI は狭い枠に描くので注記を図の外に出す。
-    注記の文面は `shape_notes()` で同じものを得る）。
-
-    計算と同じ関数（`_taper_fraction`）で形を作るので、図＝計算が解いている形。
-    左が入射側、右が剛壁。楔 1 本を全幅 W で、中心線について上下対称に描く。
-    寸法は mm。テーパの段近似（segments 段）を青い細線で重ねる。
-    """
+                     show_notes=True, ridges=1, fontsize=8):
+    """入射を上にした等倍断面に、幅と奥行きの寸法を添える。"""
     _check_inputs(taper_length, base_length, air_length, width, cut_length,
                   flow_resistance or 0., ry_ratio, temperature, reference_plane, segments, modes)
-    ft = _compressibility_ratio(np.ones(1), thermal, relaxation_frequency,
-                                flow_resistance or 0., temperature)[1]
-    from matplotlib import rcParams
+    from matplotlib.font_manager import FontProperties
+    from matplotlib.backends.backend_agg import RendererAgg
     from matplotlib.patches import Polygon, Rectangle
 
     use_japanese_font()
-    mm = 1000.
-    T, B, A, C, W = (v*mm for v in (taper_length, base_length, air_length, cut_length, width))
-    R = reference_plane*mm
-    a = W/2
-    tip = a*_taper_fraction(taper_length, cut_length, 0.) if T else a
-    depth = T + B + A
-    bottom = -(ridges // 2) * W - a
-    top = bottom + ridges * W
-    span = max(depth + C, W * ridges)
-    wall = .05*span                       # 剛壁の厚み（描画用）
-    off = .08*span                        # 寸法線の間隔
-    front = -max(C, R)                    # 図の左端に置くもの（仮想先端か基準面）
+    T, B, A, C, W = (1000*v for v in (taper_length, base_length, air_length, cut_length, width))
+    R = 1000*reference_plane
+    depth, pitch = T + B + A, W * ridges
+    half = W/2
+    tip = half*_taper_fraction(taper_length, cut_length, 0.) if T else half
+    centres = (np.arange(ridges) + .5) * W
+    centre = centres[ridges // 2]
 
-    ink = "#5a4220"
-    # 吸音材（テーパ＋ベース）
-    ridge_edges = [(0, tip), (T, a), (T, -a), (0, -tip)]
+    # 図面上の間隔は pt で確保し、実寸 mm の断面だけを等倍で拡縮する。
+    pixels_to_points = 72 / ax.figure.dpi
+    page_w, page_h = ax.bbox.width * pixels_to_points, ax.bbox.height * pixels_to_points
+    renderer = RendererAgg(1, 1, 72)
+    font = FontProperties(size=fontsize)
+
+    def text_width(value):
+        return renderer.get_text_width_height_descent(value, font, ismath=False)[0]
+
+    row = fontsize + 8
+    unit, phase = "（単位：mm）", "位相の基準面"
+    phase_vertical = page_w < 245 and depth/pitch > .65 and R >= 0
+    right_margin = 3*fontsize if phase_vertical else max(text_width(unit), text_width(phase)) + 11
+    left_margin = 5*fontsize + 6
+    bottom_margin = fontsize * (4 if show_notes else 2) + 5
+    # 外にある位相面・仮想先端も描画に含める。
+    high, low = max(C, R), min(-depth, R)
+    top_margin = (2 + bool(C) + (ridges > 1))*row + 5
+    scale = min(max(1, page_w - left_margin - right_margin)/pitch,
+                max(1, page_h - top_margin - bottom_margin)/(high - low))
+    origin_x = (page_w - (pitch*scale + left_margin + right_margin))/2 + left_margin
+    origin_y = (page_h - ((high-low)*scale + top_margin + bottom_margin))/2 + bottom_margin - low*scale
+
+    def x_at(value):
+        return origin_x + value*scale
+
+    def y_at(value):
+        return origin_y + value*scale
+
+    def stroke(xs, ys, **style):
+        return ax.plot(xs, ys, **style)[0]
+
+    def profile(xs, ys, **style):
+        return stroke([x_at(x) for x in xs], [y_at(y) for y in ys], **style)
+
+    def label(x, y, value, **style):
+        ax.text(x, y, value, fontsize=fontsize, **style)
+
+    def dimension(xs, ys, extension=False):
+        stroke(xs, ys, color="#909599" if extension else "#484e53",
+               lw=.45 if extension else .65, gid="wedge_dimension")
+
+    def tick(x, y):
+        dimension([x-1.7, x+1.7], [y-1.7, y+1.7])
+
+    ink, red = "#594521", "#913f39"
+    left, right = x_at(0), x_at(pitch)
+    wall_y = y_at(-depth)
+    width_extensions, width_labels = [], []
+    outline = [(0, -T-B), (0, -T)]
+    for ridge in centres:
+        outline.extend(((ridge-tip, 0), (ridge+tip, 0), (ridge+half, -T)))
+    outline.append((pitch, -T-B))
     if ridges > 1:
-        ax.add_patch(Rectangle((front - .05*span, -a), depth - front + .05*span, W,
-                               facecolor="#dce8f3", edgecolor="none", zorder=0))
-    centres = (np.arange(ridges - 1, -1, -1) - ridges // 2) * W
-    outline = [(T+B, top), (T, top)]
-    for centre in centres:
-        outline.extend((x, y + centre) for x, y in
-                       (ridge_edges[0], ridge_edges[3], ridge_edges[2]))
-    outline.append((T+B, bottom))
-    ax.add_patch(Polygon(outline, closed=True, facecolor="#e2c89a", edgecolor=ink,
-                         linewidth=1.4, zorder=2))
-    ax.text(T + B/2 if B > .1*span else T*.7, 0, "吸音材", ha="center", va="center",
-            fontsize=10, color=ink, zorder=4)
-    # 切り落とした仮想先端（破線）
+        ax.add_patch(Rectangle((x_at(centre-half), wall_y), W*scale, y_at(high)-wall_y,
+                               fc="#edf3f7", ec="none", zorder=0))
+    if T or B:
+        ax.add_patch(Polygon([(x_at(x), y_at(y)) for x, y in outline], closed=True,
+                             facecolor="#e5cca1", edgecolor=ink, linewidth=.9,
+                             gid="wedge_outline", zorder=2))
     if C:
-        ax.plot([0, -C, 0], [tip, 0, -tip], ls="--", color=ink, lw=1, zorder=2)
-    # 段近似（計算が実際に解いている階段）
+        profile([centre-tip, centre, centre+tip], [0, C, 0], ls="--",
+                color="#a7977d", lw=.55)
     if show_segments and T:
         edges = np.linspace(0, T, segments + 1)
         for x0, x1 in zip(edges[:-1], edges[1:]):
-            h = a*_taper_fraction(taper_length, cut_length, (x0 + x1)/2/mm)
-            for sgn in (1, -1):
-                ax.plot([x0, x1], [sgn*h]*2, color="#2f6db5", lw=.8, alpha=.8, zorder=3)
-            ax.plot([x1, x1], [-a, a], color="#2f6db5", lw=.3, alpha=.25, zorder=3)
-    # 背後空気層
+            h = half*_taper_fraction(taper_length, cut_length, (x0 + x1)/2000)
+            for side in (centre-h, centre+h):
+                profile([side, side], [-x0, -x1], color="#7095b4", lw=.5, alpha=.65, zorder=3)
+            profile([centre-half, centre+half], [-x1, -x1],
+                    color="#7095b4", lw=.3, alpha=.25, zorder=3)
     if A:
-        ax.add_patch(Rectangle((T + B, bottom), A, W*ridges, facecolor="white", edgecolor="#888",
-                               lw=.8, ls=":", zorder=1))
-        ax.text(T + B + A/2, 0, "空気層", ha="center", va="center", fontsize=9, color="#555",
-                rotation=90 if A < .12*span else 0)
-    # 剛壁（ハッチング）
-    ax.add_patch(Rectangle((depth, bottom - .1*W), wall, W*(ridges + .2), facecolor="white",
-                           edgecolor="black", hatch="////", lw=1, zorder=2))
-    ax.text(depth + wall/2, top + .1*W + .01*span, "剛壁", ha="center", va="bottom", fontsize=9)
-    # 隣の楔との境（計算では剛壁とみなす面）と中心線
-    for y in (a, -a):
-        ax.plot([front - .05*span, depth], [y, y], color="#aaa", lw=.6, ls=(0, (4, 3)),
-                zorder=0)
-    ax.plot([front - .05*span, depth], [0, 0], color="#aaa", lw=.6, ls="-.", zorder=0)
-
-    shorts = [0]
-
-    def hdim(x0, x1, y, label):
-        """横向きの寸法線。短い寸法の文字は上下に互い違いにずらして重ならないようにする。"""
-        ax.annotate("", (x0, y), (x1, y), arrowprops=dict(arrowstyle="<->", lw=.9,
-                                                          shrinkA=0, shrinkB=0))
-        short = abs(x1 - x0) < .18*span
-        lift = .012
-        if short:
-            lift = .012 + .03*(shorts[0] % 2)
-            shorts[0] += 1
-        ax.text((x0 + x1)/2, y + lift*span, label,
-                ha="center", va="bottom", fontsize=9 if not short else 8)
-
-    def vdim(y0, y1, x, label, side="right"):
-        ax.annotate("", (x, y0), (x, y1), arrowprops=dict(arrowstyle="<->", lw=.9,
-                                                          shrinkA=0, shrinkB=0))
-        dx = .012*span if side == "right" else -.012*span
-        ax.text(x + dx, (y0 + y1)/2, label, ha="left" if side == "right" else "right",
-                va="center", fontsize=9)
-
-    # 奥行き方向の寸法（上側に段を分ける）
-    y1, y2, y3 = top + off, top + 2*off, top + 3*off
-    pieces = [(-C, 0, f"切り落とし {C:.0f}")] if C else []
-    pieces += [(0, T, f"テーパ {T:.0f}")] if T else []
-    pieces += [(T, T + B, f"ベース {B:.0f}")] if B else []
-    pieces += [(T + B, depth, f"空気層 {A:.0f}")] if A else []
-    for x0, x1, label in pieces:
-        hdim(x0, x1, y1, label)
-    for x in sorted({p for x0, x1, _ in pieces for p in (x0, x1)}):
-        base = centres[0] + (0 if x < 0 else tip if x == 0 else a)
-        ax.plot([x, x], [base, (y3 if (C and x in (-C, T)) else y2) + .01*span],
-                color="#888", lw=.4, zorder=0)
-    hdim(0, depth, y2, f"奥行き（{'カット面' if C else '先端'}〜剛壁） {depth:.0f}")
-    if C:
-        hdim(-C, T, y3, f"切断前のテーパ {C + T:.0f}")
-    # 幅方向
-    xw = depth + wall + .03*span
-    if ridges > 1:
-        vdim(-a, a, xw, f"W {W:g}")
-        vdim(bottom, top, xw + .15*span, f"ブロック幅\n{W*ridges:g}")
+        ax.add_patch(Rectangle((left, wall_y), pitch*scale, A*scale, fc="white",
+                               ec="#888", lw=.65, ls=":", gid="wedge_outline"))
+    ax.add_patch(Rectangle((left, wall_y-5), pitch*scale, 5, fc="white", ec="#333",
+                           hatch="////", lw=.65, gid="wedge_outline", zorder=2))
+    if T or B:
+        material_y = -T-B/2 if B*scale >= fontsize+2 else -.76*T
+        label(x_at(centre), y_at(material_y), "吸音材", color=ink, ha="center", va="center",
+              bbox=dict(fc="#e5cca1", ec="none", pad=.6), zorder=5)
+        width_labels.append((x_at(centre)-1.6*fontsize, x_at(centre)+1.6*fontsize,
+                             y_at(material_y)-.6*fontsize, y_at(material_y)+.6*fontsize))
+    label(right+5, wall_y-2.5, "剛壁", va="center")
+    phase_y = y_at(R)
+    stroke([left, right+6], [phase_y]*2, color=red, lw=.65, ls="-.", zorder=4)
+    if phase_vertical:
+        label(right+8, phase_y-2, phase, color=red, rotation=-90, rotation_mode="anchor",
+              ha="left", va="bottom")
     else:
-        vdim(-a, a, xw, f"ブロック幅\nW {W:g}")
+        label(right+8, phase_y-2, phase, color=red, va="top")
+    label(right+right_margin-3, y_at(low)-10, unit, ha="right", va="top")
+
+    def width_dimension(start, end, y, source_y, value):
+        x0, x1 = x_at(start), x_at(end)
+        dimension([x0, x1], [y, y])
+        for x in (x0, x1):
+            width_extensions.append((x, source_y+2, y+2))
+            tick(x, y)
+        half_text = text_width(value)/2
+        centre_x = np.clip((x0+x1)/2, half_text+2, page_w-half_text-2)
+        label(centre_x, y+4, value, ha="center", va="bottom")
+        width_labels.append((centre_x-half_text-2, centre_x+half_text+2, y+3, y+7+fontsize))
+
+    level = y_at(high) + 8
     if C:
-        xc = -.012*span
-        ax.annotate("", (xc, -tip), (xc, tip), arrowprops=dict(arrowstyle="<->", lw=.9,
-                                                               shrinkA=0, shrinkB=0))
-        ax.annotate(f"カット面の幅 {2*tip:.0f}", (xc, -tip), (-C - .03*span, -.6*a),
-                    ha="right", va="center", fontsize=9,
-                    arrowprops=dict(arrowstyle="-", lw=.6, color="#555"))
-    # 入射と位相の基準面
-    ax.plot([-R, -R], [-a - .6*off, a + .3*off], color="#c0392b", lw=1.1, ls="-.", zorder=4)
-    ax.text(-R, -a - .7*off, "位相の基準面" + (f"\n（{'カット面' if C else '先端'}から {R:.0f} 手前）"
-            if R else ""), ha="center", va="top", fontsize=8, color="#c0392b")
-    xa = front - .08*span
-    ax.annotate("", (xa, 0), (xa - .14*span, 0),
-                arrowprops=dict(arrowstyle="-|>", lw=1.8, color="#c0392b"))
-    ax.text(xa - .07*span, .03*span, "入射\n（平面波）", ha="center", va="bottom",
-            fontsize=9, color="#c0392b")
+        width_dimension(centre-tip, centre+tip, y_at(0)+5, y_at(0),
+                        f"カット面の幅 {2*tip:.4g}")
+        level = max(level, y_at(0)+5+row)
+    if ridges == 1:
+        width_dimension(0, W, level, y_at(-T), f"ブロック幅 W {W:.6g}")
+    else:
+        width_dimension(0, W, level, y_at(-T), f"W {W:.6g}")
+        width_dimension(0, pitch, level+row, y_at(-T), f"ブロック幅 {pitch:.6g}")
+        level += row
+    # 下段の寸法値をまたぐ補助線は、文字の箇所だけ切る。
+    for x, start, end in width_extensions:
+        for left_text, right_text, lo, hi in sorted(width_labels, key=lambda bounds: bounds[2]):
+            if left_text <= x <= right_text and start < hi and lo < end:
+                if start < lo:
+                    dimension([x, x], [start, lo], extension=True)
+                start = hi
+        if start < end:
+            dimension([x, x], [start, end], extension=True)
+    # 矢印と注記は幅寸法の上に置く。
+    incident_x = x_at(centre)
+    ax.annotate("", (incident_x, level+row-2), (incident_x, level+row+12),
+                arrowprops=dict(arrowstyle="-|>", color=red, lw=.95, shrinkA=0, shrinkB=0))
+    label(incident_x+5, level+row+6, "入射", color=red, va="center")
+
+    # 左の寸法線を直列につなぐ。短い区間だけ隣の列へ短く引き出す。
+    chain_x, total_x = left-9, left-4*fontsize
+    intervals = [(T+B, depth, "空気層", A), (T, T+B, "ベース", B), (0, T, "テーパ", T),
+                 (-C, 0, "切り落とし", C)]
+    short_top = 0
+    for start, end, name, value in intervals:
+        if not value:
+            continue
+        lo, hi = y_at(-end), y_at(-start)
+        mid = (lo+hi)/2
+        dimension([chain_x]*2, [lo, hi])
+        for y in (lo, hi):
+            dimension([chain_x-2, left-2], [y]*2, extension=True)
+            tick(chain_x, y)
+        number = f"{value:.6g}"
+        caption = f"{name} {number}"
+        if hi-lo >= text_width(caption)+4:
+            label(chain_x-5, mid, caption, rotation=90, rotation_mode="anchor", ha="center", va="bottom")
+        elif hi-lo >= text_width(number)+4:
+            label(chain_x-5, mid, number, rotation=90, rotation_mode="anchor", ha="center", va="bottom")
+        else:
+            # 短い区間は数値を横書きにし、隣接するときだけ引き出しを傾ける。
+            position = max(mid, short_top+fontsize+2)
+            dimension([chain_x-2, chain_x-5], [mid, position])
+            label(chain_x-7, position, number, ha="right", va="center")
+            short_top = position
+    dimension([total_x]*2, [wall_y, y_at(0)])
+    for y in (wall_y, y_at(0)):
+        dimension([total_x-2, total_x+1], [y]*2, extension=True)
+        tick(total_x, y)
+    label(total_x-3, (wall_y+y_at(0))/2, f"全奥行き {depth:.6g}", rotation=90, rotation_mode="anchor",
+          ha="center", va="bottom")
 
     if show_notes:
         notes = shape_notes(taper_length, flow_resistance=flow_resistance, ry_ratio=ry_ratio,
                             modes=modes, segments=segments, thermal=thermal,
                             relaxation_frequency=relaxation_frequency, temperature=temperature)
-        ax.text(.99, .01, "\n".join(notes), transform=ax.transAxes, fontsize=9,
-                va="bottom", ha="right", multialignment="left",
-                bbox=dict(facecolor="white", edgecolor="#bbb"))
-    ax.set_title(title or "吸音楔の形状（入力の確認用・側面図）", fontsize=12,
-                 fontfamily=rcParams["font.family"])
-    ax.set_aspect("equal")
-    ax.set_xlim(xa - .2*span, xw + (.32 if ridges > 1 else .16)*span)
-    ax.set_ylim(bottom - 3*off, top + (3.6 if C else 2.6)*off)
+        label(page_w/2, 2, "　／　".join(notes), ha="center", va="bottom", wrap=True)
+    ax.set_title(title or "吸音楔の形状（断面図）", fontsize=10)
+    ax.set(xlim=(0, page_w), ylim=(0, page_h))
     ax.axis("off")
     return ax
 

@@ -158,9 +158,11 @@ def _section(ax, geometry, *, plan, compact):
     ax.axis("off")
 
 
-def draw_room(fig, geometry, *, box=(0, 0, 1, 1), compact=False):
-    _section(fig.add_axes(_box(box, .04, .57, .92, .38)), geometry, plan=True, compact=compact)
-    _section(fig.add_axes(_box(box, .04, .15, .92, .38)), geometry, plan=False, compact=compact)
+def draw_room(fig, geometry, *, box=(0, 0, 1, 1), compact=False, side_by_side=False):
+    panels = ((.015, .26, .47, .66), (.515, .26, .47, .66)) if side_by_side else (
+        (.04, .57, .92, .38), (.04, .15, .92, .38))
+    for panel, plan in zip(panels, (True, False)):
+        _section(fig.add_axes(_box(box, *panel)), geometry, plan=plan, compact=compact)
     _legend(fig, box, geometry, compact)
 
 
@@ -255,25 +257,65 @@ def draw_perspective(fig, geometry):
     _legend(fig, (0, 0, 1, 1), geometry, False)
 
 
-def draw_deviation(ax, result, index, *, compact=False, line_width=.95):
-    import matplotlib as mpl
+BANDS_PER_PAGE = 8
+DEVIATION_COLOR = "#bd2c2c"
+UPPER_COLOR = "#225fa3"
+LOWER_COLOR = "#9b3737"
 
-    trace = result.geometry.traces[index]
-    frequencies = result.frequencies
-    if len(frequencies) <= 7:
-        colors = COLORS[:len(frequencies)]
-    else:
-        colors = mpl.colormaps["turbo"](np.linspace(.06, .92, len(frequencies)))
-    for frequency, values, color in zip(frequencies, result.deviations[index].T, colors):
-        ax.plot(trace.distances, values, color=color, lw=line_width, label=f"{frequency:g}")
-    for value in sorted(set(result.tolerance)):
-        ax.axhline(value, color="#59636e", ls="--", lw=.65, label=f"許容 ±{value:g}")
-        ax.axhline(-value, color="#59636e", ls="--", lw=.65)
+
+def draw_deviation_grid(fig, result, trace_index, columns, *, rows, compact=False, line_width=.95):
+    """測線の偏差を帯域ごとに描く。距離軸の範囲は測定範囲に揃える。"""
+    from matplotlib.ticker import FuncFormatter, MultipleLocator, StrMethodFormatter
+
+    trace = result.geometry.traces[trace_index]
+    end = float(result.settings.measurement_range)
     boundary = float(result.settings.evaluation_range)
-    ax.axvline(boundary, color="#455A64", ls="-.", lw=.9, label="成立範囲の境")
-    ax.set(title=trace.name, xlabel="音源からの距離 [m]", ylabel="偏差 ΔL [dB]")
-    ax.set_xlim(0, max(trace.distances[-1], boundary)*1.025)
-    ax.grid(alpha=.22)
-    ax.legend(loc="upper left", bbox_to_anchor=(1.015, 1.02), ncols=2, title="帯域 [Hz]",
-              fontsize=5.4 if compact else 7, title_fontsize=6 if compact else 8,
-              frameon=False, columnspacing=.6, handlelength=1.3)
+    top = .828 if compact else .965
+    bottom = .155 if compact else .12 / max(1, rows/3)
+    step = (top - bottom) / rows
+    height = fig.get_figheight()
+    if not compact:
+        # Qt 反映前も、スクロール領域に確保した行高を使う。
+        height = max(height, (145*rows+30)/96)
+    gap = 29 / (72 * height)
+    font = 7 if compact else 8
+    per_column = min(rows, (len(columns)+1)//2)
+    for i, column in enumerate(columns):
+        col, row = divmod(i, per_column)
+        y = top - (row + 1)*step
+        ax = fig.add_axes((.115 + .45*col, y + .55*gap, .375, step - gap))
+        delta = result.deviations[trace_index][:, column]
+        limit = max(3., np.ceil(np.max(np.abs(delta))))
+        ax.plot(trace.distances, delta,
+                color=DEVIATION_COLOR, ls="--", lw=line_width, zorder=3)
+        tolerance = result.tolerance[column]
+        ax.plot([0, boundary], [tolerance]*2, color=UPPER_COLOR, lw=.85)
+        ax.plot([0, boundary], [-tolerance]*2, color=LOWER_COLOR, lw=.85)
+        ax.axhline(0, color="#828282", lw=.55)
+        ax.set(xlim=(0, end), ylim=(-limit, limit))
+        ax.set_title(f"{result.frequencies[column]:g} Hz", fontsize=font + 1, pad=3)
+        ax.xaxis.set_major_locator(MultipleLocator(.5 if end <= 5 else 1))
+        ax.xaxis.set_major_formatter(StrMethodFormatter("{x:g}"))
+        tick_step = 1 if limit <= 4 else 2
+        ax.yaxis.set_major_locator(MultipleLocator(tick_step))
+        # 偏差が大きい場合も目盛り線の刻みは保ち、数字だけ間引く。
+        height_pt = (step - gap) * 72 * height
+        label_stride = tick_step * max(1, int(np.ceil(2*limit/tick_step * font / height_pt)))
+        ax.yaxis.set_major_formatter(FuncFormatter(
+            lambda value, _, stride=label_stride: f"{value:g}" if round(value) % stride == 0 else ""))
+        ax.tick_params(labelsize=font, length=2, pad=1.5)
+        ax.grid(color="#d3d6d8", lw=.45)
+        ax.set_axisbelow(True)
+    fig.text(.037, (bottom + top)/2, "逆二乗則からの偏差 [dB]", rotation=90,
+             ha="center", va="center", fontsize=font+1)
+    fig.text(.525, bottom - (.022 if compact else .015), "音源からの距離 [m]",
+             ha="center", va="center", fontsize=font+1)
+
+
+def deviation_legend(fig, *, y, fontsize):
+    handles = [Line2D([], [], color=color, ls=style, label=label)
+               for color, style, label in ((DEVIATION_COLOR, "--", "逆二乗則からの偏差"),
+                                           (UPPER_COLOR, "-", "許容上限"),
+                                           (LOWER_COLOR, "-", "許容下限"))]
+    fig.legend(handles=handles, loc="center", bbox_to_anchor=(.525, y), ncols=3,
+               frameon=False, fontsize=fontsize)

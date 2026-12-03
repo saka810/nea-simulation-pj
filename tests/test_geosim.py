@@ -8270,6 +8270,37 @@ def test_wedge_absorber():
           any("熱緩和 f_T = 747 Hz" in n for n in notes)
           and not any("流れ抵抗 4000" in t.get_text() for t in bare.texts))
 
+    from itertools import combinations
+    from matplotlib.transforms import Bbox
+
+    shapes = [(.2, .1, 0, .2, 0, 1), (.4, .1, .05, .2, .05, 3),
+              (.2, .1, 0, .6, 0, 1), (0, .1, 0, .2, 0, 1), (.6, .1, 0, .1, 0, 6)]
+    for size, box, font in (((210/25.4, 297/25.4), (.08, .094, .84, .247), 8),
+                            ((225/96, 340/96), (.02, .03, .96, .94), 9)):
+        for taper, base, air, width, cut, ridges in shapes:
+            figure = Figure(figsize=size, dpi=96)
+            canvas = FigureCanvasAgg(figure)
+            axis = figure.add_axes(box)
+            wedge.draw_wedge_shape(axis, taper, base, air, width, cut, ridges=ridges,
+                                   show_notes=False, fontsize=font)
+            axis.set_title("")
+            canvas.draw()
+            renderer = canvas.get_renderer()
+            labels = [(t.get_text(), t.get_window_extent(renderer)) for t in axis.texts if t.get_text()]
+            lines = [line.get_path().transformed(line.get_transform())
+                     for line in axis.lines if line.get_gid() == "wedge_dimension"]
+            collisions = [(x, y) for (x, a), (y, b) in combinations(labels, 2) if Bbox.intersection(a, b)]
+            collisions.extend((name, "寸法線") for name, bounds in labels
+                              if any(line.intersects_bbox(bounds.padded(.4), filled=False) for line in lines))
+            outlines = [patch.get_path().transformed(patch.get_transform())
+                        for patch in axis.patches if patch.get_gid() == "wedge_outline"]
+            collisions.extend((name, "輪郭") for name, bounds in labels if name != "吸音材"
+                              and any(path.intersects_bbox(bounds, filled=False) for path in outlines))
+            overflow = [name for name, bounds in labels if not (
+                axis.bbox.contains(bounds.x0, bounds.y0) and axis.bbox.contains(bounds.x1, bounds.y1))]
+            check(f"形状図：表示範囲の重なりと切れなし（{size[0]:g} in、T{taper*1000:g}、{ridges} 山）",
+                  not collisions and not overflow, f"{collisions}／{overflow}")
+
     from dataclasses import asdict, replace
     import json
     from openpyxl import load_workbook
@@ -8348,6 +8379,7 @@ def test_wedge_absorber():
         wp.save_project(project_path, project)
         payload = json.loads(project_path.read_text(encoding="utf-8"))
         payload["将来の鍵"] = True
+        del payload["doc"]["inverse_square"]
         payload["conditions"][0]["追加の鍵"] = True
         project_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         check("楔プロジェクト：版番号付き JSON の往復と未知の鍵の読み飛ばし",
@@ -8357,7 +8389,7 @@ def test_wedge_absorber():
         project_path.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
         imported = wp.load_project(project_path)
         check("楔プロジェクト：旧画面の単一条件 JSON を読み込む",
-              imported.frequency == project.frequency
+              imported.frequency == project.frequency and imported.doc.inverse_square
               and imported.conditions == [replace(first, name="旧版の条件")])
         report_path = folder / "楔帳票"
         files = wr.save_report(report_path, project, results, pages, pdf=True, png=True)
@@ -8379,7 +8411,8 @@ def test_wedge_absorber():
             check("楔帳票：CSV は横に周波数、全条件の指標を行に出す",
                   header == "条件／指標,125,160" and len(stream.readlines()) == 4)
 
-    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtCore import QEventLoop, QPoint, QPointF, Qt, QTimer
+    from PySide6.QtGui import QWheelEvent
     from PySide6.QtWidgets import QApplication
     import wedge_gui as gui
 
@@ -8408,7 +8441,7 @@ def test_wedge_absorber():
                   and window.result_table.columnCount() == 4
                   and window.calculation_status.text().startswith("2 条件"),
                   window.calculation_status.text())
-            window.rail.set_current(2)
+            window.rail.set_current(window.output_index)
             window.preview.canvas.draw()
             window._step_preview(2)
             window.preview.canvas.draw()
@@ -8423,8 +8456,48 @@ def test_wedge_absorber():
                 with patch.object(gui.QMessageBox, "warning") as warning, patch.object(gui.dd, "remember"):
                     window.export_button.click()
                 check("楔画面：出力ボタンで 4 形式を一括保存",
-                      not warning.called and len(list(Path(folder).glob("*"))) == 6
-                      and "6 ファイル" in window.output_status.text())
+                      not warning.called and len(list(Path(folder).glob("*"))) == 8
+                      and "8 ファイル" in window.output_status.text())
+            window.preview.fit("width")
+            fitted = window.preview.canvas.width()
+            window.preview.zoom_in.click()
+            app.processEvents()
+            check("楔画面：幅に合わせたプレビューを拡大し、スクロールできる",
+                  window.preview.canvas.width() > fitted and window.preview.zoom_label.text().endswith("%")
+                  and window.preview.scroll.horizontalScrollBar().maximum() > 0)
+            canvas = window.preview.canvas
+            point = QPoint(50, 50)
+            wheel = QWheelEvent(QPointF(point), QPointF(canvas.mapToGlobal(point)), QPoint(), QPoint(0, 120),
+                                Qt.MouseButton.NoButton, Qt.KeyboardModifier.ControlModifier,
+                                Qt.ScrollPhase.NoScrollPhase, False)
+            width_before_wheel = canvas.width()
+            app.sendEvent(canvas, wheel)
+            check("楔画面：Ctrl＋ホイールでプレビューを拡大できる", canvas.width() > width_before_wheel)
+            window.preview.fit_page.click()
+            app.processEvents()
+            check("楔画面：ページ全体で横と縦が表示枠に収まる",
+                  window.preview.scroll.horizontalScrollBar().maximum() == 0
+                  and window.preview.scroll.verticalScrollBar().maximum() == 0)
+            with tempfile.TemporaryDirectory() as folder:
+                window.doc_inputs["output_dir"].setText(folder)
+                for key in ("detail", "inverse_square", "pdf", "png"):
+                    window.doc_inputs[key].setChecked(False)
+                with patch.object(gui.QMessageBox, "warning") as warning, patch.object(gui.dd, "remember"):
+                    window.export_button.click()
+                files = {p.name for p in Path(folder).iterdir()}
+                book = load_workbook(Path(folder) / f"{window.project.doc.basename}_条件比較.xlsx")
+                try:
+                    check("楔画面：比較だけを選ぶと Excel・CSV は比較ページと選択した指標だけを出力",
+                          not warning.called and files == {f"{window.project.doc.basename}_条件比較.{ext}"
+                                                           for ext in ("xlsx", "csv")}
+                          and book.sheetnames == ["条件比較"] and book.active.max_row == 3
+                          and isinstance(book.active["E2"].value, float))
+                finally:
+                    book.close()
+            window.doc_inputs["comparison"].setChecked(False)
+            check("楔画面：出力する結果の選択が空なら理由を表示して停止",
+                  not window.export_button.isEnabled() and "出力する結果を選んで" in window.output_status.text())
+            window.doc_inputs["detail"].setChecked(True)
             window.frequency_inputs["f_max"].setText("200")
             window.redraw_preview()
             check("楔画面：入力変更後は古い結果と表示し、プレビューと出力を停止",
@@ -8687,7 +8760,7 @@ def test_wedge_room():
         window.show()
         panel = window.room_page
         try:
-            window.rail.set_current(3)
+            window.rail.set_current(window.room_index)
             panel.kind_inputs[wp.ANECHOIC].click()
             check("無響室に切り替えると室の中心と全 7 測線を初期選択",
                   project.room.source_mode == wp.ROOM_CENTER and project.room.traces == list(range(7)))
@@ -8700,10 +8773,13 @@ def test_wedge_room():
             app.processEvents()
             check("逆二乗の QThread 計算後に測線リストと横並びの帯域表を表示",
                   panel.current_result is not None and panel.result_trace.count() == 4
-                  and panel.table.columnCount() == 8)
+                  and panel.table.columnCount() == 5)
             expected = ["0.1〜0.3", "3", "指定範囲に未到達"]
-            check("画面の最大偏差表は真上の実評価範囲・点数・未到達を表示",
-                  [panel.table.item(3, col).text() for col in (1, 2, 3)] == expected)
+            check("画面の最大偏差表は方向と帯域だけを表示し、未到達は下に表示",
+                  panel.table.horizontalHeaderItem(1).text() == "63Hz"
+                  and panel.table.horizontalHeaderItem(4).text() == "125Hz"
+                  and "未到達の測線" in panel.note.text() and "真上" in panel.note.text()
+                  and panel.table.horizontalScrollBar().maximum() == 0)
             current = panel.current_result
             flat.reference_plane = "100"
             check("位相の基準面だけを変えても割り当て済みの平板を含む逆二乗の結果は最新",
@@ -8713,15 +8789,61 @@ def test_wedge_room():
             FigureCanvasAgg(figure).draw()
             check("テーパ長 0 の平板を割り当てた室のパースを描画",
                   current.geometry.faces[0].args["taper_length"] == 0 and len(figure.axes) > 0)
-            window.rail.set_current(2)
-            check("逆二乗だけで A4 縦の条件・室図と、測線別 2 ページをプレビュー",
-                  [page.kind for page in window.pages] == ["room", "room_graph", "room_graph"]
-                  and all(page.size_mm == (210, 297) for page in window.pages))
+            window.rail.set_current(window.output_index)
+            check("逆二乗だけで A4 縦の条件・室図と、方向別 A4 横 4 ページをプレビュー",
+                  [page.kind for page in window.pages] == ["room"] + ["room_graph"]*4
+                  and [page.size_mm for page in window.pages] == [(210, 297)] + [(297, 210)]*4)
             figure = window.preview.canvas.figure
             tables = [table for ax in figure.axes for table in ax.tables]
-            check("平板を含む平面・断面入りの帳票先頭ページに真上の評価情報を描画",
-                  len(figure.axes) >= 4 and
-                  [tables[-1][5, col].get_text().get_text() for col in (1, 2, 3)] == expected)
+            check("平面・断面入りの帳票に最大偏差と指定範囲への未到達を表示",
+                  len(figure.axes) >= 4 and len(tables[-1].get_celld()) == 6 * 5
+                  and any("未到達の測線" in t.get_text() for t in figure.texts))
+            window._step_preview(1)
+            graphs = window.preview.canvas.figure.axes
+            check("逆二乗の帯域別グラフは距離軸を揃え、赤破線と成立範囲までの許容線を表示",
+                  len(graphs) == len(current.frequencies)
+                  and all(ax.get_xlim() == (0., 3.) and np.allclose(np.diff(ax.get_xticks()), .5)
+                          and ax.lines[0].get_linestyle() == "--"
+                          and list(ax.lines[1].get_xdata()) == [0, 2] for ax in graphs))
+            from wedge_room_draw import draw_deviation_grid
+
+            deltas = [values.copy() for values in current.deviations]
+            deltas[0][:, :2] = 0
+            deltas[0][-1, 1] = -11.1
+            different = replace(current, deviations=deltas,
+                                settings=replace(current.settings, measurement_range="6"))
+            for compact, size in ((True, (297/25.4, 210/25.4)), (False, (4, 6.5))):
+                figure = Figure(figsize=size, dpi=96)
+                canvas = FigureCanvasAgg(figure)
+                draw_deviation_grid(figure, different, 0, range(4), rows=4 if compact else 2, compact=compact)
+                canvas.draw()
+                first, second = figure.axes[:2]
+                check(f"逆二乗の帯域別の軸範囲・刻み・段間隔（帳票={compact}）",
+                      first.get_ylim() == (-3, 3) and second.get_ylim() == (-12, 12)
+                      and first.get_xlim() == (0, 6) and np.allclose(np.diff(first.get_xticks()), 1)
+                      and np.allclose(np.diff(first.get_yticks()), 1)
+                      and np.allclose(np.diff(second.get_yticks()), 2)
+                      and all(lower.title.get_window_extent().y1 < upper.xaxis.get_tightbbox(canvas.get_renderer()).y0
+                              for upper, lower in zip(figure.axes[::2], figure.axes[1::2])))
+            extended = replace(current, frequencies=np.arange(100., 117.),
+                               deviations=[np.resize(values.T, (17, len(values))).T
+                                           for values in current.deviations],
+                               tolerance=np.resize(current.tolerance, 17))
+            graph_pages = gui.room_report.room_pages(extended)
+            check("逆二乗の 17 帯域を方向ごとに 8・8・1 帯域の 3 ページに分割",
+                  len(graph_pages) == 13
+                  and [page.keys for page in graph_pages[1:5]] == [(0, 0), (0, 8), (0, 16), (1, 0)])
+            last_figure = Figure()
+            gui.report.draw_page(last_figure, project, None, graph_pages, 3, extended)
+            FigureCanvasAgg(last_figure).draw()
+            check("逆二乗の端数ページは最後の帯域だけをその偏差で決めた軸範囲で描画",
+                  len(last_figure.axes) == 1 and last_figure.axes[0].get_title() == "116 Hz"
+                  and last_figure.axes[0].get_ylim()[1] == max(3, np.ceil(np.max(np.abs(extended.deviations[0][:, -1])))))
+            window.doc_inputs["inverse_square"].setChecked(False)
+            window.redraw_preview()
+            check("逆二乗のチェックを外すと、計算済みでもプレビューと出力の対象から外れる",
+                  not window.pages and not window.export_button.isEnabled())
+            window.doc_inputs["inverse_square"].setChecked(True)
             with TemporaryDirectory() as folder:
                 window.doc_inputs["output_dir"].setText(folder)
                 for key, _ in gui.FORMATS:
@@ -8729,7 +8851,7 @@ def test_wedge_room():
                 with patch.object(gui.QMessageBox, "warning") as warning:
                     window.export_button.click()
                 files = list(Path(folder).iterdir())
-                check("逆二乗の PDF・PNG 3 枚・Excel・CSV を出力", not warning.called and len(files) == 6)
+                check("逆二乗の PDF・PNG 5 枚・Excel・CSV を出力", not warning.called and len(files) == 8)
                 book = load_workbook(next(Path(folder).glob("*_逆二乗.xlsx")), read_only=True)
                 try:
                     check("逆二乗 Excel の 3 シートと数値セル、CSV の周波数列",
@@ -8749,7 +8871,7 @@ def test_wedge_room():
                 finally:
                     book.close()
                 name = project.doc.basename
-                stale = [Path(folder) / f"{name}_{page:02d}.png" for page in (4, 5)]
+                stale = [Path(folder) / f"{name}_{page:02d}.png" for page in (6, 7)]
                 unrelated = Path(folder) / f"{name}_別の帳票_05.png"
                 for path in [*stale, unrelated]:
                     path.write_bytes(b"old")

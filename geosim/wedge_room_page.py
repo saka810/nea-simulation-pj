@@ -1,11 +1,11 @@
-"""吸音楔計算の第 4 手順。入力、室図、測線別の結果を表示する。"""
+"""吸音楔計算の第 3 手順。入力、室図、測線別の結果を表示する。"""
 
 from copy import deepcopy
 
 from matplotlib import rc_context
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PySide6.QtCore import QSignalBlocker, Qt, QThread, QTimer, Slot
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QThread, QTimer, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
@@ -17,8 +17,7 @@ import wedge_help as help_text
 import wedge_project as model
 import wedge_report as report
 import wedge_room as room
-from wedge_room_draw import COLORS, draw_deviation, draw_perspective, draw_room
-from wedge_room_report import EVALUATION_HEADERS
+from wedge_room_draw import COLORS, draw_deviation_grid, draw_perspective, draw_room
 import wedge_theme as theme
 
 
@@ -78,19 +77,31 @@ class RoomPage(QWidget):
         self.figure = Figure(facecolor=theme.SURF)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.setMinimumHeight(350)
-        visual.addWidget(self.canvas, 1)
+        self.plot_scroll = QScrollArea()
+        self.plot_scroll.setWidgetResizable(True)
+        self.plot_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.plot_scroll.setWidget(self.canvas)
+        visual.addWidget(self.plot_scroll, 1)
         self.table = QTableWidget()
+        table_font = self.table.font()
+        table_font.setPointSize(8)
+        self.table.setFont(table_font)
+        self.table.horizontalHeader().setFont(table_font)
         self.table.setMinimumHeight(128)
         self.table.setMaximumHeight(182)
         self.table.verticalHeader().hide()
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._table_layout = None
+        self.table.viewport().installEventFilter(self)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         visual.addWidget(self.table)
         self.note = theme.dim_label(QLabel())
         self.note.setWordWrap(True)
         visual.addWidget(self.note)
         split.addWidget(right)
-        split.setSizes([600, 600])
+        split.setSizes([370, 1050])
         split.setStretchFactor(1, 1)
 
         self.bar = theme.ActionBar()
@@ -288,7 +299,7 @@ class RoomPage(QWidget):
         if self.guide.key:
             self.window._show_guide(self.guide.key)
         self.update_state()
-        if self.window.tabs.currentIndex() == 3:
+        if self.window.tabs.currentIndex() == self.window.room_index:
             self.timer.start()
 
     def update_state(self):
@@ -301,7 +312,7 @@ class RoomPage(QWidget):
                             "計算が完了しました。出力は「体裁・出力」で行えます。" if fresh else
                             "室、楔、音源と測線を設定して計算してください。")
         theme.set_tone(self.status, "error" if self.error else "warn" if stale else None)
-        self.window.rail.set_state(3, "計算中" if running else "計算済み" if fresh else "古い結果" if stale
+        self.window.rail.set_state(self.window.room_index, "計算中" if running else "計算済み" if fresh else "古い結果" if stale
                                    else self.settings.room_kind, done=fresh, warn=stale)
 
     def set_view(self, view, *, redraw=True):
@@ -315,6 +326,8 @@ class RoomPage(QWidget):
         self.figure.clear()
         showing_result = self.view == 2
         result = self.current_result
+        rows = (len(result.frequencies)+1)//2 if showing_result and result is not None else 0
+        self.canvas.setMinimumHeight(max(350, 145*rows + 30))
         self.result_trace.setVisible(showing_result and result is not None)
         self.table.setVisible(showing_result and result is not None)
         self.note.setText(" ".join(room.NOTES[:2]))
@@ -326,16 +339,25 @@ class RoomPage(QWidget):
                 if showing_result:
                     if result:
                         index = max(0, self.result_trace.currentIndex())
-                        ax = self.figure.add_axes((.13, .15, .57, .77))
-                        draw_deviation(ax, result, index)
+                        draw_deviation_grid(self.figure, result, index, range(len(result.frequencies)), rows=rows)
+                        self.plot_scroll.verticalScrollBar().setValue(0)
                     else:
                         self.figure.text(.5, .5, "逆二乗を計算してください", ha="center")
                 elif self.view == 1:
                     draw_perspective(self.figure, geometry)
                 else:
                     draw_room(self.figure, geometry)
-            evaluation = "表の着色は許容偏差の超過を示します（参考）。" if showing_result and result else ""
-            self.note.setText("\n".join(filter(None, (warnings, evaluation, *room.NOTES[:2]))))
+            if showing_result and result:
+                boundary = float(result.settings.evaluation_range)
+                short = [f"{trace.name}（{trace.distances[trace.evaluate][-1]:g} m）"
+                         for trace in result.geometry.traces if trace.evaluation_summary(boundary)[2]]
+                self.note.setText("\n".join(filter(None, (
+                    "赤破線：偏差　青線：許容上限　赤線：許容下限",
+                    result.geometry.traces[index].warning,
+                    "表の着色は許容偏差の超過を示します（参考）。",
+                    f"指定の成立範囲 {boundary:g} m に未到達の測線　" + "、".join(short) if short else ""))))
+            else:
+                self.note.setText("\n".join(filter(None, (warnings, *room.NOTES[:2]))))
         except ValueError as error:
             self.dimensions.setText(str(error))
             self.figure.text(.5, .5, "室の入力を確認してください", ha="center")
@@ -384,27 +406,60 @@ class RoomPage(QWidget):
                 self.set_view(2, redraw=False)
         self.update_state()
         self.window._update_state()
-        if self.window.tabs.currentIndex() == 2:
+        if self.window.tabs.currentIndex() == self.window.output_index:
             self.window.redraw_preview()
-        elif self.window.tabs.currentIndex() == 3:
+        elif self.window.tabs.currentIndex() == self.window.room_index:
             self.redraw()
 
     def fill_table(self, result):
         with QSignalBlocker(self.result_trace):
             self.result_trace.clear()
             self.result_trace.addItems([t.name for t in result.geometry.traces])
-        self.table.setRowCount(len(result.geometry.traces))
-        headers = ["最大 |ΔL| [dB]", *EVALUATION_HEADERS]
-        self.table.setColumnCount(len(result.frequencies) + len(headers))
-        self.table.setHorizontalHeaderLabels([*headers, *(f"{f:g} Hz" for f in result.frequencies)])
-        for i, (trace, values) in enumerate(zip(result.geometry.traces, result.maximum)):
-            extent, count, status = trace.evaluation_summary(result.settings.evaluation_range)
-            for j, value in enumerate((trace.name, extent, str(count), status)):
-                self.table.setItem(i, j, QTableWidgetItem(value))
-            for j, (value, tolerance) in enumerate(zip(values, result.tolerance), len(headers)):
-                item = QTableWidgetItem(f"{value:.2f}")
-                item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                item.setToolTip(f"{'超過' if value > tolerance else '許容内'}（参考）／許容 ±{tolerance:g} dB")
-                if value > tolerance:
-                    item.setBackground(QColor("#f8ddd7"))
-                self.table.setItem(i, j, item)
+        self._layout_table(result)
+
+    def eventFilter(self, watched, event):
+        if watched is self.table.viewport() and event.type() == QEvent.Type.Resize:
+            result = self.current_result
+            if result is not None:
+                self._layout_table(result)
+        return super().eventFilter(watched, event)
+
+    def _layout_table(self, result):
+        # 狭い窓や帯域が多い条件では、後続の帯域を下の段に送る。
+        traces = result.geometry.traces
+        heading = "最大 |ΔL| [dB]"
+        headers = [f"{f:g}Hz" for f in result.frequencies]
+        metrics = self.table.fontMetrics()
+        name_width = max(map(metrics.horizontalAdvance, [heading, *(t.name for t in traces)])) + 10
+        band_width = max(map(metrics.horizontalAdvance, [*headers, *(f"{v:.2f}" for v in result.maximum.flat)])) + 4
+        count = max(1, min(len(headers), (self.table.viewport().width() - name_width)//band_width))
+        if self._table_layout == (id(result), count, name_width):
+            return
+        self._table_layout = (id(result), count, name_width)
+        self.table.clear()
+        self.table.setColumnCount(count + 1)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(0, name_width)
+        self.table.setHorizontalHeaderLabels([heading, *headers[:count]])
+        blocks = (len(headers) + count - 1)//count
+        self.table.setRowCount(blocks*(len(traces)+1)-1)
+        row = 0
+        for start in range(0, len(headers), count):
+            end = start + count
+            if start:
+                for j, value in enumerate([heading, *headers[start:end]]):
+                    item = QTableWidgetItem(value)
+                    item.setBackground(QColor("#eef1f3"))
+                    self.table.setItem(row, j, item)
+                row += 1
+            for trace, values in zip(traces, result.maximum):
+                self.table.setItem(row, 0, QTableWidgetItem(trace.name))
+                for j, (value, tolerance) in enumerate(zip(values[start:end], result.tolerance[start:end]), 1):
+                    item = QTableWidgetItem(f"{value:.2f}")
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    item.setToolTip(f"{'超過' if value > tolerance else '許容内'}（参考）／許容 ±{tolerance:g} dB")
+                    if value > tolerance:
+                        item.setBackground(QColor("#f8ddd7"))
+                    self.table.setItem(row, j, item)
+                row += 1

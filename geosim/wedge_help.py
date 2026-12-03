@@ -16,7 +16,7 @@ import wedge_project as model
 CONDITION_HELP = {
     "flow_resistance": (
         "流れ抵抗 [Pa·s/m²]",
-        "九大の半無響室の楔と同じ値",
+        "",
         "材料の「流れ抵抗率」（厚さ 1 m あたり。単位 Pa·s/m²）を入れる。"
         "厚さを掛けた「流れ抵抗」（単位 Pa·s/m）と取り違えない。\n"
         "結果への効きがいちばん大きい項目（±20% で |R| が 0.06〜0.07 変わる）。"
@@ -181,7 +181,7 @@ def standard_value(key):
 
 
 def standard_text(key):
-    """「標準：4000（九大の…）」の形。"""
+    """標準値に補足があれば括弧書きで添える。"""
     note = ALL_HELP[key][1]
     value = standard_value(key)
     return f"標準：{value}" + (f"（{note}）" if note else "")

@@ -8,8 +8,10 @@ import re
 
 import numpy as np
 from matplotlib import font_manager, rc_context
+from matplotlib.backends.backend_agg import RendererAgg
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
 from matplotlib.text import Text
 from matplotlib.ticker import FixedLocator, FormatStrFormatter, NullFormatter
 
@@ -34,7 +36,7 @@ class ReportPage:
 
     @property
     def size_mm(self):
-        return A4_COMPARISON if self.kind == "comparison" else A4_DETAIL
+        return A4_COMPARISON if self.kind in ("comparison", "room_graph") else A4_DETAIL
 
 
 def comparison_groups(project):
@@ -52,7 +54,7 @@ def report_pages(project, room_result=None, *, wedge=True):
     if wedge and project.doc.comparison:
         pages.extend(ReportPage("comparison", f"条件比較 {i}", tuple(keys))
                      for i, keys in enumerate(comparison_groups(project), 1) if keys)
-    return pages + room_report.room_pages(room_result)
+    return pages + (room_report.room_pages(room_result) if project.doc.inverse_square else [])
 
 
 def expand_variables(text, page, project, index, total):
@@ -128,7 +130,7 @@ def _page_text(fig, doc, expand):
             value = expand(getattr(doc, f"{part}_{field}"))
             if value:
                 fig.text(x, y, value, ha=align, va="center", fontsize=size,
-                         color="#E00000" if part == "footer" and field == "center" else "black")
+                         color="black")
 
 
 def _cutoff(result):
@@ -164,17 +166,21 @@ def _frequency_table(fig, box, pairs, metric, doc, cols, *, comparison):
     first = pairs[0][1]
     values = [[c.name] + [f"{r.rows[metric][i]:.{doc.decimals}f}" for i in cols] + [_cutoff(r)]
               for c, r in pairs]
-    names_width = .19 if comparison else .14
+    names_width = .22 if comparison else .23
     cutoff_width = .067 if comparison else .09
     width = (1 - names_width - cutoff_width) / len(cols)
     font = min(doc.font_size, (9 if comparison else 8.5) * 15 / max(15, len(cols)))
-    name_limit = int((30 if comparison else 17) * 8 / font)
-    for row in values:
-        if len(row[0]) > name_limit:
-            row[0] = row[0][:name_limit - 1] + "…"
-    _table(fig.add_axes(box),
-           ["条件"] + [_hz(first.frequencies[i]) for i in cols] + ["fc [Hz]"],
-           values, font, [names_width] + [width] * len(cols) + [cutoff_width])
+    table = _table(fig.add_axes(box),
+                   ["条件"] + [_hz(first.frequencies[i]) for i in cols] + ["fc [Hz]"],
+                   values, font, [names_width] + [width] * len(cols) + [cutoff_width])
+    renderer = RendererAgg(1, 1, fig.dpi)
+    available = box[2] * fig.bbox.width * names_width * .90
+    for row in range(1, len(values) + 1):
+        text = table[row, 0].get_text()
+        text.set_parse_math(False)
+        measured = text.get_window_extent(renderer).width
+        if measured > available:
+            text.set_fontsize(font * available / measured)
 
 
 def draw_result_plot(ax, pairs, metric, mode, *, detail=False, line_width=1., marker_size=5.,
@@ -261,10 +267,14 @@ def draw_detail_page(fig, project, condition, result, expand=None):
             fig.text(.065, .945, expand(recipient), fontsize=doc.font_size)
         if doc.project_name:
             fig.text(.935, .945, doc.project_name, ha="right", fontsize=doc.font_size)
-        fig.text(.5, .91, expand(doc.title), ha="center", fontsize=doc.title_font, weight="bold")
-        fig.text(.5, .88, condition.name, ha="center", fontsize=doc.font_size)
+        title = fig.text(.5, .91, expand(doc.title), ha="center", fontsize=doc.title_font, weight="bold")
+        if title.get_text().strip():
+            extent = title.get_window_extent(RendererAgg(1, 1, fig.dpi))
+            (x0, y), (x1, _) = fig.transFigure.inverted().transform(extent.get_points())
+            fig.add_artist(Line2D([x0, x1], [y-.002, y-.002], transform=fig.transFigure,
+                                  color="black", linewidth=.65))
         # 並びは上から 表-1 計算条件 → 表-2 結果 → 図-1 グラフ → 図-2 形状（12-03 ユーザー指示）。
-        fig.text(.08, .862, "表-1  計算条件", fontsize=doc.font_size)
+        fig.text(.5, .862, "表-1  計算条件", ha="center", fontsize=doc.font_size)
         table = fig.add_axes((.08, .735, .84, .117))
         table.axis("off")
         specs = table.table(cellText=_specifications(result.args, condition), cellLoc="left",
@@ -277,8 +287,8 @@ def draw_detail_page(fig, project, condition, result, expand=None):
         # 横の周波数列を保ち、広い帯域でも縦帳票では複数段に分けて掲載する。
         cols = _selected_columns(len(result.frequencies), 66)
         blocks = np.array_split(cols, (len(cols) + 21) // 22)
-        fig.text(.08, .712, f"表-2  計算結果　{project.frequency.frequency_mode}  |R|（周波数 [Hz]）",
-                 fontsize=doc.font_size)
+        fig.text(.5, .712, f"表-2  計算結果　{project.frequency.frequency_mode}  |R|（周波数 [Hz]）",
+                 ha="center", fontsize=doc.font_size)
         for i, columns in enumerate(blocks):
             _frequency_table(fig, (.08, .662 - .043 * i, .84, .038), [(condition, result)],
                              "|R|", doc, columns, comparison=False)
@@ -291,13 +301,9 @@ def draw_detail_page(fig, project, condition, result, expand=None):
                          detail=True, line_width=doc.line_width, marker_size=doc.marker_size,
                          fontsize=doc.font_size)
         fig.text(.5, .360, "図-1  音圧反射率グラフ", ha="center", fontsize=doc.font_size)
-        fig.text(.92, .340, f"流れ抵抗値は {result.args['flow_resistance']:g}Pa・s/㎡として計算",
-                 ha="right", fontsize=doc.font_size)
-        ax = fig.add_axes((.09, .095, .82, .225))
+        ax = fig.add_axes((.08, .094, .84, .247))
         wa.draw_wedge_shape(ax, **result.args, ridges=ridge_count(condition), show_notes=False)
         ax.set_title("")
-        for label in ax.texts:
-            label.set_fontsize(label.get_fontsize() * .82)
         fig.text(.5, .070, "図-2  吸音材形状", ha="center", fontsize=doc.font_size)
         _fix_mixed_fonts(fig)
 
@@ -433,3 +439,40 @@ def export_csv(path, project, results):
             for c in project.conditions for metric, values in results[c.key].rows.items()]
     return Path(write_frequency_table(path, frequencies, rows, label="条件／指標", frequency_fmt=".15g"))
 
+
+
+def export_comparison(path, project, results, pages, *, excel):
+    """指定した比較ページと縦軸の全周波数を、表データとして出力する。"""
+    import csv
+
+    names = {c.key: c.name for c in project.conditions}
+    metric = project.doc.comparison_metric
+    first = results[pages[0].keys[0]]
+    rows = [["比較ページ", "条件", "指標", "fc [Hz]", *map(float, first.frequencies)]]
+    rows.extend([page.title, names[key], METRICS[metric], results[key].cutoff,
+                 *map(float, results[key].rows[metric])]
+                for page in pages for key in page.keys)
+    if excel:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font
+
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "条件比較"
+        for row in rows:
+            sheet.append(row)
+        for row in sheet.iter_rows(min_row=2):
+            for cell in row[:3]:
+                cell.data_type = "s"
+            for cell in row[4:]:
+                cell.number_format = "0" + ("." + "0"*project.doc.decimals if project.doc.decimals else "")
+        for cell in sheet[1]:
+            cell.font = Font(bold=True)
+        sheet.freeze_panes = "E2"
+        sheet.column_dimensions["A"].width = 15
+        sheet.column_dimensions["B"].width = 26
+        sheet.column_dimensions["C"].width = 18
+        book.save(path)
+    else:
+        with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+            csv.writer(handle).writerows(rows)
