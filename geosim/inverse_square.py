@@ -46,6 +46,7 @@ FILE_NAME = "逆二乗.csv"
 # **報告書に載せるのは JIS Z 8732 の値**なのでこちらに合わせる
 TOLERANCE_STANDARD = "JIS Z 8732"
 TOLERANCE = ((630.0, 2.5), (5000.0, 2.0), (float("inf"), 3.0))
+ANECHOIC_TOLERANCE = ((630.0, 1.5), (5000.0, 1.0), (float("inf"), 1.5))
 
 # 受音点のレイヤ名 → 測線の呼び名（★2026-08-26 ユーザー指定）。
 # 報告書とグラフの見出しに使う
@@ -62,12 +63,13 @@ BAND_COLORS = ("#4c78a8", "#f58518", "#54a24b", "#e45756", "#72b7b2",
 TRACE_COLORS = BAND_COLORS      # 昔の名前（参照しているところがあれば拾えるように）
 
 
-def tolerance_of(frequency):
+def tolerance_of(frequency, *, hemi=True):
     """その帯域の許容偏差 [dB]（JIS Z 8732）。"""
-    for limit, value in TOLERANCE:
+    table = TOLERANCE if hemi else ANECHOIC_TOLERANCE
+    for limit, value in table:
         if float(frequency) <= limit:
             return value
-    return TOLERANCE[-1][1]
+    return table[-1][1]
 
 
 # ---- 入力（計算済みの結果を読む）--------------------------------------------

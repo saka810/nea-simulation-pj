@@ -16,7 +16,8 @@ from matplotlib.ticker import FixedLocator, FormatStrFormatter, NullFormatter
 import absorption as ab
 from table import write_frequency_table
 import wedge_absorber as wa
-from wedge_project import BAND, CONTINUOUS, METRICS
+from wedge_project import BAND, CONTINUOUS, METRICS, ridge_count
+import wedge_room_report as room_report
 
 
 A4_DETAIL = (210, 297)
@@ -29,11 +30,11 @@ VARIABLES = ("{日付}", "{ページ}", "{総ページ}", "{ページ名}", "{�
 class ReportPage:
     kind: str
     title: str
-    keys: tuple[str, ...]
+    keys: tuple[str | int, ...]
 
     @property
     def size_mm(self):
-        return A4_DETAIL if self.kind == "detail" else A4_COMPARISON
+        return A4_COMPARISON if self.kind == "comparison" else A4_DETAIL
 
 
 def comparison_groups(project):
@@ -44,21 +45,22 @@ def comparison_groups(project):
     return [[key for key in group if key in active] for group in project.doc.comparison_groups]
 
 
-def report_pages(project):
+def report_pages(project, room_result=None, *, wedge=True):
     pages = []
-    if project.doc.detail:
+    if wedge and project.doc.detail:
         pages.extend(ReportPage("detail", c.name, (c.key,)) for c in project.conditions)
-    if project.doc.comparison:
+    if wedge and project.doc.comparison:
         pages.extend(ReportPage("comparison", f"条件比較 {i}", tuple(keys))
                      for i, keys in enumerate(comparison_groups(project), 1) if keys)
-    return pages
+    return pages + room_report.room_pages(room_result)
 
 
 def expand_variables(text, page, project, index, total):
     names = {c.key: c.name for c in project.conditions}
+    condition_names = [names[key] for key in page.keys if key in names]
     replacements = dict(zip(VARIABLES, (
         project.doc.date or date.today().strftime("%Y/%m/%d"), str(index + 1), str(total),
-        page.title, "、".join(names[key] for key in page.keys), str(len(page.keys)),
+        page.title, "、".join(condition_names), str(len(condition_names)),
         project.doc.project_name,
     )))
     return re.sub("|".join(map(re.escape, VARIABLES)), lambda m: replacements[m.group()], text)
@@ -150,6 +152,7 @@ def _table(ax, headers, values, fontsize, widths):
         if row and column == 0:
             cell.set_text_props(ha="left")
             cell.PAD = .04
+    return table
 
 
 def _selected_columns(count, limit):
@@ -219,7 +222,7 @@ def draw_result_plot(ax, pairs, metric, mode, *, detail=False, line_width=1., ma
                 linewidth=line_width, label=condition.name)
 
 
-def _specifications(args):
+def _specifications(args, condition):
     mm = lambda key: f"{args[key] * 1000:g} mm"
     taper, cut = args["taper_length"], args["cut_length"]
     face = args["width"] * wa._taper_fraction(taper, cut, 0) if taper else args["width"]
@@ -236,7 +239,8 @@ def _specifications(args):
         ("体積弾性率", thermal, "温度", f"{args['temperature']:g} ℃"),
         ("残存テーパ T", mm("taper_length"), "ベース B", mm("base_length")),
         ("切り落とし", mm("cut_length"), "空気層", mm("air_length")),
-        ("カット面の幅", f"{face * 1000:g} mm" if taper else "―", "ベース全幅 W", mm("width")),
+        ("カット面の幅", f"{face * 1000:g} mm" if taper else "―", "山 1 つの幅 W", mm("width")),
+        ("ブロック幅", f"{float(condition.width):g} mm", "山数", str(ridge_count(condition))),
         ("段数／モード数", f"{args['segments']}／{args['modes']}", "位相の基準面", mm("reference_plane")),
     ]
 
@@ -263,7 +267,7 @@ def draw_detail_page(fig, project, condition, result, expand=None):
         fig.text(.08, .862, "表-1  計算条件", fontsize=doc.font_size)
         table = fig.add_axes((.08, .735, .84, .117))
         table.axis("off")
-        specs = table.table(cellText=_specifications(result.args), cellLoc="left",
+        specs = table.table(cellText=_specifications(result.args, condition), cellLoc="left",
                             colWidths=(.21, .34, .23, .22), bbox=(0, 0, 1, 1))
         specs.auto_set_font_size(False)
         for (_, col), cell in specs.get_celld().items():
@@ -290,7 +294,7 @@ def draw_detail_page(fig, project, condition, result, expand=None):
         fig.text(.92, .340, f"流れ抵抗値は {result.args['flow_resistance']:g}Pa・s/㎡として計算",
                  ha="right", fontsize=doc.font_size)
         ax = fig.add_axes((.09, .095, .82, .225))
-        wa.draw_wedge_shape(ax, **result.args, show_notes=False)
+        wa.draw_wedge_shape(ax, **result.args, ridges=ridge_count(condition), show_notes=False)
         ax.set_title("")
         for label in ax.texts:
             label.set_fontsize(label.get_fontsize() * .82)
@@ -335,9 +339,12 @@ def draw_comparison_page(fig, project, pairs, expand=None):
         _fix_mixed_fonts(fig)
 
 
-def draw_page(fig, project, results, pages, index):
+def draw_page(fig, project, results, pages, index, room_result=None):
     page = pages[index]
     expand = lambda value: expand_variables(value, page, project, index, len(pages))
+    if page.kind in ("room", "room_graph"):
+        room_report.draw_page(fig, project, page, room_result, expand)
+        return
     by_key = {condition.key: condition for condition in project.conditions}
     pairs = [(by_key[key], results[key]) for key in page.keys]
     if page.kind == "detail":
@@ -346,7 +353,7 @@ def draw_page(fig, project, results, pages, index):
         draw_comparison_page(fig, project, pairs, expand=expand)
 
 
-def save_report(path, project, results, pages, *, pdf=True, png=False):
+def save_report(path, project, results, pages, *, pdf=True, png=False, room_result=None):
     """path は拡張子なしの出力先。PDF は全ページ、PNG はページごと。"""
     if not pages:
         raise ValueError("出力する帳票ページを選んでください")
@@ -357,14 +364,14 @@ def save_report(path, project, results, pages, *, pdf=True, png=False):
         with rc_context(report_style()), PdfPages(target) as document:
             for index in range(len(pages)):
                 fig = Figure()
-                draw_page(fig, project, results, pages, index)
+                draw_page(fig, project, results, pages, index, room_result)
                 document.savefig(fig)
         saved.append(target)
     if png:
         for index in range(len(pages)):
             target = path.parent / f"{path.name}_{index + 1:02d}.png"
             fig = Figure()
-            draw_page(fig, project, results, pages, index)
+            draw_page(fig, project, results, pages, index, room_result)
             with rc_context(report_style()):
                 fig.savefig(target, dpi=180)
             saved.append(target)
@@ -381,7 +388,7 @@ def export_excel(path, project, results):
     option_fields = ("dimensions", "tip_mode", "auto_thermal")
     conditions.append(["条件", "周波数の方式", "流れ抵抗 [Pa·s/m²]", "r_y/r_x", "体積弾性率",
                        "f_T [Hz]", "温度 [℃]", "残存 T [mm]", "ベース B [mm]", "切り落とし [mm]",
-                       "空気層 [mm]", "カット面の幅 [mm]", "ベース全幅 W [mm]", "段数", "モード数",
+                       "空気層 [mm]", "カット面の幅 [mm]", "ブロック幅 [mm]", "山数", "山 1 つの幅 W [mm]", "段数", "モード数",
                        "基準面 [mm]", "寸法の入れ方", "先端の入れ方", "熱緩和の自動見積り"])
     for c in project.conditions:
         a = results[c.key].args
@@ -393,7 +400,8 @@ def export_excel(path, project, results):
         face = a["width"] * 1000 * wa._taper_fraction(taper, cut, 0) if taper else None
         conditions.append([c.name, project.frequency.frequency_mode, a["flow_resistance"],
                            a["ry_ratio"], c.thermal, ft, a["temperature"], *numeric, face,
-                           a["width"] * 1000, a["segments"], a["modes"], a["reference_plane"] * 1000,
+                           float(c.width), ridge_count(c), a["width"] * 1000,
+                           a["segments"], a["modes"], a["reference_plane"] * 1000,
                            *(getattr(c, key) for key in option_fields)])
     first = results[project.conditions[0].key]
     for metric in first.rows:

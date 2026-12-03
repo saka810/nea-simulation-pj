@@ -70,7 +70,7 @@
   バックトレースは `loop_noredundancy.py`、合成は `impulse.py`、指標は `reverberation.py`・`sound_level.py`、
   条件表は `condition_table.py`、画面は `app.py`（設定）・`face_editor.py`（面の確認）・
   `view_model_gui.py`／`view_rays.py`／`view_images.py`（PyVista）・`view_model.py`（HTML 書き出し）・`wedge_gui.py`（PySide6 の吸音楔計算・条件比較・帳票。`吸音楔計算.bat`→起動画面を先に出す `wedge_entry.py`。入力の注意と標準値は `wedge_help.py` の 1 か所から画面と `docs/吸音楔計算_取説.md` に出す。EXE は `tools/build_wedge_exe.py --deploy` で OneDrive（E ドライブ）の `00_Python\EXE_計算・選定` へ）、
-  ブラウザ画面は `auralize.py`（可聴化）・`result_viewer.py`（見比べ）。一覧は `PROGRAM_STRUCTURE.md`
+  吸音楔の逆二乗は `wedge_room.py`（計算）・`wedge_room_draw.py`（室図・グラフ）・`wedge_room_page.py`（画面）・`wedge_room_report.py`（帳票・データ出力）。ブラウザ画面は `auralize.py`（可聴化）・`result_viewer.py`（見比べ）。一覧は `PROGRAM_STRUCTURE.md`
 - `requirements.txt` / `requirements-lock.txt` / `.python-version` … 実行環境の定義（下記）
 - `PROGRAM_STRUCTURE.md` … 各モジュールの役割・Fortran との変数対応・実装状況・既知のバグ一覧。
   **コードに手を入れたらこの文書も合わせて更新する。**

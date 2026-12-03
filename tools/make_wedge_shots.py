@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "geosim"))
 
 from PySide6.QtCore import QEventLoop, Qt, QTimer
+from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QApplication
 
 import wedge_gui as gui
@@ -35,10 +36,16 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     os.environ["DIALOG_DIRS_NO_PERSIST"] = "1"
     app = QApplication([])
+    if not QFontDatabase.families() and os.name == "nt":
+        # Windows のオフスクリーン環境ではシステムフォントが列挙されないことがある。
+        fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        for path in sorted(fonts.glob("BIZ-UDGothic*.ttc")):
+            QFontDatabase.addApplicationFont(str(path))
     gui.theme.apply(app)
     gui.wa.use_japanese_font()
     conditions = [
-        model.Condition(name="標準楔", cut_length="20", air_length="30"),
+        model.Condition(name="標準楔", width="600", ridges="3", taper_length="450",
+                        cut_length="90", air_length="50"),
         model.Condition(name="熱緩和・先端幅指定", series=1, flow_resistance="5000",
                         thermal=model.RELAXATION, ry_ratio="1.2", taper_length="240",
                         tip_mode=model.CUT_WIDTH, cut_width="45", air_length="30"),
@@ -67,11 +74,36 @@ def main():
         window._step_preview(2)
         capture(window, app, out / "wedge_output_comparison.png")
         report.save_report(out / "wedge_report", project, window.results, window.pages, pdf=False, png=True)
+        window.rail.set_current(3)
+        room_page = window.room_page
+        window._show_guide("room_kind")
+        capture(window, app, out / "wedge_room_plan.png")
+        room_page.calculate()
+        loop = QEventLoop()
+        room_page.thread.finished.connect(loop.quit)
+        QTimer.singleShot(60000, loop.quit)
+        loop.exec()
+        if room_page.current_result is None:
+            raise RuntimeError(room_page.status.text())
+        capture(window, app, out / "wedge_room_result.png")
+        room_page.change_kind(model.ANECHOIC)
+        room_page.change("source_mode", model.CUSTOM_SOURCE)
+        for axis, value in zip("xyz", ("2400", "2000", "1500")):
+            room_page.change(f"source_{axis}", value)
+        room_page.refresh()
+        room_page.set_view(1)
+        window._show_guide("source_mode")
+        capture(window, app, out / "wedge_room_perspective.png")
     finally:
         if window._thread is not None:
             window._thread.quit()
             window._thread.wait()
             app.processEvents()
+        if window.room_page.thread is not None:
+            window.room_page.thread.quit()
+            window.room_page.thread.wait()
+            app.processEvents()
+        window.dirty = False
         window.close()
 
 

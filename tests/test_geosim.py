@@ -8458,7 +8458,8 @@ def test_wedge_absorber():
           and wedge_help.standard_value("auto_thermal") == "オン")
     manual = Path(make_wedge_manual.MANUAL).read_text(encoding="utf-8")
     check("楔の手引き：取説の表が wedge_help.py と同じ（違えば tools/make_wedge_manual.py を実行）",
-          make_wedge_manual.fill(manual) == manual and manual.count("<!-- /表 -->") == 5)
+          make_wedge_manual.fill(manual) == manual
+          and manual.count("<!-- /表 -->") == len(wedge_help.GROUPS))
     with patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen", "DIALOG_DIRS_NO_PERSIST": "1"}):
         from PySide6.QtCore import QEvent
         from PySide6.QtGui import QFocusEvent
@@ -8488,6 +8489,281 @@ def test_wedge_absorber():
             window.close()
             app.processEvents()
 
+
+
+def test_wedge_room():
+    """[79] 吸音楔の山数と直方体の逆二乗。"""
+    from dataclasses import asdict, replace
+    import json
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    import wedge_absorber as wa
+    import wedge_project as wp
+    import wedge_room as wr
+    from inverse_square import tolerance_of
+
+    print("\n[79] 吸音楔の山数と直方体の逆二乗")
+    single = wp.Condition()
+    multi = replace(single, width="600", ridges="3")
+    frequency = np.array([100., 500., 2500.])
+    a = wa.wedge_reflection(frequency, **wp.reflection_arguments(single), with_absorption=True)
+    b = wa.wedge_reflection(frequency, **wp.reflection_arguments(multi), with_absorption=True)
+    check("600 mm・3 山と 200 mm・1 山で複素反射率と吸音率が完全一致", np.array_equal(a, b))
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / "楔.json"
+        project = wp.Project([single])
+        old = asdict(project)
+        del old["conditions"][0]["ridges"], old["room"]
+        path.write_text(json.dumps({"version": 1, **old}), encoding="utf-8")
+        restored = wp.load_project(path)
+        check("版 1 は山数 1・既定の室設定で開く", restored == project)
+        project.conditions[0] = multi
+        project.room.face_keys["天井"] = multi.key
+        project.room.source_mode = wp.CUSTOM_SOURCE
+        wp.save_project(path, project)
+        check("版 2 の山数・室設定・面の割り当てが往復一致", wp.load_project(path) == project)
+    for invalid in ("0", "-1", "1.5"):
+        try:
+            wp.reflection_arguments(replace(single, ridges=invalid))
+        except ValueError as error:
+            check(f"山数 {invalid} は理由を示して停止", "山数" in str(error))
+        else:
+            check(f"山数 {invalid} を拒否", False)
+
+    size, src = np.array([6., 4., 3.]), np.array([1., 1.5, 1.])
+    positions, counts = wr.images(src, size, 10)
+    histogram = np.bincount(counts.sum(axis=1))
+    expected = np.r_[1, 4 * np.arange(1, 11)**2 + 2]
+    check("像の各次数の個数は 4n²＋2、全次数の合計も一致",
+          np.array_equal(histogram, expected) and len(positions) == expected.sum())
+    expected_faces = np.repeat(src[None, :], 6, axis=0)
+    expected_faces[np.arange(6), np.arange(6)//2] = np.ravel(np.column_stack((-src, 2*size-src)))
+    only_first = counts.sum(axis=1) == 1
+    check("一次像の鏡映位置と低い面・高い面の対応",
+          np.array_equal(positions[only_first][np.argsort(counts[only_first].argmax(axis=1))], expected_faces))
+
+    air = at.Atmosphere()
+    points = src + np.array([[.2, 0, 0], [.8, 0, 0], [1.2, 0, 0]])
+    ranges = np.linalg.norm(points[:, None] - positions[None], axis=2)
+    coeff = np.zeros((len(frequency), 6), dtype=complex)
+
+    def sum_paths(*, coherent, absorb=False):
+        spectra = wr.path_spectra(frequency, coeff, counts, air, coherent=coherent, absorb=absorb)
+        return wr.pressure_energy(ranges, *spectra, coherent=coherent)
+
+    coherent, direct = sum_paths(coherent=True)
+    energy, _ = sum_paths(coherent=False)
+    trace = wr.Trace(0, ranges[:, 0], points, np.array([True, True, False]))
+    check("直接音のみなら複素和とエネルギー和が一致", np.allclose(coherent, energy))
+    for reference in (wp.LEAST_SQUARES, wp.DIRECT):
+        delta = wr.evaluate_deviation(trace, coherent, direct, reference)
+        check(f"全面 R＝0 の偏差は 0（{reference}）", np.allclose(delta, 0, atol=1e-12))
+    coeff[:, 0] = 1
+    actual, _ = sum_paths(coherent=True)
+    k = 2*np.pi*frequency[None, :] / air.sound_velocity
+    r0 = ranges[:, :1]
+    r1 = r0 + 2*src[0]
+    analytical = abs(np.exp(-1j*k*r0)/r0 + np.exp(-1j*k*r1)/r1)**2
+    check("剛な 1 面は複素和の二経路解析解と一致", np.allclose(actual, analytical, atol=1e-12))
+    actual, _ = sum_paths(coherent=False, absorb=True)
+    m = air.absorption_coefficient(frequency)[None, :]
+    analytical = np.exp(-m*r0)/r0**2 + np.exp(-m*r1)/r1**2
+    check("空気吸収ありのエネルギー和は二経路の解析式と一致", np.allclose(actual, analytical))
+    levels = np.array([[4.], [8.], [50.]])
+    fit = wr.evaluate_deviation(trace, 10**(levels/10), direct[:, :1], wp.LEAST_SQUARES)
+    check("最小二乗には成立範囲の 2 点だけを使用", np.isclose(fit[:2].mean(), 0) and fit[-1, 0] > 40)
+    check("無響と半無響の許容偏差（境界の呼び値）",
+          [[tolerance_of(f, hemi=hemi) for f in (63, 630, 800, 5000, 6300, 8000)]
+           for hemi in (False, True)] == [[1.5, 1.5, 1., 1., 1.5, 1.5], [2.5, 2.5, 2., 2., 3., 3.]])
+
+    project = wp.Project()
+    project.room.air_absorption = False
+    project.room.measurement_range = "6"
+    g = wr.geometry_for(project)
+    check("半無響の既定は床中心、先端から 0.1 m 以上離れた測線 4 本",
+          g.source[2] == 0 and len(g.traces) == 4 and any(t.warning for t in g.traces)
+          and all(np.all(t.points <= g.upper - .1 + 1e-12) and
+                  np.all(t.points[:, :2] >= g.lower[:2] + .1 - 1e-12) for t in g.traces))
+    with patch.object(wa, "wedge_reflection", side_effect=lambda f, **kw: np.zeros_like(f)):
+        for reference in (wp.LEAST_SQUARES, wp.DIRECT):
+            project.room.reference = reference
+            result = wr.calculate(project)
+            check(f"床上音源・壁と天井 R＝0 の偏差は 0（{reference}）",
+                  np.max(result.maximum) < 1e-12)
+    reflecting = wp.Condition(name="反射壁", flow_resistance="7000")
+    floor_project = wp.Project([single, reflecting])
+    floor_project.room = wp.RoomSettings(
+        face_keys={"X の低い壁": reflecting.key}, source_mode=wp.CUSTOM_SOURCE,
+        source_x="400", source_y="2400", traces=[1], room_frequency=wp.ROOM_SINGLE,
+        room_f_min="125", room_f_max="125", air_absorption=False, reference=wp.DIRECT,
+    )
+    with patch.object(wa, "wedge_reflection", side_effect=lambda f, **kw:
+                      np.full_like(f, kw["flow_resistance"] == 7000)):
+        for summation in (wp.COMPLEX_SUM, wp.ENERGY_SUM):
+            floor_project.room.summation = summation
+            results = []
+            for order in ("1", "2"):
+                floor_project.room.reflection_order = order
+                results.append(wr.calculate(floor_project))
+            first, second = results
+            trace = first.geometry.traces[0]
+            r0 = trace.distances
+            # 音源 x＝0.4 m を先端面 x＝0.3 m で鏡映すると x＝0.2 m。
+            r1 = np.linalg.norm(trace.points - np.array([.2, 2.4, 0.]), axis=1)
+            if summation == wp.COMPLEX_SUM:
+                k = 2*np.pi*ab.exact_midband(first.frequencies)[0] / first.sound_speed
+                total = abs(2*np.exp(-1j*k*r0)/r0 + 2*np.exp(-1j*k*r1)/r1)**2
+                direct = (2/r0)**2
+            else:
+                total = 2/r0**2 + 2/r1**2
+                direct = 2/r0**2
+            check(f"床上音源と反射壁 1 面：1 次と 2 次で最大偏差・距離別偏差が一致（{summation}）",
+                  np.allclose(first.maximum, second.maximum, atol=1e-12)
+                  and np.allclose(first.deviations[0], second.deviations[0], atol=1e-12))
+            check(f"床上音源と反射壁 1 面：4 経路の解析解に一致（{summation}）",
+                  np.allclose(first.deviations[0][:, 0], 10*np.log10(total/direct), atol=1e-12))
+    project.room.source_mode = wp.CUSTOM_SOURCE
+    project.room.source_x = "100"
+    try:
+        wr.geometry_for(project)
+    except ValueError as error:
+        check("楔に入る音源位置を検出", "楔先端間の外" in str(error))
+    else:
+        check("楔に入る音源位置を拒否", False)
+
+    other = wp.Condition(name="厚い楔", dimensions=wp.LEGACY,
+                         taper_length="500", cut_length="50", width="600", ridges="3")
+    project = wp.Project([single, other])
+    project.room.face_keys["X の低い壁"] = other.key
+    g = wr.geometry_for(project)
+    check("面別に旧 EXE の残存テーパと 1 山幅を反映",
+          np.isclose(g.lower[0], .55) and np.isclose(g.lower[1], .3)
+          and np.isclose(g.faces[0].args["width"], .2))
+    project.room.room_f_max = "3150"
+    try:
+        wr.calculate(project)
+    except ValueError as error:
+        check("帯域中心が上限未満でも、帯域内の上限超過を条件・Hz 付きで停止",
+              "3150 Hz" in str(error) and "厚い楔" in str(error))
+    else:
+        check("帯域内の上限超過を拒否", False)
+
+    # 楔の結果がなくても逆二乗だけでプレビューと全形式の出力ができる。
+    import wedge_gui as gui
+    import csv
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from openpyxl import load_workbook
+    from PySide6.QtCore import QEventLoop, QTimer
+    from wedge_room_draw import draw_perspective
+
+    with patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen", "DIALOG_DIRS_NO_PERSIST": "1"}):
+        app = gui.QApplication.instance() or gui.QApplication([])
+        flat = wp.Condition(name="平板", taper_length="0")
+        project = wp.Project([single, flat])
+        project.room.face_keys["X の低い壁"] = flat.key
+        project.room.room_z = "750"
+        project.room.room_f_max = "125"
+        window = gui.MainWindow(project)
+        window.show()
+        panel = window.room_page
+        try:
+            window.rail.set_current(3)
+            panel.kind_inputs[wp.ANECHOIC].click()
+            check("無響室に切り替えると室の中心と全 7 測線を初期選択",
+                  project.room.source_mode == wp.ROOM_CENTER and project.room.traces == list(range(7)))
+            panel.kind_inputs[wp.HEMI].click()
+            panel.calculate_button.click()
+            loop = QEventLoop()
+            panel.thread.finished.connect(loop.quit)
+            QTimer.singleShot(30000, loop.quit)
+            loop.exec()
+            app.processEvents()
+            check("逆二乗の QThread 計算後に測線リストと横並びの帯域表を表示",
+                  panel.current_result is not None and panel.result_trace.count() == 4
+                  and panel.table.columnCount() == 8)
+            expected = ["0.1〜0.3", "3", "指定範囲に未到達"]
+            check("画面の最大偏差表は真上の実評価範囲・点数・未到達を表示",
+                  [panel.table.item(3, col).text() for col in (1, 2, 3)] == expected)
+            current = panel.current_result
+            flat.reference_plane = "100"
+            check("位相の基準面だけを変えても割り当て済みの平板を含む逆二乗の結果は最新",
+                  panel.current_result is current and current.geometry.faces[0].args["reference_plane"] == 0)
+            figure = Figure()
+            draw_perspective(figure, current.geometry)
+            FigureCanvasAgg(figure).draw()
+            check("テーパ長 0 の平板を割り当てた室のパースを描画",
+                  current.geometry.faces[0].args["taper_length"] == 0 and len(figure.axes) > 0)
+            window.rail.set_current(2)
+            check("逆二乗だけで A4 縦の条件・室図と、測線別 2 ページをプレビュー",
+                  [page.kind for page in window.pages] == ["room", "room_graph", "room_graph"]
+                  and all(page.size_mm == (210, 297) for page in window.pages))
+            figure = window.preview.canvas.figure
+            tables = [table for ax in figure.axes for table in ax.tables]
+            check("平板を含む平面・断面入りの帳票先頭ページに真上の評価情報を描画",
+                  len(figure.axes) >= 4 and
+                  [tables[-1][5, col].get_text().get_text() for col in (1, 2, 3)] == expected)
+            with TemporaryDirectory() as folder:
+                window.doc_inputs["output_dir"].setText(folder)
+                for key, _ in gui.FORMATS:
+                    window.doc_inputs[key].setChecked(True)
+                with patch.object(gui.QMessageBox, "warning") as warning:
+                    window.export_button.click()
+                files = list(Path(folder).iterdir())
+                check("逆二乗の PDF・PNG 3 枚・Excel・CSV を出力", not warning.called and len(files) == 6)
+                book = load_workbook(next(Path(folder).glob("*_逆二乗.xlsx")), read_only=True)
+                try:
+                    check("逆二乗 Excel の 3 シートと数値セル、CSV の周波数列",
+                          book.sheetnames == ["距離別偏差", "最大偏差と許容", "計算条件"]
+                          and book["距離別偏差"]["G1"].value == "dL_63Hz"
+                          and isinstance(book["距離別偏差"]["G2"].value, float)
+                          and "dL_125Hz" in next(Path(folder).glob("*.csv")).read_text(encoding="utf-8-sig"))
+                    summary = book["最大偏差と許容"]
+                    with next(Path(folder).glob("*.csv")).open(encoding="utf-8-sig", newline="") as handle:
+                        exported = list(csv.reader(handle))
+                    check("Excel・CSV の最大偏差に実評価範囲・数値の点数・未到達・横並びの帯域",
+                          [summary.cell(11, col).value for col in (3, 4, 5)] == [expected[0], 3, expected[2]]
+                          and summary["F1"].value == "dL_63Hz"
+                          and isinstance(summary["F11"].value, float)
+                          and any(row[0].startswith("6  ") and row[1] == "最大 |ΔL| [dB]"
+                                  and row[2:5] == expected for row in exported if len(row) > 5))
+                finally:
+                    book.close()
+                name = project.doc.basename
+                stale = [Path(folder) / f"{name}_{page:02d}.png" for page in (4, 5)]
+                unrelated = Path(folder) / f"{name}_別の帳票_05.png"
+                for path in [*stale, unrelated]:
+                    path.write_bytes(b"old")
+                current_png = Path(folder) / f"{name}_03.png"
+                current_png.write_bytes(b"old")
+                yes, no = gui.QMessageBox.StandardButton.Yes, gui.QMessageBox.StandardButton.No
+                with patch.object(gui.QMessageBox, "question", side_effect=(yes, no)) as question:
+                    window.export_button.click()
+                check("古い PNG の名前を確認に表示し、いいえなら残して新しいページを出力",
+                      question.call_count == 2 and all(path.name in question.call_args.args[2] for path in stale)
+                      and unrelated.name not in question.call_args.args[2]
+                      and all(path.read_bytes() == b"old" for path in stale)
+                      and current_png.read_bytes().startswith(b"\x89PNG") and "2 件残っています" in window.output_status.text())
+                with patch.object(gui.QMessageBox, "question", side_effect=(yes, yes)) as question:
+                    window.export_button.click()
+                check("古い PNG の削除を承認すると超過ページだけが削除される",
+                      question.call_count == 2 and all(not path.exists() for path in stale)
+                      and unrelated.read_bytes() == b"old" and current_png.exists())
+            panel.inputs["evaluation_range"].setText("1.5")
+            window.redraw_preview()
+            check("逆二乗の入力変更後は古いと表示しプレビューと出力を停止",
+                  panel.current_result is None and "古い" in panel.status.text()
+                  and not window.pages and not window.export_button.isEnabled())
+        finally:
+            if panel.thread is not None:
+                panel.thread.quit()
+                panel.thread.wait()
+                app.processEvents()
+            window.dirty = False
+            window.close()
+            app.processEvents()
 
 
 def test_ray_echogram():
@@ -8858,7 +9134,7 @@ def main():
                test_auralize, test_result_viewer, test_dialog_dirs,
                test_reflection_filter_and_contribution, test_plane_matching,
                test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models,
-               test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber,
+               test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber, test_wedge_room,
                test_ray_echogram, test_sectioned_material_values, test_cli_progress, test_review_regressions):
         fn()
 

@@ -5,6 +5,7 @@ from dataclasses import replace
 import math
 import os
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 
@@ -26,6 +27,8 @@ import wedge_absorber as wa
 import wedge_help as guide_text
 import wedge_project as model
 import wedge_report as report
+from wedge_room_page import RoomPage
+import wedge_room_report as room_report
 import wedge_theme as theme
 from wedge_shell import Page, PageStack, StepRail
 
@@ -57,7 +60,8 @@ CONDITION_FIELDS = (
         ("taper_length", "残存テーパ長 T", 10),
         ("base_length", "ベース長 B", 10),
         ("air_length", "背後の空気層", 10),
-        ("width", "ベース全幅 W", 10),
+        ("width", "ブロック幅", 10),
+        ("ridges", "山数", 1),
         ("tip_mode", "先端の入れ方", (model.CUT_LENGTH, model.CUT_WIDTH)),
         ("cut_length", model.CUT_LENGTH, 1),
         ("cut_width", model.CUT_WIDTH, 1),
@@ -155,7 +159,8 @@ class FocusWatcher(QObject):
         self.callback = callback
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.FocusIn:
+        if event.type() == QEvent.Type.FocusIn or (
+                event.type() == QEvent.Type.MouseButtonPress and isinstance(watched, theme.HelpMark)):
             self.callback(watched.property("help_key"))
         return False
 
@@ -226,14 +231,15 @@ class ShapeNote(QLabel):
 class CalculationWorker(QObject):
     completed = Signal(object, object)
 
-    def __init__(self, project):
+    def __init__(self, project, calculate=model.calculate_project):
         super().__init__()
         self.project = project
+        self.calculate = calculate
 
     @Slot()
     def run(self):
         try:
-            results = model.calculate_project(self.project)
+            results = self.calculate(self.project)
         except Exception as error:
             self.completed.emit(None, error)
         else:
@@ -290,9 +296,9 @@ class PaperPreview(QWidget):
         self.message.setText(message)
         self.message.show()
 
-    def show_page(self, project, results, pages, index):
+    def show_page(self, project, results, pages, index, room_result=None):
         self.size_mm = pages[index].size_mm
-        report.draw_page(self.canvas.figure, project, results, pages, index)
+        report.draw_page(self.canvas.figure, project, results, pages, index, room_result)
         self._place()
         self.message.hide()
         self.canvas.show()
@@ -362,6 +368,8 @@ class MainWindow(QMainWindow):
         self._build_conditions()
         self._build_calculation()
         self._build_output()
+        self.room_page = RoomPage(self, NumericInput, InputGuide, CalculationWorker)
+        self._add_page("逆二乗", self.room_page, self.room_page.bar)
         self.rail.currentChanged.connect(self.tabs.setCurrentIndex)
         self.tabs.currentChanged.connect(self._page_changed)
         self.rail.set_current(0)
@@ -376,6 +384,8 @@ class MainWindow(QMainWindow):
         self.rail.set_current(index)
         if index == 2:
             self.redraw_preview()
+        elif index == 3:
+            self.room_page.redraw()
 
     def _build_conditions(self):
         split = QSplitter(Qt.Orientation.Horizontal)
@@ -417,12 +427,26 @@ class MainWindow(QMainWindow):
                 elif isinstance(spec, str):
                     edit = check_box(spec, lambda value, k=key: self._change_condition(k, value))
                 else:
-                    edit = NumericInput(spec, key in ("segments", "modes"))
+                    edit = NumericInput(spec, key in ("segments", "modes", "ridges"))
                     edit.textChanged.connect(lambda value, k=key: self._change_condition(k, value))
                 self.condition_inputs[key] = edit
                 self.condition_labels[key] = QLabel(label)
                 self.condition_rows[key] = self._with_guide(key, edit, self.condition_labels[key])
-                grid.addRow(self.condition_labels[key], self.condition_rows[key])
+                if key == "width":
+                    block_row = QHBoxLayout()
+                    block_row.setContentsMargins(0, 0, 0, 0)
+                    block_row.addWidget(self.condition_rows[key], 2)
+                    grid.addRow(self.condition_labels[key], block_row)
+                elif key == "ridges":
+                    edit.setFixedWidth(54)
+                    block_row.addWidget(self.condition_labels[key])
+                    block_row.addWidget(self.condition_rows[key])
+                    self.single_width = QLabel()
+                    self.single_width.setWordWrap(True)
+                    self.single_width.setStyleSheet("color: #2c5a85;")
+                    grid.addRow("", self.single_width)
+                else:
+                    grid.addRow(self.condition_labels[key], self.condition_rows[key])
             fields.addWidget(group)
         fields.addStretch()
         form_scroll = scroll_panel(form)
@@ -680,6 +704,7 @@ class MainWindow(QMainWindow):
             block(self.metric_combo, self.metric_combo.setCurrentIndex, index)
         finally:
             self._loading = False
+        self.room_page.refresh(reset_result=True)
         self.dirty = False
         self._update_title()
         self.draw_shape()
@@ -736,6 +761,14 @@ class MainWindow(QMainWindow):
             self.condition_labels[key].setVisible(show)
         self.condition_labels["taper_length"].setText(
             "切断前のテーパ長 TL" if c.dimensions == model.LEGACY else "残存テーパ長 T")
+        try:
+            width = float(c.width)
+            ridges = model.ridge_count(c)
+            if not math.isfinite(width) or width <= 0:
+                raise ValueError("ブロック幅は正の数値にしてください")
+            self.single_width.setText(f"→ 山 1 つの幅 W ＝ {width:g} ÷ {ridges} ＝ {width/ridges:g}")
+        except ValueError as error:
+            self.single_width.setText(str(error) if c.ridges and c.width else "ブロック幅と山数を入力してください")
         self._mark_changed()
 
     def _with_guide(self, key, edit, label=None):
@@ -754,7 +787,10 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         row.addWidget(edit, 1)
-        row.addWidget(theme.HelpMark(tip))
+        mark = theme.HelpMark(tip)
+        mark.setProperty("help_key", key)
+        mark.installEventFilter(self.focus_watcher)
+        row.addWidget(mark)
         return box
 
     def _guide_for(self, key):
@@ -762,12 +798,16 @@ class MainWindow(QMainWindow):
             return self.condition_guide, self.project.conditions[self._condition_index]
         if key in guide_text.FREQUENCY_HELP:
             return self.frequency_guide, self.project.frequency
+        if key in guide_text.ROOM_HELP:
+            return self.room_page.guide, self.project.room
         return None, None
 
     def _show_guide(self, key):
         panel, data = self._guide_for(key)
         if panel is not None:
-            panel.show_key(key, not same_as_standard(key, getattr(data, key)))
+            changed = (self.room_page.differs_from_default(key) if key in guide_text.ROOM_HELP
+                       else not same_as_standard(key, getattr(data, key)))
+            panel.show_key(key, changed)
 
     def _mark_changed(self):
         """標準から変えた項目のラベルを藍の太字にする。"""
@@ -844,6 +884,11 @@ class MainWindow(QMainWindow):
         self.project.doc.comparison_groups = [
             [key for key in group if key != condition.key] for group in self.project.doc.comparison_groups
         ]
+        assigned = [face for face, key in self.project.room.face_keys.items() if key == condition.key]
+        for face in assigned:
+            del self.project.room.face_keys[face]
+        if assigned:
+            self.statusBar().showMessage("削除した条件の割り当てを先頭の条件に戻しました。", 6000)
         self._condition_order_changed()
 
     def rename_condition(self):
@@ -863,6 +908,7 @@ class MainWindow(QMainWindow):
             self._condition_order_changed()
 
     def _condition_order_changed(self):
+        self.room_page.refresh()
         self._refresh_lists()
         self._refresh_condition_form()
         self.draw_shape()
@@ -877,7 +923,7 @@ class MainWindow(QMainWindow):
         try:
             args = model.reflection_arguments(c)
             notes = wa.shape_notes(**args)
-            wa.draw_wedge_shape(ax, **args, show_notes=False)
+            wa.draw_wedge_shape(ax, **args, ridges=model.ridge_count(c), show_notes=False)
             ax.set_title("")
         except ValueError as error:
             ax.set_axis_off()
@@ -931,6 +977,7 @@ class MainWindow(QMainWindow):
         self.dirty = True
         self._update_title()
         self._update_state()
+        self.room_page.settings_changed()
         if self.tabs.currentIndex() == 2:
             self.preview_timer.start()
 
@@ -963,18 +1010,23 @@ class MainWindow(QMainWindow):
         doc = self.project.doc
         has_report_format = doc.pdf or doc.png
         enabled_formats = has_report_format or doc.excel or doc.csv
-        has_pages = bool(report.report_pages(self.project))
+        room_result = self.room_page.current_result
+        room_stale = self.room_page.result is not None and room_result is None
+        has_pages = bool(report.report_pages(self.project, room_result, wedge=fresh))
+        any_fresh = fresh or room_result is not None
         self.edit_pages.setEnabled(doc.comparison)
         self.doc_inputs["comparison_metric"].setEnabled(doc.comparison)
-        self.export_button.setEnabled(fresh and not running and enabled_formats
+        self.export_button.setEnabled(any_fresh and not running and self.room_page.thread is None and enabled_formats
                                       and (not has_report_format or has_pages))
-        if not fresh:
-            self.output_status.setText("計算結果が古いため出力できません。" if self.results
-                                       else "出力するには全条件を計算してください。")
+        if not any_fresh:
+            self.output_status.setText("計算結果が古いため出力できません。" if self.results or room_stale
+                                       else "出力するには楔または逆二乗を計算してください。")
         elif not enabled_formats:
             self.output_status.setText("出力形式を選んでください。")
         elif has_report_format and not has_pages:
             self.output_status.setText("PDF・PNG に載せる帳票ページを選んでください。")
+        elif room_stale or self.results is not None and not fresh:
+            self.output_status.setText(("逆二乗" if room_stale else "楔") + "の計算結果が古いため、最新の結果だけを出力します。")
         else:
             self.output_status.clear()
 
@@ -1060,8 +1112,8 @@ class MainWindow(QMainWindow):
             self._touch()
 
     def redraw_preview(self):
-        all_pages = report.report_pages(self.project)
-        self.pages = all_pages if self.current_results else []
+        room_result = self.room_page.current_result
+        self.pages = report.report_pages(self.project, room_result, wedge=self.current_results)
         self.preview_index = max(0, min(self.preview_index, len(self.pages) - 1))
         self.prev_page.setEnabled(self.preview_index > 0)
         self.next_page.setEnabled(self.preview_index + 1 < len(self.pages))
@@ -1073,9 +1125,9 @@ class MainWindow(QMainWindow):
                                       "計算すると、ここで帳票を確認できます。")
             return
         page = self.pages[self.preview_index]
-        orientation = "A4 縦" if page.kind == "detail" else "A4 横"
+        orientation = "A4 横" if page.kind == "comparison" else "A4 縦"
         self.page_label.setText(f"{self.preview_index + 1} / {len(self.pages)}  {orientation}  {page.title}")
-        self.preview.show_page(self.project, self.results, self.pages, self.preview_index)
+        self.preview.show_page(self.project, self.results, self.pages, self.preview_index, room_result)
 
     def _step_preview(self, offset):
         self.preview_index += offset
@@ -1089,11 +1141,13 @@ class MainWindow(QMainWindow):
             self.doc_inputs["output_dir"].setText(chosen)
 
     def export(self):
-        if not self.current_results or self._thread is not None:
+        wedge = self.current_results
+        room_result = self.room_page.current_result
+        if (not wedge and room_result is None) or self._thread is not None or self.room_page.thread is not None:
             self._update_state()
             return
         doc = self.project.doc
-        pages = report.report_pages(self.project)
+        pages = report.report_pages(self.project, room_result, wedge=wedge)
         try:
             if not doc.output_dir.strip():
                 raise ValueError("出力先のフォルダを指定してください。")
@@ -1109,7 +1163,11 @@ class MainWindow(QMainWindow):
             names = ([f"{name}.pdf"] if doc.pdf else [])
             if doc.png:
                 names.extend(f"{name}_{i + 1:02d}.png" for i in range(len(pages)))
-            names.extend(f"{name}.{ext}" for enabled, ext in ((doc.excel, "xlsx"), (doc.csv, "csv")) if enabled)
+            formats = [ext for enabled, ext in ((doc.excel, "xlsx"), (doc.csv, "csv")) if enabled]
+            if wedge:
+                names.extend(f"{name}.{ext}" for ext in formats)
+            if room_result is not None:
+                names.extend(f"{name}_逆二乗.{ext}" for ext in formats)
             if not names:
                 raise ValueError("出力形式を選んでください。")
             existing = [name for name in names if (folder / name).exists()]
@@ -1119,26 +1177,51 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No,
             ) != QMessageBox.StandardButton.Yes:
                 return
+            remaining_pngs = []
+            if doc.png:
+                page_name = re.compile(re.escape(os.path.normcase(name)) + r"_([0-9]{2,})\.png")
+                for target in sorted(folder.iterdir()):
+                    match = page_name.fullmatch(os.path.normcase(target.name))
+                    if match and int(match[1]) > len(pages) and target.is_file():
+                        remaining_pngs.append(target)
+            delete_pngs = remaining_pngs and QMessageBox.question(
+                self, "前回の PNG の削除確認",
+                "今回のページ数を超える PNG が残っています。削除しますか？\n\n"
+                + "\n".join(target.name for target in remaining_pngs),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) == QMessageBox.StandardButton.Yes
             # 各形式の描画・生成がすべて成功してから出力先へ移す。
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
                 with TemporaryDirectory(dir=folder, prefix=".wedge-") as temp:
                     base = Path(temp) / name
                     if doc.pdf or doc.png:
-                        report.save_report(base, self.project, self.results, pages, pdf=doc.pdf, png=doc.png)
-                    if doc.excel:
+                        report.save_report(base, self.project, self.results, pages, pdf=doc.pdf, png=doc.png,
+                                           room_result=room_result)
+                    if doc.excel and wedge:
                         report.export_excel(base.parent / f"{name}.xlsx", self.project, self.results)
-                    if doc.csv:
+                    if doc.csv and wedge:
                         report.export_csv(base.parent / f"{name}.csv", self.project, self.results)
+                    if doc.excel and room_result is not None:
+                        room_report.export_excel(base.parent / f"{name}_逆二乗.xlsx", room_result, doc.decimals)
+                    if doc.csv and room_result is not None:
+                        room_report.export_csv(base.parent / f"{name}_逆二乗.csv", room_result)
                     for filename in names:
                         (base.parent / filename).replace(folder / filename)
+                    if delete_pngs:
+                        for target in remaining_pngs:
+                            target.unlink(missing_ok=True)
             finally:
                 QApplication.restoreOverrideCursor()
         except (ValueError, OSError, ArithmeticError) as error:
             QMessageBox.warning(self, "出力できません", str(error))
             return
         dd.remember(dd.OUTPUT, folder)
-        self.output_status.setText(f"{len(names)} ファイルを出力しました。  {folder}")
+        status = f"{len(names)} ファイルを出力しました。  {folder}"
+        if remaining_pngs and not delete_pngs:
+            status = f"今回のページ数を超える PNG が {len(remaining_pngs)} 件残っています。\n{status}"
+        self.output_status.setText(status)
 
     def _may_discard(self):
         if not self.dirty:
@@ -1206,7 +1289,7 @@ class MainWindow(QMainWindow):
         dd.reset_to_project(self.path, {dd.OUTPUT: [output]} if output else None)
 
     def closeEvent(self, event):
-        if self._thread is not None:
+        if self._thread is not None or self.room_page.thread is not None:
             self.statusBar().showMessage("計算完了後に閉じてください。", 4000)
             event.ignore()
         elif self._may_discard():

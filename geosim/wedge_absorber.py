@@ -313,8 +313,11 @@ def _check_frequencies(frequencies):
     return f
 
 
+BAND_SAMPLE_COUNT = 21
+
+
 def band_reflection(centres, flow_resistance, taper_length, base_length, air_length,
-                    width, cut_length=0., *, band_width="1/3", points=21, **options):
+                    width, cut_length=0., *, band_width="1/3", points=BAND_SAMPLE_COUNT, **options):
     """呼び中心周波数ごとに（帯域反射振幅、帯域吸音率）を返す。
 
     IEC 61260-1 の帯域端を含め、対数等間隔の点で |R|² を平均する（帯域反射振幅＝√平均）。
@@ -416,7 +419,7 @@ def draw_wedge_shape(ax, taper_length, base_length, air_length, width, cut_lengt
                      *, flow_resistance=None, ry_ratio=1., modes=2, segments=20,
                      reference_plane=0., show_segments=True, title=None,
                      thermal="isothermal", relaxation_frequency=None, temperature=20.,
-                     show_notes=True):
+                     show_notes=True, ridges=1):
     """入力した楔の側面図を寸法入りで PNG に描く（入力の確かめ用）。
 
     show_notes=False は計算条件の注記枠を描かない（GUI は狭い枠に描くので注記を図の外に出す。
@@ -440,14 +443,25 @@ def draw_wedge_shape(ax, taper_length, base_length, air_length, width, cut_lengt
     a = W/2
     tip = a*_taper_fraction(taper_length, cut_length, 0.) if T else a
     depth = T + B + A
-    span = max(depth + C, W)
+    bottom = -(ridges // 2) * W - a
+    top = bottom + ridges * W
+    span = max(depth + C, W * ridges)
     wall = .05*span                       # 剛壁の厚み（描画用）
     off = .08*span                        # 寸法線の間隔
     front = -max(C, R)                    # 図の左端に置くもの（仮想先端か基準面）
 
     ink = "#5a4220"
     # 吸音材（テーパ＋ベース）
-    outline = [(0, tip), (T, a), (T+B, a), (T+B, -a), (T, -a), (0, -tip)]
+    ridge_edges = [(0, tip), (T, a), (T, -a), (0, -tip)]
+    if ridges > 1:
+        ax.add_patch(Rectangle((front - .05*span, -a), depth - front + .05*span, W,
+                               facecolor="#dce8f3", edgecolor="none", zorder=0))
+    centres = (np.arange(ridges - 1, -1, -1) - ridges // 2) * W
+    outline = [(T+B, top), (T, top)]
+    for centre in centres:
+        outline.extend((x, y + centre) for x, y in
+                       (ridge_edges[0], ridge_edges[3], ridge_edges[2]))
+    outline.append((T+B, bottom))
     ax.add_patch(Polygon(outline, closed=True, facecolor="#e2c89a", edgecolor=ink,
                          linewidth=1.4, zorder=2))
     ax.text(T + B/2 if B > .1*span else T*.7, 0, "吸音材", ha="center", va="center",
@@ -465,14 +479,14 @@ def draw_wedge_shape(ax, taper_length, base_length, air_length, width, cut_lengt
             ax.plot([x1, x1], [-a, a], color="#2f6db5", lw=.3, alpha=.25, zorder=3)
     # 背後空気層
     if A:
-        ax.add_patch(Rectangle((T + B, -a), A, W, facecolor="white", edgecolor="#888",
+        ax.add_patch(Rectangle((T + B, bottom), A, W*ridges, facecolor="white", edgecolor="#888",
                                lw=.8, ls=":", zorder=1))
         ax.text(T + B + A/2, 0, "空気層", ha="center", va="center", fontsize=9, color="#555",
                 rotation=90 if A < .12*span else 0)
     # 剛壁（ハッチング）
-    ax.add_patch(Rectangle((depth, -a - .1*W), wall, W*1.2, facecolor="white",
+    ax.add_patch(Rectangle((depth, bottom - .1*W), wall, W*(ridges + .2), facecolor="white",
                            edgecolor="black", hatch="////", lw=1, zorder=2))
-    ax.text(depth + wall/2, a + .1*W + .01*span, "剛壁", ha="center", va="bottom", fontsize=9)
+    ax.text(depth + wall/2, top + .1*W + .01*span, "剛壁", ha="center", va="bottom", fontsize=9)
     # 隣の楔との境（計算では剛壁とみなす面）と中心線
     for y in (a, -a):
         ax.plot([front - .05*span, depth], [y, y], color="#aaa", lw=.6, ls=(0, (4, 3)),
@@ -485,7 +499,7 @@ def draw_wedge_shape(ax, taper_length, base_length, air_length, width, cut_lengt
         """横向きの寸法線。短い寸法の文字は上下に互い違いにずらして重ならないようにする。"""
         ax.annotate("", (x0, y), (x1, y), arrowprops=dict(arrowstyle="<->", lw=.9,
                                                           shrinkA=0, shrinkB=0))
-        short = abs(x1 - x0) < .12*span
+        short = abs(x1 - x0) < .18*span
         lift = .012
         if short:
             lift = .012 + .03*(shorts[0] % 2)
@@ -501,7 +515,7 @@ def draw_wedge_shape(ax, taper_length, base_length, air_length, width, cut_lengt
                 va="center", fontsize=9)
 
     # 奥行き方向の寸法（上側に段を分ける）
-    y1, y2, y3 = a + off, a + 2*off, a + 3*off
+    y1, y2, y3 = top + off, top + 2*off, top + 3*off
     pieces = [(-C, 0, f"切り落とし {C:.0f}")] if C else []
     pieces += [(0, T, f"テーパ {T:.0f}")] if T else []
     pieces += [(T, T + B, f"ベース {B:.0f}")] if B else []
@@ -509,7 +523,7 @@ def draw_wedge_shape(ax, taper_length, base_length, air_length, width, cut_lengt
     for x0, x1, label in pieces:
         hdim(x0, x1, y1, label)
     for x in sorted({p for x0, x1, _ in pieces for p in (x0, x1)}):
-        base = 0 if x < 0 else (tip if x == 0 else a)
+        base = centres[0] + (0 if x < 0 else tip if x == 0 else a)
         ax.plot([x, x], [base, (y3 if (C and x in (-C, T)) else y2) + .01*span],
                 color="#888", lw=.4, zorder=0)
     hdim(0, depth, y2, f"奥行き（{'カット面' if C else '先端'}〜剛壁） {depth:.0f}")
@@ -517,7 +531,11 @@ def draw_wedge_shape(ax, taper_length, base_length, air_length, width, cut_lengt
         hdim(-C, T, y3, f"切断前のテーパ {C + T:.0f}")
     # 幅方向
     xw = depth + wall + .03*span
-    vdim(-a, a, xw, f"ベース幅 W\n{W:.0f}")
+    if ridges > 1:
+        vdim(-a, a, xw, f"W {W:g}")
+        vdim(bottom, top, xw + .15*span, f"ブロック幅\n{W*ridges:g}")
+    else:
+        vdim(-a, a, xw, f"ブロック幅\nW {W:g}")
     if C:
         xc = -.012*span
         ax.annotate("", (xc, -tip), (xc, tip), arrowprops=dict(arrowstyle="<->", lw=.9,
@@ -545,8 +563,8 @@ def draw_wedge_shape(ax, taper_length, base_length, air_length, width, cut_lengt
     ax.set_title(title or "吸音楔の形状（入力の確認用・側面図）", fontsize=12,
                  fontfamily=rcParams["font.family"])
     ax.set_aspect("equal")
-    ax.set_xlim(xa - .2*span, xw + .16*span)
-    ax.set_ylim(-a - 3*off, a + (3.6 if C else 2.6)*off)
+    ax.set_xlim(xa - .2*span, xw + (.32 if ridges > 1 else .16)*span)
+    ax.set_ylim(bottom - 3*off, top + (3.6 if C else 2.6)*off)
     ax.axis("off")
     return ax
 

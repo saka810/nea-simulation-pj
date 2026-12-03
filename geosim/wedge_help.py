@@ -67,13 +67,15 @@ CONDITION_HELP = {
         "隙間なし（剛壁に密着）",
         "楔の背面と剛壁のあいだの空気層。取付金具などで隙間があるときに入れる。"),
     "width": (
-        "ベース全幅 W [mm]",
+        "ブロック幅 [mm]",
         "",
-        "楔 1 本（山 1 つ）の全幅＝山が並ぶ間隔。2 山・3 山のブロックは、ブロックの幅 ÷ 山の数を入れる"
-        "（例：幅 600 mm の 3 山なら 200）。ブロックの幅をそのまま入れない。\n"
-        "計算できる上限の周波数も決める。"
+        "複数山を含むブロック全体の幅。幅 600 mm の 3 山なら幅 600、山数 3 を入力する。"
+        "計算に使う 1 山の幅 W は 200 mm になる。\n"
+        "W は計算できる上限の周波数も決める。"
         "c/W 以上（W=200 mm で約 1720 Hz）では斜めの反射波が出る。"
         "モード数 × c/W 以上は計算せずに止める（W=200 mm・モード 2 で約 3.4 kHz）。"),
+    "ridges": ("山数", "1 山のブロック", "1 ブロック内の山を数え、1 以上の整数で入力する。"
+               "計算では幅を山数で割り、谷で接する同じ形の山が並ぶものとする。"),
     "tip_mode": (
         "先端の入れ方",
         "軸方向の切り落とし長で入れる",
@@ -85,7 +87,7 @@ CONDITION_HELP = {
     "cut_width": (
         "カット面の幅 [mm]",
         "先端をとがらせたまま",
-        "先端を切った面の全幅。0 以上、ベース全幅 W 未満にする。"),
+        "1 山の先端を切った面の全幅。0 以上、山 1 つの幅 W 未満にする。"),
     "segments": (
         "テーパの段数",
         "これで十分な精度（40 段にしても差は 0.004 以下）",
@@ -131,9 +133,39 @@ DOC_HELP = {
     "date": ("日付", "{日付} は今日の日付になる", "ヘッダー・フッターの {日付} に入る。"),
 }
 
-ALL_HELP = {**CONDITION_HELP, **FREQUENCY_HELP, **DOC_HELP}
+ROOM_HELP = {
+    "room_kind": ("室の種類", "", "半無響室の床は躯体の床面で、反射率は 1。無響室では床にも楔を割り当てる。"),
+    "room_x": ("躯体内寸 長辺 X [mm]", "", "仕上げの楔を除いた躯体面間の長辺。短辺 Y 以上にする。"),
+    "room_y": ("躯体内寸 短辺 Y [mm]", "", "楔を除いた躯体面間の短辺。"),
+    "room_z": ("躯体内寸 高さ Z [mm]", "", "楔を除いた躯体の床面から天井面まで。"),
+    "face_keys": ("楔の割り当て", "条件一覧の先頭", "壁 4 面・天井・床ごとに選ぶ。楔の奥行き（残存テーパ＋ベース＋空気層）を差し引く。"
+                  "位相の基準面は各条件の設定にかかわらず楔先端を用いる。"),
+    "source_mode": ("音源の位置", "無響室に切り替えると室の中心",
+                    "中心は楔先端間の中心。任意なら躯体の隅から座標を入力する。"),
+    "source_x": ("音源 X [mm]", "", "任意位置で使う。躯体の X の低い面から測る。楔先端より室内側に置く。"),
+    "source_y": ("音源 Y [mm]", "", "任意位置で使う。躯体の Y の低い面から測る。楔先端より室内側に置く。"),
+    "source_z": ("音源 Z [mm]", "", "任意位置で使う。躯体の床面から測る。半無響室では 0（剛な床面）も可。"),
+    "reflection_order": ("反射次数", "", "反射回数の上限を 1〜10 の整数で入力する。"
+                         "半無響室の床上音源では、重なる像の対を低い方の次数で判定し、上限以内なら両方を含める。"),
+    "summation": ("足し方", "", "複素和は位相を含めて音圧を合成する。エネルギー和は経路ごとの音圧の 2 乗を足す。"),
+    "room_frequency": ("周波数の方式", "", "1/3 オクターブ帯域平均は帯域端を含む 21 点でパワーを平均する。"
+                       "単一周波数は各帯域の厳密な中心周波数だけで計算する。"),
+    "room_f_min": ("下限 [Hz]", "", "指定範囲に含まれる 1/3 オクターブ中心の呼び値を計算する。"),
+    "room_f_max": ("上限 [Hz]", "", "割り当てた楔の上限（モード数 × c/W）を確かめる。帯域平均では上端も上限未満にする。"),
+    "air_absorption": ("空気吸収", "", "空気吸収係数 m を、距離 r の経路の振幅に exp(−m r/2) で掛ける。"),
+    "room_temperature": ("室温 [℃]", "", "室内を伝わる音の音速と空気吸収に使う。楔の反射率には楔の条件の温度を使う。"),
+    "humidity": ("相対湿度 [%]", "", "0〜100%。室内の音速と空気吸収に使う。"),
+    "traces": ("測線", "半無響室は稜角・対角・真上の 4 本、無響室は全 7 本",
+               "音源から図に示す先端間の各方向へ、0.1 m から 0.1 m 刻みで点を置く。"),
+    "measurement_range": ("測定範囲 [m]", "", "音源から測定点を置く最大距離。各楔先端面から 0.1 m 以内の点を除く。"),
+    "evaluation_range": ("成立範囲 [m]", "", "この距離までの点で最小二乗の基準と最大偏差を求める。測定範囲以下にする。"),
+    "reference": ("基準の取り方", "", "最小二乗は成立範囲内で傾き −20 log10 r の線を当てはめる。"
+                  "直接音は空気吸収を含めた自由音場を基準にし、床上音源では同位置の剛な床の像も含める。"),
+}
+
+ALL_HELP = {**CONDITION_HELP, **FREQUENCY_HELP, **DOC_HELP, **ROOM_HELP}
 _DEFAULTS = {}
-for _cls in (model.Condition, model.FrequencySettings, model.DocSettings):
+for _cls in (model.Condition, model.FrequencySettings, model.DocSettings, model.RoomSettings):
     _instance = _cls()
     _DEFAULTS.update({f.name: getattr(_instance, f.name) for f in fields(_cls)})
 
@@ -141,6 +173,8 @@ for _cls in (model.Condition, model.FrequencySettings, model.DocSettings):
 def standard_value(key):
     """標準値（既定値）を画面に出す形の文字列で返す。"""
     value = _DEFAULTS[key]
+    if key in ("face_keys", "traces"):
+        return "自動"
     if isinstance(value, bool):
         return "オン" if value else "オフ"
     return str(value) if str(value) != "" else "（空欄）"
@@ -160,11 +194,12 @@ def tooltip(key):
 
 GROUPS = {
     "材料": ("flow_resistance", "ry_ratio", "thermal", "auto_thermal", "relaxation_frequency", "temperature"),
-    "形状寸法": ("dimensions", "taper_length", "base_length", "air_length", "width",
+    "形状寸法": ("dimensions", "taper_length", "base_length", "air_length", "width", "ridges",
              "tip_mode", "cut_length", "cut_width"),
     "計算": ("segments", "modes", "reference_plane"),
     "周波数": tuple(FREQUENCY_HELP),
     "宛先・表題": tuple(DOC_HELP),
+    "逆二乗": tuple(ROOM_HELP),
 }
 
 

@@ -29,7 +29,13 @@ METRICS = {"|R|": "音圧反射率 |R|", "吸音率": "吸音率 α", "位相_ra
 SERIES_COLORS = ("#E0201B", "#1F4FD8", "#119A4B", "#7A3FB8", "#EF8A00",
                  "#009CB0", "#A0561A", "#E0559A", "#6E8A00", "#4F4FA8")
 SERIES_MARKERS = ("o", "^", "s", "D", "v", "p", "h", "X", "*", "<")
-VERSION = 1
+VERSION = 2
+HEMI, ANECHOIC = "半無響室", "無響室"
+ROOM_CENTER, FLOOR_CENTER, CUSTOM_SOURCE = "室の中心", "床の中心", "任意"
+COMPLEX_SUM, ENERGY_SUM = "複素和", "エネルギー和"
+ROOM_SINGLE = "単一周波数（1/3 中心）"
+LEAST_SQUARES, DIRECT = "最小二乗", "直接音"
+FACE_NAMES = ("X の低い壁", "X の高い壁", "Y の低い壁", "Y の高い壁", "床", "天井")
 
 
 def new_id():
@@ -57,6 +63,7 @@ class Condition:
     base_length: str = "100"
     air_length: str = "0"
     width: str = "200"
+    ridges: str = "1"
     reference_plane: str = "0"
     segments: str = "20"
     modes: str = "2"
@@ -76,6 +83,38 @@ class FrequencySettings:
     f_min: str = "50"
     f_max: str = "1000"
     frequencies: str = "125"
+
+
+@dataclass
+class RoomSettings:
+    room_kind: str = HEMI
+    room_x: str = "6000"
+    room_y: str = "4800"
+    room_z: str = "4000"
+    face_keys: dict[str, str] = field(default_factory=dict)
+    source_mode: str | None = None
+    source_x: str = "3000"
+    source_y: str = "2400"
+    source_z: str = "0"
+    reflection_order: str = "5"
+    summation: str = COMPLEX_SUM
+    room_frequency: str = BAND
+    room_f_min: str = "63"
+    room_f_max: str = "2500"
+    air_absorption: bool = True
+    room_temperature: str = "20"
+    humidity: str = "50"
+    traces: list[int] | None = None
+    measurement_range: str = "3.0"
+    evaluation_range: str = "2.0"
+    reference: str = LEAST_SQUARES
+
+    def __post_init__(self):
+        hemi = self.room_kind == HEMI
+        if self.source_mode is None:
+            self.source_mode = FLOOR_CENTER if hemi else ROOM_CENTER
+        if self.traces is None:
+            self.traces = [2, 3, 4, 5] if hemi else list(range(7))
 
 
 @dataclass
@@ -116,6 +155,7 @@ class Project:
     frequency: FrequencySettings = field(default_factory=FrequencySettings)
     doc: DocSettings = field(default_factory=DocSettings)
     metric: str = "|R|"
+    room: RoomSettings = field(default_factory=RoomSettings)
 
     def calculation_key(self):
         return (asdict(self.frequency), [
@@ -153,14 +193,15 @@ def load_project(path):
         condition.name = data.get("comparison_label") or condition.name
         project = Project([condition], _read_fields(FrequencySettings, values),
                           metric=data.get("metric", "|R|"))
-    elif type(data.get("version")) is int and data["version"] == VERSION:
+    elif type(data.get("version")) is int and data["version"] in (1, VERSION):
         entries = data.get("conditions")
         if not isinstance(entries, list) or not entries:
             raise ValueError("プロジェクトに条件がありません")
         project = Project([_read_fields(Condition, entry) for entry in entries],
                           _read_fields(FrequencySettings, data.get("frequency", {})),
                           _read_fields(DocSettings, data.get("doc", {})),
-                          data.get("metric", "|R|"))
+                          data.get("metric", "|R|"),
+                          _read_fields(RoomSettings, data.get("room", {})))
     else:
         raise ValueError("吸音楔のプロジェクト JSON の版番号を確認してください")
     keys = {c.key for c in project.conditions}
@@ -181,6 +222,17 @@ def load_project(path):
     for key, (low, high, _) in DOC_SIZES.items():
         if not low <= getattr(doc, key) <= high:
             raise ValueError(f"帳票の {key} は {low:g}〜{high:g} にしてください")
+    room = project.room
+    if (room.room_kind not in (HEMI, ANECHOIC)
+            or room.source_mode not in (ROOM_CENTER, FLOOR_CENTER, CUSTOM_SOURCE)
+            or room.summation not in (COMPLEX_SUM, ENERGY_SUM)
+            or room.room_frequency not in (BAND, ROOM_SINGLE)
+            or room.reference not in (LEAST_SQUARES, DIRECT)
+            or any(face not in FACE_NAMES or not isinstance(key, str) or key not in keys
+                   for face, key in room.face_keys.items())
+            or any(type(i) is not int or i not in range(7) for i in room.traces)
+            or len(set(room.traces)) != len(room.traces)):
+        raise ValueError("逆二乗の設定（室、音源、面の割り当て、測線、計算方式）を確認してください")
     return project
 
 
@@ -215,6 +267,13 @@ def _number(value, label, convert=float):
         raise ValueError(f"{label}には{kind}を入力してください") from None
 
 
+def ridge_count(condition):
+    count = _number(condition.ridges, "山数", int)
+    if count < 1:
+        raise ValueError("山数には 1 以上の整数を入力してください")
+    return count
+
+
 def reflection_arguments(condition):
     """入力した mm 寸法を、計算と形状図が共用する m 単位の引数に直す。"""
     def metres(key, label):
@@ -223,7 +282,7 @@ def reflection_arguments(condition):
     taper = metres("taper_length", "テーパ長")
     base = metres("base_length", "ベース長")
     air = metres("air_length", "空気層")
-    width = metres("width", "ベース幅 W")
+    width = (_number(condition.width, "ブロック幅") / ridge_count(condition)) / 1000
     legacy = condition.dimensions == LEGACY
     if condition.tip_mode == CUT_WIDTH:
         cut = wa.cut_length_from_width(taper, width, metres("cut_width", CUT_WIDTH), legacy=legacy)
