@@ -271,6 +271,11 @@ def markdown_to_html(text, base_dir=None):
     while index < len(lines):
         line = lines[index]
 
+        # ---- 1 行の HTML コメントは出さない（取説の表の差し込み位置の印など）----
+        if re.match(r"^\s*<!--.*-->\s*$", line):
+            index += 1
+            continue
+
         # ---- コードブロック（``` で囲む）----
         fence = re.match(r"^\s*```+\s*(\S*)\s*$", line)
         if fence:

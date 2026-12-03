@@ -1,7 +1,7 @@
 """吸音楔のマニュアル用画像を撮る。
 
 リポジトリ直下で .venv/Scripts/python tools/make_wedge_shots.py [出力先] を実行。
-出力先の既定は docs/manual_img。前回のフォルダ設定は保存しない。
+出力先の既定は docs/画像/吸音楔。前回のフォルダ設定は保存しない。
 """
 
 import argparse
@@ -31,7 +31,7 @@ def capture(window, app, target):
 
 def main():
     parser = argparse.ArgumentParser(description="吸音楔の操作画面と帳票の画像を保存します。")
-    parser.add_argument("folder", nargs="?", type=Path, default=ROOT / "docs" / "manual_img")
+    parser.add_argument("folder", nargs="?", type=Path, default=ROOT / "docs" / "画像" / "吸音楔")
     out = parser.parse_args().folder.resolve()
     out.mkdir(parents=True, exist_ok=True)
     os.environ["DIALOG_DIRS_NO_PERSIST"] = "1"
@@ -51,6 +51,7 @@ def main():
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.show()
     try:
+        window._show_guide("air_length")  # 入力の手引きの見本（標準から変えた項目）
         capture(window, app, out / "wedge_conditions.png")
         window.rail.set_current(1)
         window.request_calculation()
@@ -60,6 +61,7 @@ def main():
         loop.exec()
         if not window.current_results:
             raise RuntimeError(window.calculation_status.text())
+        window._show_guide("f_max")
         capture(window, app, out / "wedge_comparison.png")
         window.rail.set_current(2)
         capture(window, app, out / "wedge_output.png")

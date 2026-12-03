@@ -8446,6 +8446,48 @@ def test_wedge_absorber():
             window.close()
             app.processEvents()
 
+    # 入力の手引き：説明は wedge_help.py の 1 か所。画面・取説がそこから作られているか
+    import wedge_help
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import make_wedge_manual
+    keys = [key for _, specs in gui.CONDITION_FIELDS for key, _, _ in specs]
+    check("楔の手引き：画面の全入力項目に説明と標準値がある",
+          all(k in wedge_help.ALL_HELP for k in keys + ["frequency_mode", "f_min", "f_max", "frequencies"]
+              + [k for k, _ in gui.DOCUMENT_FIELDS])
+          and wedge_help.standard_value("flow_resistance") == "4000"
+          and wedge_help.standard_value("auto_thermal") == "オン")
+    manual = Path(make_wedge_manual.MANUAL).read_text(encoding="utf-8")
+    check("楔の手引き：取説の表が wedge_help.py と同じ（違えば tools/make_wedge_manual.py を実行）",
+          make_wedge_manual.fill(manual) == manual and manual.count("<!-- /表 -->") == 5)
+    with patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen", "DIALOG_DIRS_NO_PERSIST": "1"}):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QFocusEvent
+        app = QApplication.instance() or QApplication([])
+        window = gui.MainWindow(wp.Project())
+        try:
+            label = window.condition_labels["flow_resistance"]
+            plain = label.styleSheet() == ""
+            window.condition_inputs["flow_resistance"].setText("5000")
+            marked = label.styleSheet() == gui.CHANGED_STYLE
+            edit = window.condition_inputs["flow_resistance"].lineEdit()
+            app.sendEvent(edit, QFocusEvent(QEvent.Type.FocusIn))
+            guide = window.condition_guide
+            shown = (guide.key == "flow_resistance" and "4000" in guide.standard.text()
+                     and not guide.reset_button.isHidden())
+            guide.reset_button.click()
+            check("楔の手引き：変えた項目に印、選ぶと説明、標準に戻すで 4000 に戻る",
+                  plain and marked and shown and window.project.conditions[0].flow_resistance == "4000"
+                  and window.condition_inputs["flow_resistance"].text() == "4000"
+                  and label.styleSheet() == "" and guide.reset_button.isHidden())
+            window.frequency_inputs["f_max"].setText("500")
+            check("楔の手引き：周波数の項目も標準から変えると印が付く",
+                  window.frequency_labels["f_max"].styleSheet() == gui.CHANGED_STYLE
+                  and window.frequency_labels["f_min"].styleSheet() == "")
+        finally:
+            window.dirty = False
+            window.close()
+            app.processEvents()
+
 
 
 def test_ray_echogram():

@@ -7,11 +7,11 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
-from PySide6.QtCore import QObject, QPointF, QRect, QSize, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
+    QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter, QSpinBox, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
@@ -23,6 +23,7 @@ from matplotlib.figure import Figure
 import dialog_dirs as dd
 import plots
 import wedge_absorber as wa
+import wedge_help as guide_text
 import wedge_project as model
 import wedge_report as report
 import wedge_theme as theme
@@ -127,6 +128,77 @@ class NumericInput(QAbstractSpinBox):
         if math.isfinite(value):
             updated = value + steps * self.step
             self.setText(str(updated) if self.convert is int else f"{updated:.12g}")
+
+
+# 標準から変えた項目のラベル（藍の地で目立たせる。太字だけでは BIZ UDPGothic で見分けにくい）
+CHANGED_STYLE = f"color: {theme.ACC}; background: {theme.ACC_SOFT}; font-weight: bold; padding: 1px 4px; border-radius: 3px;"
+
+
+def same_as_standard(key, value):
+    """標準値と同じか。数値は 4000 と 4000.0 を同じとみなす。"""
+    standard = guide_text._DEFAULTS[key]
+    if isinstance(standard, bool) or not isinstance(standard, str):
+        return value == standard
+    try:
+        return math.isclose(float(value), float(standard))
+    except (TypeError, ValueError):
+        return str(value) == standard
+
+
+class FocusWatcher(QObject):
+    """入力欄が選ばれたら、その項目の手引きを出す。"""
+
+    def __init__(self, callback, parent):
+        super().__init__(parent)
+        self.callback = callback
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.FocusIn:
+            self.callback(watched.property("help_key"))
+        return False
+
+
+class InputGuide(QFrame):
+    """選んだ入力欄の「気をつけること」と標準値を出す（説明は wedge_help.py の 1 か所）。"""
+
+    EMPTY = ("入力欄を選ぶと、気をつけることと標準値がここに出ます。\n"
+             "藍の地の項目は、標準から変えてあります。")
+
+    def __init__(self, reset):
+        super().__init__()
+        self.setObjectName("InputGuide")
+        self.setStyleSheet(f"#InputGuide {{ background: {theme.ACC_SOFT}; border: 1px solid {theme.LINE}; }}")
+        self.key = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        head = QHBoxLayout()
+        self.title = QLabel("入力の手引き")
+        self.title.setStyleSheet("font-weight: bold;")
+        head.addWidget(self.title, 1)
+        self.reset_button = button("標準に戻す", lambda: reset(self.key))
+        self.reset_button.setVisible(False)
+        head.addWidget(self.reset_button)
+        layout.addLayout(head)
+        self.standard = QLabel()
+        self.standard.setWordWrap(True)
+        self.standard.setStyleSheet(f"color: {theme.ACC};")
+        self.standard.setVisible(False)
+        layout.addWidget(self.standard)
+        self.caution = QLabel(self.EMPTY)
+        self.caution.setWordWrap(True)
+        layout.addWidget(self.caution)
+
+    def show_key(self, key, changed=False):
+        if key not in guide_text.ALL_HELP:
+            return
+        self.key = key
+        title, _, caution = guide_text.ALL_HELP[key]
+        self.title.setText(title)
+        self.standard.setText(guide_text.standard_text(key)
+                              + ("　← いまは標準から変えてあります" if changed else ""))
+        self.standard.setVisible(True)
+        self.caution.setText(caution)
+        self.reset_button.setVisible(changed)
 
 
 class ShapeNote(QLabel):
@@ -332,7 +404,8 @@ class MainWindow(QMainWindow):
 
         form = QWidget()
         fields = QVBoxLayout(form)
-        self.condition_inputs, self.condition_labels = {}, {}
+        self.condition_inputs, self.condition_labels, self.condition_rows = {}, {}, {}
+        self.focus_watcher = FocusWatcher(self._show_guide, self)
         for name, specs in CONDITION_FIELDS:
             group = QGroupBox(name)
             grid = QFormLayout(group)
@@ -346,12 +419,19 @@ class MainWindow(QMainWindow):
                     edit.textChanged.connect(lambda value, k=key: self._change_condition(k, value))
                 self.condition_inputs[key] = edit
                 self.condition_labels[key] = QLabel(label)
-                grid.addRow(self.condition_labels[key], edit)
+                self.condition_rows[key] = self._with_guide(key, edit, self.condition_labels[key])
+                grid.addRow(self.condition_labels[key], self.condition_rows[key])
             fields.addWidget(group)
         fields.addStretch()
         form_scroll = scroll_panel(form)
-        form_scroll.setMinimumWidth(322)
-        split.addWidget(form_scroll)
+        middle = QWidget()
+        middle_column = QVBoxLayout(middle)
+        middle_column.setContentsMargins(0, 0, 0, 0)
+        middle_column.addWidget(form_scroll, 1)
+        self.condition_guide = InputGuide(self._reset_condition_field)
+        middle_column.addWidget(self.condition_guide)
+        middle.setMinimumWidth(340)
+        split.addWidget(middle)
 
         diagram = QWidget()
         right = QVBoxLayout(diagram)
@@ -363,7 +443,7 @@ class MainWindow(QMainWindow):
         right.addWidget(self.shape_note)
         split.addWidget(diagram)
         split.setStretchFactor(2, 1)
-        split.setSizes([252, 340, 620])
+        split.setSizes([252, 390, 570])
         self._add_page("条件", split)
 
     def _build_calculation(self):
@@ -372,6 +452,7 @@ class MainWindow(QMainWindow):
         left = QWidget()
         column = QVBoxLayout(left)
         left.setMinimumWidth(245)
+        self.frequency_labels = {}
         frequencies = QGroupBox("周波数（全条件共通）")
         form = QFormLayout(frequencies)
         self.frequency_inputs = {
@@ -384,10 +465,12 @@ class MainWindow(QMainWindow):
             edit = self.frequency_inputs[key]
             if key != "frequency_mode":
                 edit.textChanged.connect(lambda value, k=key: self._change_frequency(k, value))
-            form.addRow(label, edit)
-        self.frequency_inputs["frequencies"].setToolTip("複数の周波数はカンマで区切ります。")
+            self.frequency_labels[key] = QLabel(label)
+            form.addRow(self.frequency_labels[key], self._with_guide(key, edit, self.frequency_labels[key]))
         self.frequency_inputs["frequency_mode"].setMinimumWidth(188)
         column.addWidget(frequencies)
+        self.frequency_guide = InputGuide(self._reset_frequency_field)
+        column.addWidget(self.frequency_guide)
         column.addWidget(theme.heading("比較に入れる条件"))
         self.comparison_list = QListWidget()
         self.comparison_list.itemChanged.connect(self._toggle_comparison)
@@ -460,7 +543,7 @@ class MainWindow(QMainWindow):
         for key, label in DOCUMENT_FIELDS:
             edit = self._doc_edit(key)
             self.document_edit_labels[edit] = label
-            document.addRow(label, edit)
+            document.addRow(label, self._with_guide(key, edit))
         self.doc_inputs["recipient"].setPlaceholderText("宛先名（御中を付けて印字）")
         self.doc_inputs["date"].setPlaceholderText("空欄の場合、{日付} は今日")
         column.addWidget(group)
@@ -647,10 +730,70 @@ class MainWindow(QMainWindow):
             "cut_width": c.tip_mode == model.CUT_WIDTH,
         }
         for key, show in visible.items():
-            self.condition_inputs[key].setVisible(show)
+            self.condition_rows[key].setVisible(show)
             self.condition_labels[key].setVisible(show)
         self.condition_labels["taper_length"].setText(
             "切断前のテーパ長 TL" if c.dimensions == model.LEGACY else "残存テーパ長 T")
+        self._mark_changed()
+
+    def _with_guide(self, key, edit, label=None):
+        """入力欄の右に「?」を付け、選んだときに手引きを出す（説明は wedge_help.py）。"""
+        tip = guide_text.tooltip(key)
+        inner = edit.lineEdit() if isinstance(edit, QAbstractSpinBox) else None
+        for widget in (edit, label, inner):
+            if widget is not None:
+                widget.setToolTip(tip)
+        for widget in (edit, inner):
+            if widget is not None:
+                widget.setProperty("help_key", key)
+                widget.installEventFilter(self.focus_watcher)
+        box = QWidget()
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(edit, 1)
+        row.addWidget(theme.HelpMark(tip))
+        return box
+
+    def _guide_for(self, key):
+        if key in guide_text.CONDITION_HELP:
+            return self.condition_guide, self.project.conditions[self._condition_index]
+        if key in guide_text.FREQUENCY_HELP:
+            return self.frequency_guide, self.project.frequency
+        return None, None
+
+    def _show_guide(self, key):
+        panel, data = self._guide_for(key)
+        if panel is not None:
+            panel.show_key(key, not same_as_standard(key, getattr(data, key)))
+
+    def _mark_changed(self):
+        """標準から変えた項目のラベルを藍の太字にする。"""
+        c = self.project.conditions[self._condition_index]
+        for labels, data in ((self.condition_labels, c), (self.frequency_labels, self.project.frequency)):
+            for key, label in labels.items():
+                changed = not same_as_standard(key, getattr(data, key))
+                label.setStyleSheet(CHANGED_STYLE if changed else "")
+        for panel in (self.condition_guide, self.frequency_guide):
+            if panel.key is not None:
+                self._show_guide(panel.key)
+
+    def _reset_condition_field(self, key):
+        if key is None:
+            return
+        self._change_condition(key, guide_text._DEFAULTS[key])
+        self._loading = True
+        try:
+            self._refresh_condition_form()
+        finally:
+            self._loading = False
+
+    def _reset_frequency_field(self, key):
+        if key is None:
+            return
+        self._change_frequency(key, guide_text._DEFAULTS[key])
+        self._set_widgets(self.frequency_inputs, self.project.frequency)
+        self._mark_changed()
 
     def _change_condition(self, key, value):
         if self._loading:
@@ -755,6 +898,7 @@ class MainWindow(QMainWindow):
     def _change_frequency(self, key, value):
         setattr(self.project.frequency, key, value)
         self._refresh_frequency_form()
+        self._mark_changed()
         if self.project.frequency.frequency_mode == model.BAND and self.project.metric == "位相_rad":
             self.metric_combo.setCurrentIndex(0)
         self._touch()
