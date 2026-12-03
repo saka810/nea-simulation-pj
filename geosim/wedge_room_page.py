@@ -427,11 +427,14 @@ class RoomPage(QWidget):
     def _layout_table(self, result):
         # 狭い窓や帯域が多い条件では、後続の帯域を下の段に送る。
         traces = result.geometry.traces
-        heading = "最大 |ΔL| [dB]"
-        headers = [f"{f:g}Hz" for f in result.frequencies]
-        metrics = self.table.fontMetrics()
-        name_width = max(map(metrics.horizontalAdvance, [heading, *(t.name for t in traces)])) + 10
-        band_width = max(map(metrics.horizontalAdvance, [*headers, *(f"{v:.2f}" for v in result.maximum.flat)])) + 4
+        heading = "最大|ΔL|[dB]／帯域[Hz]"
+        # 見出しは数字だけにし（単位は左上に 1 回）、幅は見出し側の書体と余白で測る（12-04 見出しの欠けの修正）。
+        headers = [f"{f:g}" for f in result.frequencies]
+        metrics, head_metrics = self.table.fontMetrics(), self.table.horizontalHeader().fontMetrics()
+        width = lambda texts: max(max(map(metrics.horizontalAdvance, texts)),
+                                  max(map(head_metrics.horizontalAdvance, texts)))
+        name_width = width([heading, *(t.name for t in traces)]) + 16
+        band_width = width([*headers, *(f"{v:.2f}" for v in result.maximum.flat)]) + 16
         count = max(1, min(len(headers), (self.table.viewport().width() - name_width)//band_width))
         if self._table_layout == (id(result), count, name_width):
             return
@@ -451,6 +454,8 @@ class RoomPage(QWidget):
                 for j, value in enumerate([heading, *headers[start:end]]):
                     item = QTableWidgetItem(value)
                     item.setBackground(QColor("#eef1f3"))
+                    if j:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     self.table.setItem(row, j, item)
                 row += 1
             for trace, values in zip(traces, result.maximum):

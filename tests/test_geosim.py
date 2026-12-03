@@ -8776,8 +8776,9 @@ def test_wedge_room():
                   and panel.table.columnCount() == 5)
             expected = ["0.1〜0.3", "3", "指定範囲に未到達"]
             check("画面の最大偏差表は方向と帯域だけを表示し、未到達は下に表示",
-                  panel.table.horizontalHeaderItem(1).text() == "63Hz"
-                  and panel.table.horizontalHeaderItem(4).text() == "125Hz"
+                  panel.table.horizontalHeaderItem(0).text().endswith("帯域[Hz]")
+                  and panel.table.horizontalHeaderItem(1).text() == "63"
+                  and panel.table.horizontalHeaderItem(4).text() == "125"
                   and "未到達の測線" in panel.note.text() and "真上" in panel.note.text()
                   and panel.table.horizontalScrollBar().maximum() == 0)
             current = panel.current_result
