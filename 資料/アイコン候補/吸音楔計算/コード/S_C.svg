@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>吸音楔の側面、2山</title>
+  <g stroke="#142B47" stroke-width="30" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="#F5ECDD" d="M100 674 L251 240 H361 L512 674 L663 240 H773 L924 674 V784 H100 Z"/>
+    <path fill="#EBDCC3" d="M100 674 H924 V784 H100 Z"/>
+  </g>
+</svg>
