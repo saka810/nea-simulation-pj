@@ -15,7 +15,6 @@ sys.path.insert(0, str(ROOT / "geosim"))
 from PySide6.QtCore import QEventLoop, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
-import plots
 import wedge_gui as gui
 import wedge_project as model
 import wedge_report as report
@@ -37,7 +36,7 @@ def main():
     os.environ["DIALOG_DIRS_NO_PERSIST"] = "1"
     app = QApplication([])
     gui.theme.apply(app)
-    plots.use_japanese_font()
+    gui.wa.use_japanese_font()
     conditions = [
         model.Condition(name="標準楔", cut_length="20", air_length="30"),
         model.Condition(name="熱緩和・先端幅指定", series=1, flow_resistance="5000",

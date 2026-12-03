@@ -47,3 +47,7 @@ venv/
 
 # 社内資料と専用の作業履歴（ローカルのみ）
 /社内資料/
+
+# EXE 化の作業場所（tools/build_wedge_exe.py）
+/dist/
+/build/

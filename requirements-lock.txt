@@ -2,6 +2,7 @@
 # 端末間で挙動を完全に揃えたいときはこちらを使う:
 #     pip install -r requirements-lock.txt
 # 普段は requirements.txt でよい（間接依存まで固定すると更新が面倒なため）。
+altgraph==0.17.5
 attrs==26.1.0
 certifi==2026.7.22
 charset-normalizer==3.5.0
@@ -21,10 +22,13 @@ mdurl==0.1.2
 numpy==2.2.6
 openpyxl==3.1.5
 packaging==26.3
+pefile==2024.8.26
 pillow==12.3.0
 platformdirs==4.11.3
 pooch==1.9.0
 Pygments==2.20.0
+pyinstaller-hooks-contrib==2026.10
+pyinstaller==6.22.2
 pyparsing==3.3.2
 PySide6==6.12.1
 PySide6_Addons==6.12.1
@@ -33,6 +37,7 @@ PySide6_Pdf==6.12.1.140
 PySide6_WebEngine==6.12.1.140
 python-dateutil==2.9.0.post0
 pyvista==0.48.4
+pywin32-ctypes==0.2.3
 requests==2.34.2
 rich-rst==2.1.0
 rich==15.0.0

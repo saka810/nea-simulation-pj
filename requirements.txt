@@ -40,3 +40,6 @@ imageio-ffmpeg>=0.4,<1
 # 吸音楔の計算画面（wedge_gui.py）。社内の音響管ソフト（TubeAnalyzer）と同じ
 # PySide6（Qt）の画面部品・配色に揃えるため（2026-12-03 ユーザー指示）
 PySide6>=6.8,<7
+
+# 吸音楔計算の EXE 化（tools/build_wedge_exe.bat）。計算には使わない（2026-12-03 ユーザー指示「EXE化して」）
+pyinstaller>=6.22,<7

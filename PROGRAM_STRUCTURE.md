@@ -2998,6 +2998,7 @@ Edge / Chrome の**アプリ窓**（`--app=`）で開く。**追加のライブ�
 | `wedge_report.py` | Qt 非依存の matplotlib 帳票。A4 縦の条件別詳細、A4 横の比較（1 ページ最大 10 条件）、ヘッダー・フッターの変数、PDF・PNG・Excel・横並び CSV。 |
 | `wedge_gui.py` | PySide6＋matplotlib の「条件」「計算・比較」「体裁・出力」。形状図は入力変更の 300 ms 後に描き、計算は QThread で実行する。入力が変わった結果の出力は無効にする。起動は直下の `吸音楔計算.bat`。 |
 | `wedge_help.py` | 入力項目ごとの「気をつけること」と標準値の補足（説明の置き場は**ここ 1 か所**）。標準値そのものは `wedge_project` の既定値から取る。画面の「?」・入力の手引き・変更の印と、取説の表（`tools/make_wedge_manual.py` が `docs/吸音楔計算_取説.md` の `<!-- 表:… -->` に差し込む）が読む。 |
+| `tools/build_wedge_exe.py`・`tools/wedge_gui.spec` | EXE 化（PyInstaller、`dist/吸音楔計算_v1_0/WedgeAbsorber.exe`）。はじめに.txt・変更点.txt（`tools/wedge_exe/`）・取説 PDF・見本.json を同梱し、できた EXE で `wedge_gui.self_test()`（環境変数 `WEDGE_SELF_TEST`）を走らせて計算と全形式の出力を確かめる。`--deploy` で OneDrive（環境変数から。E ドライブ）の `00_Python\EXE_計算・選定` に写す（同じ版があれば止める）。版は `wedge_gui.APP_VERSION`。 |
 | `wedge_theme.py`・`wedge_shell.py` | TubeAnalyzer から転記した配色・書体・ボタンの役割と、左の手順欄・本題・固定操作欄。 |
 
 試験 [74] は計算 API の数値検証に加え、プロジェクトの往復と旧版 JSON、5 種類の周波数設定、A4 縦横の描画と 4 形式の出力、画面での別スレッド計算と古い結果の出力防止を確認する。

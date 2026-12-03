@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import replace
 import math
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -21,7 +22,6 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 
 import dialog_dirs as dd
-import plots
 import wedge_absorber as wa
 import wedge_help as guide_text
 import wedge_project as model
@@ -30,6 +30,8 @@ import wedge_theme as theme
 from wedge_shell import Page, PageStack, StepRail
 
 
+# 配る EXE の版（窓の表題と EXE のフォルダ名 吸音楔計算_v1_0 に使う。tools/wedge_gui.spec が読む）
+APP_VERSION = "1.0"
 PROJECT_FILTER = "吸音楔プロジェクト (*.json);;すべてのファイル (*)"
 FORMATS = (("pdf", "PDF（全ページ）"), ("png", "PNG（ページごと）"),
            ("excel", "Excel"), ("csv", "CSV"))
@@ -934,7 +936,7 @@ class MainWindow(QMainWindow):
 
     def _update_title(self):
         name = self.path.stem if self.path else "無題"
-        self.setWindowTitle(f"{name}{' *' if self.dirty else ''} — 吸音楔の計算")
+        self.setWindowTitle(f"{name}{' *' if self.dirty else ''} — 吸音楔の計算 v{APP_VERSION}")
 
     def _update_state(self, error=None):
         running = self._thread is not None
@@ -1306,11 +1308,34 @@ class ComparisonPagesDialog(QDialog):
         self.accept()
 
 
+def self_test(folder):
+    """EXE の中で計算と全形式の出力が動くかを確かめる（WedgeAbsorber.exe を環境変数 WEDGE_SELF_TEST=出力先 で起動）。
+
+    画面を出さずに見本の 2 条件を計算し、PDF・PNG・Excel・CSV を書いて終わる。tools/build_wedge_exe.py が使う
+    （EXE では必要なモジュールが抜けても、画面の操作をするまで気づけないため。2026-12-03）。
+    """
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    wa.use_japanese_font()
+    project = model.Project([model.Condition(name="標準楔", cut_length="20", air_length="30"),
+                             model.Condition(name="熱緩和", series=1, thermal=model.RELAXATION)])
+    results = model.calculate_project(project)
+    pages = report.report_pages(project)
+    report.save_report(folder / "self_test", project, results, pages, pdf=True, png=True)
+    report.export_excel(folder / "self_test.xlsx", project, results)
+    report.export_csv(folder / "self_test.csv", project, results)
+    model.save_project(folder / "self_test.json", project)
+    return 0
+
+
 def main():
+    if os.environ.get("WEDGE_SELF_TEST"):
+        app = QApplication(sys.argv)  # noqa: F841  帳票の書体選びに Qt は要らないが、EXE の Qt の読み込みも確かめる
+        return self_test(os.environ["WEDGE_SELF_TEST"])
     dd.enable_persistence("nea-wedge-absorber")
     app = QApplication(sys.argv)
     theme.apply(app)
-    plots.use_japanese_font()
+    wa.use_japanese_font()
     window = MainWindow()
     window.show()
     return app.exec()

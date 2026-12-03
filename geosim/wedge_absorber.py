@@ -179,6 +179,27 @@ def _check_inputs(taper_length, base_length, air_length, width, cut_length=0.,
         raise ValueError("段数とモード数には正の整数を指定してください")
 
 
+JAPANESE_FONTS = ("BIZ UDGothic", "BIZ UDPGothic", "Meiryo", "Yu Gothic", "MS Gothic",
+                  "IPAGothic", "Noto Sans CJK JP", "Noto Sans JP")
+
+
+def use_japanese_font():
+    """図に日本語の書体を使う。すでに日本語の書体が指定されていれば触らない（帳票の rc_context など）。
+
+    plots.use_japanese_font() は view_model_gui（PyVista）を読むので、吸音楔の画面と EXE では使わない
+    （2026-12-03。EXE に VTK が入って大きくなるため）。
+    """
+    from matplotlib import font_manager, rcParams
+    family = rcParams["font.family"]
+    if any(name in JAPANESE_FONTS for name in ([family] if isinstance(family, str) else family)):
+        return
+    available = {f.name for f in font_manager.fontManager.ttflist}
+    name = next((name for name in JAPANESE_FONTS if name in available), None)
+    if name is not None:
+        rcParams["font.family"] = [name]
+        rcParams["axes.unicode_minus"] = False
+
+
 def from_legacy_dimensions(TL, BL, AL, CL, W):
     """旧 EXE の寸法（TL＝切断前のテーパ長、CL＝先端の切り落とし長）を本モジュールの引数に直す。
 
@@ -411,9 +432,8 @@ def draw_wedge_shape(ax, taper_length, base_length, air_length, width, cut_lengt
                                 flow_resistance or 0., temperature)[1]
     from matplotlib import rcParams
     from matplotlib.patches import Polygon, Rectangle
-    import plots
 
-    plots.use_japanese_font()
+    use_japanese_font()
     mm = 1000.
     T, B, A, C, W = (v*mm for v in (taper_length, base_length, air_length, cut_length, width))
     R = reference_plane*mm
