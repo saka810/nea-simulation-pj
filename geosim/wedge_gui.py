@@ -34,7 +34,7 @@ from wedge_shell import Page, PageStack, StepRail
 
 
 # 配る EXE の版（窓の表題と EXE のフォルダ名 吸音楔計算_v1_0 に使う。tools/wedge_gui.spec が読む）
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 PROJECT_FILTER = "吸音楔プロジェクト (*.json);;すべてのファイル (*)"
 FORMATS = (("pdf", "PDF（全ページ）"), ("png", "PNG（ページごと）"),
            ("excel", "Excel"), ("csv", "CSV"))
@@ -1493,6 +1493,14 @@ def self_test(folder):
     report.export_excel(folder / "self_test.xlsx", project, results)
     report.export_csv(folder / "self_test.csv", project, results)
     model.save_project(folder / "self_test.json", project)
+    # 逆二乗（v1.1〜）も EXE の中で計算・帳票・Excel・CSV まで通す。
+    import wedge_room as room
+    room_result = room.calculate(project)
+    room_pages = report.report_pages(project, room_result, wedge=False)
+    report.save_report(folder / "self_test_room", project, results, room_pages, pdf=True,
+                       room_result=room_result)
+    room_report.export_excel(folder / "self_test_逆二乗.xlsx", room_result)
+    room_report.export_csv(folder / "self_test_逆二乗.csv", room_result)
     return 0
 
 

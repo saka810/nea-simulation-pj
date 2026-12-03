@@ -1,7 +1,7 @@
 """吸音楔計算を EXE にして、説明書・見本・はじめに.txt を同梱する。--deploy で OneDrive にも置く。
 
 リポジトリ直下で
-    .venv\\Scripts\\python tools\\build_wedge_exe.py            # dist\\吸音楔計算_v1_0 を作る
+    .venv\\Scripts\\python tools\\build_wedge_exe.py            # dist\\吸音楔計算_v<版> を作る
     .venv\\Scripts\\python tools\\build_wedge_exe.py --deploy   # ＋ OneDrive の 00_Python\\EXE\\02_計算・選定 に写す
 
 ★OneDrive は E ドライブに移っている（2026-12-03 ユーザー）。場所は環境変数 OneDriveCommercial／OneDrive から取り、
@@ -67,7 +67,8 @@ def build():
 def self_test(folder):
     """できた EXE で計算と全形式の出力を試す（wedge_gui.self_test）。抜けたモジュールはここで見つかる。"""
     expected = {"self_test.pdf", "self_test_01.png", "self_test_02.png", "self_test_03.png",
-                "self_test.xlsx", "self_test.csv", "self_test.json"}
+                "self_test.xlsx", "self_test.csv", "self_test.json",
+                "self_test_room.pdf", "self_test_逆二乗.xlsx", "self_test_逆二乗.csv"}
     with tempfile.TemporaryDirectory() as out:
         env = dict(os.environ, WEDGE_SELF_TEST=out)
         result = subprocess.run([str(folder / "WedgeAbsorber.exe")], env=env, timeout=300)
@@ -75,7 +76,7 @@ def self_test(folder):
         if result.returncode != 0 or not expected <= made:
             raise SystemExit(f"EXE の自己点検に失敗しました（終了コード {result.returncode}、"
                              f"足りないファイル {sorted(expected - made)}）")
-    print("[EXE] 自己点検 OK（計算・PDF・PNG・Excel・CSV・保存）")
+    print("[EXE] 自己点検 OK（楔と逆二乗の計算・PDF・PNG・Excel・CSV・保存）")
 
 
 def onedrive_root():
