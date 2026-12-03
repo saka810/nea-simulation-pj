@@ -194,13 +194,13 @@ def images(source, size, order, *, floor_source=False):
     """先端間の低い角を原点に、像の座標と各面の反射回数を返す。直接音が先頭。"""
     cells = [(0, 0, 0)]
     axis = range(-order, order + 1)
-    vertical = range(order + 1) if floor_source else axis
+    # z＝0 の音源では鉛直添字 2m−1 と 2m（高さ +2mL）、−2m と −2m−1（高さ −2mL）、0 と −1 が重なり、
+    # 後者は前者より床反射が 1 回多い。代表（正の奇数・0 以下の偶数）だけ数えて次数上限を当て、相手を加える。
+    vertical = [z for z in axis if (z % 2 == 1) == (z > 0)] if floor_source else axis
     cells.extend(cell for cell in product(axis, axis, vertical)
                  if 0 < sum(map(abs, cell)) <= order)
     if floor_source:
-        # z＝0 では鉛直添字 z と −z−1 の像が重なり、後者に床反射が 1 回加わる。
-        # 次数上限は低い方に適用し、対応する床像をすべて加える。
-        cells += [(x, y, -z - 1) for x, y, z in cells]
+        cells += [(x, y, z + 1 if z > 0 else z - 1) for x, y, z in cells]
     cells = np.array(cells, dtype=int)
     steps = abs(cells)
     near, far = (steps + 1) // 2, steps // 2

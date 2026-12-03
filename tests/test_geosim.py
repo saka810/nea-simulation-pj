@@ -8624,6 +8624,23 @@ def test_wedge_room():
                   and np.allclose(first.deviations[0], second.deviations[0], atol=1e-12))
             check(f"床上音源と反射壁 1 面：4 経路の解析解に一致（{summation}）",
                   np.allclose(first.deviations[0][:, 0], 10*np.log10(total/direct), atol=1e-12))
+    # 天井も反射する場合：重なる像の対は必ず同じ位置で、床反射だけが 1 回違う（Excel 突き合わせで見つけた組み違いの再発防止）
+    size, src = np.array([4., 3., 2.5]), np.array([1.3, 1.1, 0.])
+    paired = True
+    for order in range(1, 6):
+        positions, counts = wr.images(src, size, order, floor_source=True)
+        half = len(positions) // 2
+        base = counts[:half] - counts[:half, 4:5] * np.eye(6, dtype=int)[4]
+        extra = counts[half:] - counts[half:, 4:5] * np.eye(6, dtype=int)[4]
+        paired &= (len(positions) % 2 == 0
+                   and np.allclose(positions[:half], positions[half:])
+                   and np.array_equal(counts[half:, 4] - counts[:half, 4], np.ones(half, dtype=int))
+                   and np.array_equal(base, extra)
+                   and int(abs(counts[:half]).sum(axis=1).max()) <= order)
+    pos1, _ = wr.images(src, size, 1, floor_source=True)
+    heights = sorted({round(z, 9) for z in pos1[:, 2]})
+    check("床上音源：重なる像の対は同じ位置・床反射 1 回差・代表の次数が上限以内（天井も反射）",
+          paired and heights == [0., 5.])
     project.room.source_mode = wp.CUSTOM_SOURCE
     project.room.source_x = "100"
     try:
