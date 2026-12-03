@@ -790,7 +790,7 @@ class MainWindow(QMainWindow):
 
     def _update_title(self):
         name = self.path.stem if self.path else "無題"
-        self.setWindowTitle(f"{name}{' *' if self.dirty else ''} — 吸音楔の計算 — NEA GeoSim")
+        self.setWindowTitle(f"{name}{' *' if self.dirty else ''} — 吸音楔の計算")
 
     def _update_state(self, error=None):
         running = self._thread is not None

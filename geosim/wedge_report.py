@@ -259,13 +259,9 @@ def draw_detail_page(fig, project, condition, result, expand=None):
             fig.text(.935, .945, doc.project_name, ha="right", fontsize=doc.font_size)
         fig.text(.5, .91, expand(doc.title), ha="center", fontsize=doc.title_font, weight="bold")
         fig.text(.5, .88, condition.name, ha="center", fontsize=doc.font_size)
-        ax = fig.add_axes((.09, .653, .82, .213))
-        wa.draw_wedge_shape(ax, **result.args, show_notes=False)
-        ax.set_title("")
-        for label in ax.texts:
-            label.set_fontsize(label.get_fontsize() * .82)
-        fig.text(.5, .645, "図-1  吸音材形状", ha="center", fontsize=doc.font_size)
-        table = fig.add_axes((.08, .510, .84, .117))
+        # 並びは上から 表-1 計算条件 → 表-2 結果 → 図-1 グラフ → 図-2 形状（12-03 ユーザー指示）。
+        fig.text(.08, .862, "表-1  計算条件", fontsize=doc.font_size)
+        table = fig.add_axes((.08, .735, .84, .117))
         table.axis("off")
         specs = table.table(cellText=_specifications(result.args), cellLoc="left",
                             colWidths=(.21, .34, .23, .22), bbox=(0, 0, 1, 1))
@@ -277,21 +273,28 @@ def draw_detail_page(fig, project, condition, result, expand=None):
         # 横の周波数列を保ち、広い帯域でも縦帳票では複数段に分けて掲載する。
         cols = _selected_columns(len(result.frequencies), 66)
         blocks = np.array_split(cols, (len(cols) + 21) // 22)
-        extra_height = .043 * (len(blocks) - 1)
-        plot = fig.add_axes((.16, .225 + extra_height, .73, .252 - extra_height))
+        fig.text(.08, .712, f"表-2  計算結果　{project.frequency.frequency_mode}  |R|（周波数 [Hz]）",
+                 fontsize=doc.font_size)
+        for i, columns in enumerate(blocks):
+            _frequency_table(fig, (.08, .662 - .043 * i, .84, .038), [(condition, result)],
+                             "|R|", doc, columns, comparison=False)
+        table_bottom = .662 - .043 * (len(blocks) - 1)
+        if len(cols) < len(result.frequencies):
+            fig.text(.08, table_bottom - .014, "表は代表点。全周波数の値は Excel・CSV に出力できます。",
+                     fontsize=6)
+        plot = fig.add_axes((.16, .415, .73, table_bottom - .045 - .415))
         draw_result_plot(plot, [(condition, result)], "|R|", project.frequency.frequency_mode,
                          detail=True, line_width=doc.line_width, marker_size=doc.marker_size,
                          fontsize=doc.font_size)
-        fig.text(.5, .163 + extra_height, "図-2  音圧反射率グラフ", ha="center", fontsize=doc.font_size)
-        fig.text(.92, .142 + extra_height, f"流れ抵抗値は {result.args['flow_resistance']:g}Pa・s/㎡として計算",
+        fig.text(.5, .360, "図-1  音圧反射率グラフ", ha="center", fontsize=doc.font_size)
+        fig.text(.92, .340, f"流れ抵抗値は {result.args['flow_resistance']:g}Pa・s/㎡として計算",
                  ha="right", fontsize=doc.font_size)
-        fig.text(.08, .115 + extra_height, f"{project.frequency.frequency_mode}  |R|（周波数 [Hz]）",
-                 fontsize=doc.font_size)
-        for i, columns in enumerate(reversed(blocks)):
-            _frequency_table(fig, (.08, .065 + .043 * i, .84, .038), [(condition, result)],
-                             "|R|", doc, columns, comparison=False)
-        if len(cols) < len(result.frequencies):
-            fig.text(.08, .049, "表は代表点。全周波数の値は Excel・CSV に出力できます。", fontsize=6)
+        ax = fig.add_axes((.09, .095, .82, .225))
+        wa.draw_wedge_shape(ax, **result.args, show_notes=False)
+        ax.set_title("")
+        for label in ax.texts:
+            label.set_fontsize(label.get_fontsize() * .82)
+        fig.text(.5, .070, "図-2  吸音材形状", ha="center", fontsize=doc.font_size)
         _fix_mixed_fonts(fig)
 
 
