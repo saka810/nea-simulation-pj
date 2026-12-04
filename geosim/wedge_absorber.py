@@ -49,9 +49,13 @@ def _compressibility_ratio(f, thermal, relaxation_frequency, flow_resistance, te
     return (1.4 + x)/(1 + x), ft
 
 
-def _fem_seeds(t, count, k, rx, ry, kr):
-    """幅を半幅で無次元化。界面に節点を置いた線形要素で固有値の初期値を作る。"""
-    cells = max(8, 2 * count)
+def _fem_seeds(t, count, k, rx, ry, kr, refinement=4):
+    """幅を半幅で無次元化。界面に節点を置いた線形要素で固有値の初期値を作る。
+
+    要素数は片側 max(8, refinement×モード数)。粗いと高次モードの初期値がずれ、
+    Newton 法が隣の根に落ちる（_section が細かくしてやり直す）。
+    """
+    cells = max(8, refinement * count)
     nodes = np.r_[np.linspace(0, t, cells + 1), np.linspace(t, 1, cells + 1)[1:]]
     shape = (len(k), len(nodes), len(nodes))
     lhs = np.zeros(shape, complex)
@@ -89,9 +93,16 @@ def _refine(t, seeds, k, rx, ry, kr):
         done = abs(residual) < 2e-12 * scale
         if done.all():
             if square.shape[1] > 1:
+                others = ~np.eye(square.shape[1], dtype=bool)
                 gaps = abs(square[:, :, None] - square[:, None, :])
-                if np.any((gaps < 1e-7) & ~np.eye(square.shape[1], dtype=bool)):
+                if np.any((gaps < 1e-7) & others):
                     raise ArithmeticError("異なる横モードが同じ固有値に収束しました")
+                # 自分の初期値より他のモードの初期値に近い根は、隣の根へ飛んだもの（12-04。
+                # 重ならずに黙って別の根に落ちる例があった）
+                drift = abs(square[:, :, None] - seeds[:, None, :])
+                own = np.diagonal(drift, axis1=1, axis2=2)
+                if np.any(own[:, :, None] > np.where(others, drift, np.inf)):
+                    raise ArithmeticError("横モードの固有値が隣のモードの根に移りました")
             return square
         step = 1e-5 * (1 + abs(square))
         derivative = (determinant(square+step)[0] - determinant(square-step)[0])/(2*step)
@@ -121,6 +132,9 @@ class _Section:
         return pressure, np.where(material, 1/self.rx, 1)[:, None]
 
 
+SEED_REFINEMENTS = (4, 8, 16)  # 固有値の初期値を作る要素数（モード数に掛ける倍率）。順に試す
+
+
 def _section(t, modes, k, rx, ry, kr, half_width, averaged):
     transverse = np.arange(modes)*np.pi
     if averaged:
@@ -131,8 +145,18 @@ def _section(t, modes, k, rx, ry, kr, half_width, averaged):
     if t in (0, 1):
         square = transverse**2 - k**2 if t == 0 else rx/ry*transverse**2 - kr*rx*k**2
         return _Section(t, _branch(square)/half_width, None, None, rx, True)
-    seeds = _fem_seeds(t, modes, k[:, 0], rx[:, 0], ry[:, 0], kr[:, 0])
-    square = _refine(t, seeds, k, rx, ry, kr)
+    # 初期値の要素が粗いと、高次モードが隣のモードの根に収束する（止まる例と黙って別の根に
+    # 落ちる例。6 モード以上・材料幅比 0.9 前後。12-04 トヨタ九州の 8k/10kHz、8 モード）。
+    # 倍率 4 から始め（2 モードは要素 8 のままで従来と同じ）、根が飛んだら細かくしてやり直す。
+    for refinement in SEED_REFINEMENTS:
+        seeds = _fem_seeds(t, modes, k[:, 0], rx[:, 0], ry[:, 0], kr[:, 0], refinement)
+        try:
+            square = _refine(t, seeds, k, rx, ry, kr)
+            break
+        except ArithmeticError as error:
+            failure = error
+    else:
+        raise failure
     u, v = _transverse(square, k, rx, ry, kr)
     return _Section(t, _branch(square)/half_width, u, v, rx, False)
 

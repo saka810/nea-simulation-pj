@@ -8256,6 +8256,31 @@ def test_wedge_absorber():
     except ValueError:
         check("吸音率：計算に入れていない反射モードが伝わる周波数は止める", True)
 
+    # 2026-12-04：高次モードの初期値が粗く、隣のモードの根に落ちて止まっていた
+    # （トヨタ九州の楔 W199・テーパ 500・先端 50 の 10 kHz・7 モード、8 モードの既知の弱点）。
+    # 粗い初期値（従来の倍率 2）では止まる例を、倍率 4 から始めて根の飛びを検出してやり直す方式で解き、
+    # 細かい初期値（倍率 8）だけで解いた値と一致すること。粗いと黙って別の根に落ちる段もあった。
+    toyota = (4000, .5, .15, 0, .199, wedge.cut_length_from_width(.5, .199, .05))
+    hard = [(toyota, dict(modes=7), 10000.), ((9000, .4, .1, 0, .2, 0), dict(modes=8), 1000.)]
+    saved = wedge.SEED_REFINEMENTS
+    try:
+        wedge.SEED_REFINEMENTS = (2,)
+        stopped = []
+        for args, options, freq in hard:
+            try:
+                wedge.wedge_reflection([freq], *args, **options)
+                stopped.append(False)
+            except ArithmeticError:
+                stopped.append(True)
+        wedge.SEED_REFINEMENTS = (8,)
+        fine = [wedge.wedge_reflection([freq], *args, **options) for args, options, freq in hard]
+    finally:
+        wedge.SEED_REFINEMENTS = saved
+    retried = [wedge.wedge_reflection([freq], *args, **options) for args, options, freq in hard]
+    check("固有値：粗い初期値では止まる例（7・8 モード）を、細かい初期値と同じ値で解く",
+          all(stopped) and np.allclose(retried, fine, rtol=0, atol=1e-10),
+          f"粗いと停止 {stopped}")
+
     figure = Figure()
     canvas = FigureCanvasAgg(figure)
     axis = figure.subplots()
