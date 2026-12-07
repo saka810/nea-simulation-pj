@@ -3019,7 +3019,7 @@ Edge / Chrome の**アプリ窓**（`--app=`）で開く。**追加のライブ�
 
 ## 評価後の計算経路と回帰試験（2026-12-03）
 
-- `absorption.Material` は登録時に非有限値を拒否する。`resample` は 1/3 オクターブの帯域数違いを拒否し、計算表と新規条件表で同じ検査を使う。
+- `absorption.Material` は登録時に非有限値を拒否する。`resample` は CSV・条件表の見出しを材料別の `frequencies`（Hz、旧表は `None`）に保持して計算の呼び値で列を選ぶ。1/3 計算の不足帯域は材料名と周波数を示して停止する。同じ照合を新規条件表、DXF 用 CSV 読込、結果のカタログ値にも使う。
 - `source_mix.write_superposed` は合成到来時刻と反射回数を `sound_level` に渡す。剛面の接線入射は `sound_ray.reflection_energy` で全反射として扱う。
 - `ray_echogram.trace` は最近点から受音中心への両面遮蔽を検査する。`measures` は帯域ごとの初到来から逆積分曲線を評価する。
 - `path_cache` 版4は、追跡距離と放射法線（全球なら空配列）を記録する。`procedure.process` と全受音点の再利用判定で同じ指紋を用いる。

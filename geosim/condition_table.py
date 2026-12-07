@@ -499,12 +499,13 @@ def library_from_book(file_name, kind=None, verbose=True):
                 values.append(float(cell))
             except ValueError:
                 break
-        if len(values) < 3:
+        if not values:
             continue
         if material_kind is None:
             material_kind = kind or ab.KIND_NORMAL
             unknown_kind += 1
-        library.add(name, values, kind=material_kind, overwrite=True)
+        library.add(name, values, kind=material_kind, overwrite=True,
+                    frequencies=ab.header_frequencies(rows[0][2:2 + len(values)]))
         library.aliases[number] = name
     if not len(library):
         return None
@@ -521,10 +522,12 @@ def library_from_book(file_name, kind=None, verbose=True):
 
 
 def absorption_table(library, assignment, factors=None, band_number=None,
-                     warn=True, model="impedance", frequencies=None, band_width="1/1"):
+                     warn=True, model="impedance", frequencies=None, band_width="1/1",
+                     warn_unknown=True):
     """各方式の計算用吸音率に、レイヤ別の安全率を掛ける。"""
     table = library.absorption_table(assignment, band_number=band_number,
-                                     warn=warn, model=model, frequencies=frequencies, band_width=band_width)
+                                     warn=warn, model=model, frequencies=frequencies,
+                                     band_width=band_width, warn_unknown=warn_unknown)
     if not factors:
         return table
     scaled = {}
@@ -539,7 +542,7 @@ def absorption_table(library, assignment, factors=None, band_number=None,
         if not np.isfinite(factor) or factor <= 0:
             raise ValueError(f"レイヤ {layer!r} の安全率 {factor} は有限の正数で指定してください")
         if model == "random":
-            bands = ab.octave_bands(len(values)) if frequencies is None else frequencies
+            bands = ab.frequency_bands(len(values), band_width) if frequencies is None else frequencies
             values = ab.limit_random(values, f"{library.get(key).name}（{layer}、安全率適用後）",
                                      np.asarray(bands), warn)
         elif not np.all(np.isfinite(values) & (values <= 1)):
@@ -551,7 +554,7 @@ def absorption_table(library, assignment, factors=None, band_number=None,
 
 
 def absorption_stages(library, assignment, factors=None, band_number=None,
-                      layers=(), model="impedance"):
+                      layers=(), model="impedance", band_width="1/1", frequencies=None):
     """結果内訳用のカタログ値、安全率、換算前に上限を超えた帯域を返す。
 
     最終的な計算用吸音率は計算に使ったモデルの面から別途出力する。
@@ -564,7 +567,7 @@ def absorption_stages(library, assignment, factors=None, band_number=None,
         if material is None:
             continue
         bands = band_number or material.band_number
-        catalog = np.asarray(material.resample(bands), dtype=float)
+        catalog = np.asarray(material.resample(bands, band_width, frequencies), dtype=float)
         factor = factors.get(layer)
         clipped = (material.kind != ab.KIND_NORMAL) & (catalog > ab.STATISTICAL_MAX)
         before_clip = catalog
@@ -791,7 +794,7 @@ def _build_absorption_sheet(book, project, library):
                                      getattr(project, "band_width", "1/1"),
                                      getattr(project, "band_start", None))
     sheet = book.create_sheet(ABSORPTION_SHEET)
-    sheet.append(ABSORPTION_HEADER_HEAD + [f"{v:.0f}" for v in frequencies]
+    sheet.append(ABSORPTION_HEADER_HEAD + [f"{v:g}" for v in frequencies]
                  + ABSORPTION_HEADER_TAIL)
 
     first_alpha = len(ABSORPTION_HEADER_HEAD) + 1
@@ -820,7 +823,8 @@ def _build_absorption_sheet(book, project, library):
         if entry is not None:
             name, material = entry
             sheet.cell(row=row, column=2, value=name)
-            for i, value in enumerate(material.resample(project.band_number, project.band_width)):
+            values = material.resample(project.band_number, project.band_width, frequencies, warn=True)
+            for i, value in enumerate(values):
                 sheet.cell(row=row, column=first_alpha + i, value=float(value))
             sheet.cell(row=row, column=kind_column,
                        value=KIND_TEXT.get(material.kind, material.kind))
@@ -828,6 +832,13 @@ def _build_absorption_sheet(book, project, library):
                 sheet.cell(row=row, column=kind_column + 1, value=material.note)
         for column in range(first_alpha, last_alpha + 1):
             sheet.cell(row=row, column=column).number_format = ALPHA_FORMAT
+
+    timing = getattr(project, "_timing", None)
+    if (ab.is_third_octave(project.band_width) and not getattr(timing, "material_band_notice", False)
+            and any(material.frequencies is None for _, material in placed.values())):
+        print("[条件表] 注意: 周波数不明の材料は計算の帯域の順とみなして見出しを付けます")
+        if timing is not None:
+            timing.material_band_notice = True
 
     # 種類はリストから選ぶ（取り違えると吸音を大きく誤るので）
     validation = DataValidation(

@@ -261,6 +261,9 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                                                              band_number=band_number, model=reflection_model,
                                                              frequencies=frequencies, band_width=band_width)
 
+    if isinstance(absorption_table, str):
+        absorption_table = rd.read_absorption_csv(absorption_table, band_number, band_width, frequencies)
+
     if reflection_model == "random" and absorption_table is not None:
         # 外部から出来あいの表を渡す入口にも同じ上限を適用する。
         absorption_table = {key: ab.limit_random(np.broadcast_to(value, frequencies.shape),

@@ -30,7 +30,6 @@ CAD 側の作図ルールは `docs/DXFデータの作り方.md` にまとめて�
 
 
 import collections
-import csv
 import os
 import re
 
@@ -483,79 +482,31 @@ class AbsorptionTable(dict):
         self.names = {}
 
 
-def read_absorption_csv(file_name, band_number=DEFAULT_BAND_NUMBER):
-    """吸音率 CSV を読んで {キー: ndarray(band_number,)} を返す。
+def read_absorption_csv(file_name, band_number=DEFAULT_BAND_NUMBER, band_width="1/1",
+                        frequencies=None):
+    """吸音率の生値を周波数で照合し、材料名と元コードの ID の両方で引ける表を返す。"""
+    import absorption as ab
 
-    2 つの形式を自動判別する。
-
-    (A) 元コードの absorption.csv 形式（ID + 材料名 + 吸音率）:
-            1,Concrete wall,0.01,0.02,0.02,0.02,0.03,0.04
-        → **ID と材料名の両方をキーに登録する**ので、DXF のレイヤ名がどちらでも引ける
-    (B) 材料名 + 吸音率:
-            コンクリート,0.02,0.02,0.03,0.03,0.04,0.05
-
-    1 行目がヘッダでもよい（数値に変換できない行は読み飛ばす）。
-    行頭 # の行と空行も読み飛ばす。
-    """
-    # 元コード付属の absorption.csv は CP932（Shift-JIS）なので、順に試してデコードする
-    last_error = None
-    text = None
-    for encoding in ("utf-8-sig", "cp932", "latin-1"):
-        try:
-            with open(file_name, encoding=encoding, newline="") as f:
-                text = f.read()
-            break
-        except UnicodeDecodeError as e:
-            last_error = e
-    if text is None:
-        raise last_error
-
+    library = ab.MaterialLibrary.from_csv(file_name, kind=ab.KIND_NORMAL)
     table = AbsorptionTable()
-    padded = []          # 列数が足りずに補った材料（まとめて 1 回だけ知らせる）
-    for row in csv.reader(text.splitlines()):
-        if not row or not row[0].strip() or row[0].lstrip().startswith("#"):
-            continue
-        cells = [c.strip() for c in row]
-
-        # 2 列目が数値なら形式 (B)、数値でなければ形式 (A)（ID + 材料名）
-        second_is_number = False
-        if len(cells) >= 2:
-            try:
-                float(cells[1])
-                second_is_number = True
-            except ValueError:
-                second_is_number = False
-
-        if second_is_number:
-            keys, values_raw = [cells[0]], cells[1:1 + band_number]
-        elif len(cells) >= 3:
-            keys, values_raw = [cells[0], cells[1]], cells[2:2 + band_number]
+    unknown = False
+    for name, material in library.materials.items():
+        if material.frequencies is None and not ab.is_third_octave(band_width):
+            # この旧入口は周波数不明の行を左詰めし、末尾を複製してきた。
+            values = material.coefficients[:band_number]
+            if len(values) < band_number:
+                print(f"[吸音率] 材料 {name} は {len(values)} 帯域のため最後の値で埋めます")
+                values = np.pad(values, (0, band_number - len(values)), mode="edge")
         else:
-            continue
-
-        try:
-            values = [float(x) for x in values_raw]
-        except ValueError:
-            continue  # ヘッダ行
-
-        if not values:
-            continue
-        if len(values) < band_number:
-            padded.append((keys[-1], len(values)))
-            values = values + [values[-1]] * (band_number - len(values))
-
-        arr = np.array(values[:band_number], dtype=float)
-        for key in keys:
-            if key:
-                table[key] = arr
-                table.names[key] = keys[-1]   # ID で引いても材料名が分かるように
-
-    if padded:
-        columns = sorted({n for _, n in padded})
-        print(f"[read_dxffile] 注意: 吸音率の列が {columns} 個しかない材料が "
-              f"{len(padded)} 種あります（{band_number} バンドで計算）。"
-              f"最後の値で埋めました。"
-              f"例: {', '.join(name for name, _ in padded[:3])} …")
+            values = material.resample(band_number, band_width, frequencies, warn=True)
+            unknown |= material.frequencies is None
+        table[name] = values
+        table.names[name] = name
+    for alias, name in library.aliases.items():
+        table[alias] = table[name]
+        table.names[alias] = name
+    if unknown:
+        print("[吸音率] 注意: 周波数不明の材料は計算の帯域の順とみなします")
     return table
 
 

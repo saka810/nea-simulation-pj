@@ -81,6 +81,11 @@ THIRD_OCTAVE_NOMINAL = (
     8000.0, 10000.0, 12500.0, 16000.0, 20000.0)
 
 
+# 基準の 1000 Hz から 3 格子おきが 1/1 の呼び値。
+OCTAVE_NOMINAL = frozenset(THIRD_OCTAVE_NOMINAL[THIRD_OCTAVE_NOMINAL.index(1000) % 3::3])
+THIRD_ONLY_NOMINAL = frozenset(THIRD_OCTAVE_NOMINAL) - OCTAVE_NOMINAL
+
+
 def band_ratio(band_width=BAND_WIDTH_OCTAVE):
     """帯域幅をオクターブ数で返す（`1/1` → 1.0、`1/3` → 1/3）。"""
     text = str(band_width or BAND_WIDTH_OCTAVE).strip()
@@ -438,6 +443,23 @@ def limit_random(values, material, frequencies, warn=True):
     return values
 
 
+def _header_hz(cell):
+    """表の呼び値（125、125Hz、1k、1.25 kHz など）を Hz に直す。"""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(k?)\s*(?:hz)?", str(cell).strip(), re.I)
+    if match:
+        return float(match[1]) * (1000 if match[2] else 1)
+    return None
+
+
+def header_frequencies(cells):
+    values = tuple(_header_hz(cell) for cell in cells)
+    return values if values and None not in values else None
+
+
+def _hz_list(values):
+    return ", ".join(f"{v:g}" for v in values) + " Hz"
+
+
 class Material:
     """吸音材 1 種類ぶんのデータ。
 
@@ -446,9 +468,10 @@ class Material:
         coefficients (nband,) 吸音率。**kind が示す種類のままの生値**
         kind         'normal'（垂直入射）または 'random'（残響室法）
         note         出典や備考（GUI で表示する想定）
+        frequencies  表の列順の呼び中心周波数 [Hz]。見出しのない旧表は None
     """
 
-    def __init__(self, name, coefficients, kind=KIND_NORMAL, note=""):
+    def __init__(self, name, coefficients, kind=KIND_NORMAL, note="", frequencies=None):
         if kind not in KINDS:
             raise ValueError(f"kind は {KINDS} のいずれかです: {kind!r}")
         self.name = str(name)
@@ -460,6 +483,12 @@ class Material:
             raise ValueError(f"材料 {name!r} の第{invalid[0] + 1}帯域の吸音率は有限値が必要です")
         if np.any(self.coefficients < 0.0):
             raise ValueError(f"材料 {name!r} に負の吸音率があります")
+        self.frequencies = None if frequencies is None else tuple(map(float, frequencies))
+        if self.frequencies is not None:
+            if (len(self.frequencies) != self.band_number
+                    or len(set(self.frequencies)) != self.band_number
+                    or not all(np.isfinite(v) and v > 0 for v in self.frequencies)):
+                raise ValueError(f"材料 {name!r} の周波数見出しと値の数、重複、正の有限値を確認してください")
         self.kind = kind
         self.note = str(note)
 
@@ -484,7 +513,7 @@ class Material:
         normal = self.normal_incidence()
         return np.where(normal == 0, 0.0, normal_to_random(normal))
 
-    def resample(self, band_number, band_width="1/1"):
+    def resample(self, band_number, band_width="1/1", frequencies=None, warn=False):
         """バンド数を合わせる（TODO E-14。2026-08-15 に対数軸の補間へ変更）。
 
         8 バンド（63〜8k Hz）と 6 バンド（125〜4k Hz）を混ぜて使えるようにするためのもの。
@@ -502,6 +531,30 @@ class Material:
         8 kHz は 4 kHz のコピー**になる。これは補間ではなく「その帯域のデータが無い」
         という事実の表れなので、値を鵜呑みにしないこと。
         """
+        if self.frequencies is not None:
+            target = (frequency_bands(band_number, band_width) if frequencies is None
+                      else tuple(frequencies))
+            if len(target) != band_number:
+                raise ValueError("計算の帯域数と周波数の数が一致しません")
+            positions = {hz: i for i, hz in enumerate(self.frequencies)}
+            missing = [hz for hz in target if hz not in positions]
+            if not missing:
+                if warn and tuple(target) != self.frequencies:
+                    print(f"[吸音率] 材料 {self.name} は見出しから {_hz_list(target)} を取り出します")
+                return self.coefficients[[positions[hz] for hz in target]]
+            # 1/3 の呼び値のうち、通常のオクターブ列に属さない帯域を含む表。
+            if is_third_octave(band_width) or THIRD_ONLY_NOMINAL.intersection(positions):
+                source_width = "（1/1 オクターブの呼び値）" if positions.keys() <= OCTAVE_NOMINAL else ""
+                raise ValueError(f"材料 {self.name} の吸音率は {_hz_list(self.frequencies)}{source_width}です。"
+                                 f"{band_width} オクターブ計算（{_hz_list(target)}）には "
+                                 f"{_hz_list(missing)} が不足しています。"
+                                 f"{band_width} オクターブの吸音率を用意してください")
+            if warn:
+                print(f"[吸音率] 材料 {self.name} の {_hz_list(missing)} は対数補間し、"
+                      "表の範囲外には端の値を使います")
+            order = np.argsort(self.frequencies)
+            return np.interp(np.log2(target), np.log2(np.asarray(self.frequencies)[order]),
+                             self.coefficients[order])
         if self.band_number == band_number:
             return self.coefficients.copy()
         if is_third_octave(band_width):
@@ -514,7 +567,7 @@ class Material:
 
     def to_dict(self):
         return {"name": self.name, "coefficients": self.coefficients.tolist(),
-                "kind": self.kind, "note": self.note}
+                "kind": self.kind, "note": self.note, "frequencies": self.frequencies}
 
     def __repr__(self):
         return (f"Material({self.name!r}, {np.array2string(self.coefficients, precision=3)}, "
@@ -549,11 +602,11 @@ class MaterialLibrary:
         return sorted(self.materials)
 
     # ---- 編集（GUI 用） ----
-    def add(self, name, coefficients, kind=KIND_NORMAL, note="", overwrite=False):
+    def add(self, name, coefficients, kind=KIND_NORMAL, note="", overwrite=False, frequencies=None):
         """材料を追加する。Excel に無い材料を GUI から足すための入口。"""
         if name in self.materials and not overwrite:
             raise KeyError(f"材料 {name!r} は既にあります（overwrite=True で上書き）")
-        self.materials[name] = Material(name, coefficients, kind, note)
+        self.materials[name] = Material(name, coefficients, kind, note, frequencies)
         return self.materials[name]
 
     def update(self, name, coefficients=None, kind=None, note=None):
@@ -565,7 +618,7 @@ class MaterialLibrary:
             name,
             current.coefficients if coefficients is None else coefficients,
             current.kind if kind is None else kind,
-            current.note if note is None else note)
+            current.note if note is None else note, current.frequencies)
         return self.materials[name]
 
     def remove(self, name):
@@ -644,25 +697,41 @@ class MaterialLibrary:
                   f"（ファイル冒頭に `# kind: random` と書くか、kind= を指定してください）")
 
         library = cls()
+        header = None
         for row in csv.reader(text.splitlines()):
-            if not row or not row[0].strip() or row[0].lstrip().startswith("#"):
+            if not row or row[0].lstrip().startswith("#"):
                 continue
             cells = [c.strip() for c in row]
+            if len(cells) < 2:
+                continue
 
-            second_is_number = False
-            if len(cells) >= 2:
+            # 「材料名,周波数…」と「番号,材料名,周波数…」の元の列位置を保つ。
+            if header is None and not library.materials:
+                labels = {"material", "name", "材料名"}
+                has_id = cells[1].lower() in labels
+                first_column = 2 if has_id else 1
+                candidates = cells[first_column:]
+                numeric_labels = [_header_hz(cell) for cell in candidates]
+                numbers = [value for value in numeric_labels if value is not None]
+                heading = cells[0].lower() in labels | {"id", "番号", "材料番号", ""}
+                if ((numbers and min(numbers) > MAX_PLAUSIBLE_ABSORPTION)
+                        or (heading and not numbers)):
+                    header = cells
+                    continue
+            if not cells[0]:
+                continue
+
+            if header and header[1].lower() in ("material", "name", "材料名"):
+                start = 2
+            elif header and _header_hz(header[1]) is not None:
+                start = 1
+            else:
                 try:
                     float(cells[1])
-                    second_is_number = True
+                    start = 1
                 except ValueError:
-                    second_is_number = False
-
-            if second_is_number:
-                keys, raw = [cells[0]], cells[1:]
-            elif len(cells) >= 3:
-                keys, raw = [cells[0], cells[1]], cells[2:]
-            else:
-                continue
+                    start = 2
+            keys, raw = cells[:start], cells[start:]
 
             # ★数値でないセルが出たら**そこで打ち切る**（行は捨てない）。
             #   `to_csv()` は吸音率のあとに `kind` と `note` の列を書くので、
@@ -676,18 +745,23 @@ class MaterialLibrary:
                     values.append(float(cell))
                 except ValueError:
                     break
-            if len(values) < 3:
-                continue      # ヘッダ行や説明行（バンドは 6 か 8 なので 3 未満は無い）
-            # ヘッダ行の見出しが数値（`material,63,125,250,...` のように
-            # 中心周波数を列名にしている場合）だと材料として取り込まれてしまう。
-            # 吸音率が 2 を超えることはないので、それで弾く
-            if min(values) > MAX_PLAUSIBLE_ABSORPTION:
+            next_column = len(keys) + len(values)
+            if (header and len(values) < len(raw) and next_column < len(header)
+                    and _header_hz(header[next_column]) is not None):
+                raise ValueError(f"材料 {keys[-1]} の {header[next_column]} の吸音率を数値で入力してください")
+            if not values:
                 continue
-            if band_number is not None:
-                values = (values + [values[-1]] * band_number)[:band_number]
-
+            frequencies = (header_frequencies(header[len(keys):len(keys) + len(values)])
+                           if header else None)
             name = keys[-1]
-            library.add(name, values, kind=resolved, overwrite=True)
+            if band_number is not None and frequencies is None:
+                values = (values + [values[-1]] * band_number)[:band_number]
+            material = library.add(name, values, kind=resolved, overwrite=True,
+                                   frequencies=frequencies)
+            if frequencies is not None and band_number not in (None, material.band_number):
+                selected = material.resample(band_number)
+                library.add(name, selected, kind=resolved, overwrite=True,
+                            frequencies=octave_bands(band_number))
             for alias in keys[:-1]:
                 if alias:
                     library.aliases[alias] = name
@@ -700,19 +774,29 @@ class MaterialLibrary:
         if not names:
             raise ValueError("材料が 1 つもありません")
         band_number = self.materials[names[0]].band_number
-        if frequencies is None:
-            frequencies = octave_bands(band_number)
+        use_material_headers = frequencies is None
+        if use_material_headers:
+            frequencies = self.materials[names[0]].frequencies
+        for material in self.materials.values():
+            if (material.band_number != band_number
+                    or (use_material_headers and material.frequencies is None and frequencies is not None)
+                    or (frequencies is not None and len(frequencies) != band_number)
+                    or (material.frequencies is not None and
+                        (frequencies is None or set(material.frequencies) != set(frequencies)))):
+                raise ValueError(f"材料 {material.name} の周波数が CSV の共通見出しと一致しません")
 
         kinds = {self.materials[n].kind for n in names}
         with open(file_name, "w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
             if len(kinds) == 1:
                 f.write(f"# kind: {kinds.pop()}\n")
-            writer.writerow(["material"] + [f"{v:g}" for v in frequencies]
-                            + ["kind", "note"])
+            labels = ([f"{v:g}" for v in frequencies] if frequencies is not None
+                      else [f"帯域{i + 1}" for i in range(band_number)])
+            writer.writerow(["material"] + labels + ["kind", "note"])
             for name in names:
                 m = self.materials[name]
-                writer.writerow([name] + [f"{c:g}" for c in m.coefficients]
+                values = m.resample(band_number, frequencies=frequencies)
+                writer.writerow([name] + [f"{c:g}" for c in values]
                                 + [m.kind, m.note])
         return file_name
 
@@ -731,12 +815,13 @@ class MaterialLibrary:
         for item in payload.get("materials", []):
             library.add(item["name"], item["coefficients"],
                         item.get("kind", KIND_NORMAL), item.get("note", ""),
-                        overwrite=True)
+                        overwrite=True, frequencies=item.get("frequencies"))
         return library
 
     # ---- 計算側へ渡す ----
     def absorption_table(self, assignment=None, band_number=None, warn=True,
-                         model="impedance", frequencies=None, band_width="1/1"):
+                         model="impedance", frequencies=None, band_width="1/1",
+                         warn_unknown=True):
         """`read_dxffile.read_model(absorption_table=...)` に渡す辞書を作る。
 
         戻り値は {レイヤ名またはキー: ndarray(band_number,)}。
@@ -750,7 +835,7 @@ class MaterialLibrary:
             band_number = max((m.band_number for m in self.materials.values()),
                               default=len(DEFAULT_OCTAVE_BANDS))
 
-        resampled = {m.band_number for m in self.materials.values()} - {band_number}
+        resampled = {m.band_number for m in self.materials.values() if m.frequencies is None} - {band_number}
         if resampled and warn and not is_third_octave(band_width):
             print(f"[absorption] 注意: 材料表は {sorted(resampled)} バンドですが "
                   f"{band_number} バンドで計算します。"
@@ -760,15 +845,19 @@ class MaterialLibrary:
         if model not in ("random", "impedance"):
             raise ValueError(f"未対応の反射方式 {model!r}")
         if frequencies is None:
-            frequencies = octave_bands(band_number)
+            frequencies = frequency_bands(band_number, band_width)
         table = {}
         for name, material in self.materials.items():
-            sampled = Material(name, material.resample(band_number, band_width), material.kind, material.note)
+            values = material.resample(band_number, band_width, frequencies, warn=warn)
+            sampled = Material(name, values, material.kind, material.note)
             if model == "impedance":
                 table[name] = sampled.normal_incidence(warn=warn)
             else:
                 values = sampled.random_incidence()
                 table[name] = limit_random(values, name, np.asarray(frequencies), warn)
+        if warn and warn_unknown and is_third_octave(band_width) and any(
+                m.frequencies is None for m in self.materials.values()):
+            print("[吸音率] 注意: 周波数不明の材料は計算の帯域の順とみなします")
         for alias, target in self.aliases.items():
             if target in table:
                 table[alias] = table[target]

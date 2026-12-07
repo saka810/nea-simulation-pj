@@ -1235,8 +1235,9 @@ def load_model_for(project, verbose=True):
         import absorption as ab
         library = ab.MaterialLibrary.from_file(project.absorption_path,
                                                kind=project.absorption_kind)
-        table = library.absorption_table(project.assignment,
-                                         band_number=project.band_number)
+        table = library.absorption_table(project.assignment, band_number=project.band_number,
+                                         band_width=project.band_width, frequencies=ab.frequency_bands(
+                                             project.band_number, project.band_width, project.band_start))
     # 面数が分からないと反転指定・材料の割り当てを照合できないので、まず一度読む
     first = rd.read_model(project.dxf_path, unit=project.unit, absorption_table=table,
                           orient_normals=project.orient_normals,

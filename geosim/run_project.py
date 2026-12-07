@@ -1644,15 +1644,15 @@ def _absorption_table_for(project, verbose=False, *, calculation=False):
         return None
     import absorption as ab
     frequencies = ab.frequency_bands(project.band_number, project.band_width, project.band_start)
+    timing = getattr(project, "_timing", None)
+    warn_unknown = not getattr(timing, "material_band_notice", False)
     table = ct.absorption_table(library, _assignment_for(project),
                                 factors=ct.factors_for(project, verbose=verbose),
                                 band_number=project.band_number, warn=verbose or calculation,
                                 model=ct.reflection_model(project), frequencies=frequencies,
-                                band_width=project.band_width)
-    timing = getattr(project, "_timing", None)
-    if (table and timing and ab.is_third_octave(project.band_width)
-            and not getattr(timing, "material_band_notice", False)):
-        print("[run] 注意: 材料の吸音率は計算の帯域の順に並んでいるものとして使います")
+                                band_width=project.band_width, warn_unknown=warn_unknown)
+    if (timing and (verbose or calculation) and ab.is_third_octave(project.band_width)
+            and any(m.frequencies is None for m in library.materials.values())):
         timing.material_band_notice = True
     return table
 
@@ -1662,6 +1662,7 @@ def _absorption_stages_for(project):
 
     ★**書き出し専用**（計算には効かない）。失敗しても計算は止めない。
     """
+    import absorption as ab
     import condition_table as ct
 
     try:
@@ -1673,7 +1674,9 @@ def _absorption_stages_for(project):
         return ct.absorption_stages(library, _assignment_for(project),
                                     factors=ct.factors_for(project, verbose=False),
                                     band_number=project.band_number,
-                                    layers=layers, model=ct.reflection_model(project))
+                                    layers=layers, model=ct.reflection_model(project),
+                                    band_width=project.band_width, frequencies=ab.frequency_bands(
+                                        project.band_number, project.band_width, project.band_start))
     except Exception as error:
         print(f"[run] 吸音率の各段を作れませんでした（結果に載せません）: "
               f"{type(error).__name__}: {error}")

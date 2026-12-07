@@ -9166,6 +9166,8 @@ def test_review_regressions():
                 invalid = rejects(run, "壁材", "2")
         check("CSV材料登録で非有限値と帯域を特定", invalid)
         project.absorption_csv = ""
+        # ここからは別条件の1/1計算。直前の1/3用に生成した条件表を引き継がない。
+        project.condition_csv = "直接音用.xlsx"
         project.band_number, project.band_width, project.band_start = 8, "1/1", None
         for key in ("direct_only", "source_on_surface", "two_sided", "statistical", "ray_echogram"):
             with patch.object(project, key, "false"), redirect_stdout(io.StringIO()):
@@ -9266,6 +9268,80 @@ def test_review_regressions():
           all(sr.reflection_energy(0., 0., mode) == 1 for mode in ("impedance", "random")))
 
 
+def test_material_frequencies():
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from openpyxl import Workbook
+    import condition_table as ct
+
+    def rejected(action, *parts):
+        try:
+            action()
+        except ValueError as error:
+            return all(part in str(error) for part in parts)
+        return False
+
+    sample = ab.MaterialLibrary.from_csv(SAMPLE_ABSORPTION)
+    for count in (8, 6):
+        check(f"1/1 の8列を1/3 の{count}帯域で使うと周波数を示して停止",
+              rejected(lambda: sample.absorption_table(band_number=count, band_width="1/3"),
+                       "材料 1", "63, 125, 250", "100, 125, 160", "1/3 オクターブの吸音率"))
+    expected_sample = [.02, .02, .03, .04, .05, .05, .06, .06]
+    check("既存サンプルの8帯域の吸音率を維持",
+          np.array_equal(sample.absorption_table(band_number=8)["1"], expected_sample))
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / "材料.csv"
+        bands = ab.frequency_bands(18, "1/3", 100)
+        values = np.arange(1, 19) / 100
+        labels = ["1k" if hz == 1000 else f"{hz:g}Hz" for hz in bands]
+        path.write_text("id,material," + ",".join(labels[::-1]) + "\n7,試験材,"
+                        + ",".join(map(str, values[::-1])), encoding="utf-8")
+        lib = ab.MaterialLibrary.from_csv(path, kind="normal")
+        check("逆順の1/3表から100～500 Hzを選ぶ", np.array_equal(
+            lib.absorption_table(band_number=8, band_width="1/3")["7"], values[:8]))
+        check("1/3表から1/1の125～4000 Hzを選ぶ", np.array_equal(
+            lib.absorption_table(band_number=6)["試験材"], values[1::3]))
+        check("1/3表にない1/1帯域は理由を示して停止", rejected(
+            lambda: lib.absorption_table(band_number=8), "試験材", "63, 8000 Hz"))
+        check("旧CSV入口も同じ周波数を選び材料番号を維持", np.array_equal(
+            rd.read_absorption_csv(path, 8, "1/3")["7"], values[:8]))
+        target = bands[4:10]
+        stages = ct.absorption_stages(lib, {"壁": "7"}, layers=["壁"], band_number=6,
+                                      band_width="1/3", frequencies=target)
+        check("内訳に指定した開始帯域のカタログ値を記載",
+              np.array_equal(stages["壁"]["catalog"], values[4:10]))
+        project = SimpleNamespace(band_number=6, band_width="1/3", band_start=250)
+        book = Workbook()
+        ct._build_absorption_sheet(book, project, lib)
+        xlsx = Path(folder) / "条件表.xlsx"
+        book.save(xlsx)
+        book.close()
+        reread = ab.MaterialLibrary.from_file(xlsx).get("7")
+        check("既存形式の条件表で見出しと計算値を維持",
+              reread.frequencies == tuple(target) and np.array_equal(
+                  reread.resample(6, "1/3", target), values[4:10]))
+        # 作成側と読取側が同じ誤りをしても通らないよう、独立した既存形式でも照合する。
+        book = Workbook()
+        sheet = book.active
+        sheet.title = ct.ABSORPTION_SHEET
+        sheet.append(["番号", "材料名", "1k", "125Hz", "500", "250", "種類"])
+        sheet.append([2, "旧表", .7, .1, .5, .3, "垂直入射"])
+        book.save(xlsx)
+        book.close()
+        material = ab.MaterialLibrary.from_file(xlsx).get("2")
+        check("既存条件表の文字見出しを列順によらず照合", np.array_equal(
+            material.resample(4, frequencies=[125, 250, 500, 1000]), [.1, .3, .5, .7]))
+        path.write_text("material,帯域A,125,帯域C\n壁,0.1,0.2,0.3", encoding="utf-8")
+        material = ab.MaterialLibrary.from_csv(path, kind="normal").get("壁")
+        check("一部が読めない旧見出しは周波数不明として入力順を維持",
+              material.frequencies is None and
+              np.array_equal(material.resample(3, "1/3"), [.1, .2, .3]))
+        octave = ab.Material("端", [.4, .2, .3], frequencies=[500, 125, 250])
+        check("1/1 の逆順表でも端値を伸ばす", np.array_equal(
+            octave.resample(4, frequencies=[63, 125, 250, 500]), [.2, .2, .3, .4]))
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -9300,7 +9376,8 @@ def main():
                test_reflection_filter_and_contribution, test_plane_matching,
                test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models,
                test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber, test_wedge_room,
-               test_ray_echogram, test_sectioned_material_values, test_cli_progress, test_review_regressions):
+               test_ray_echogram, test_sectioned_material_values, test_cli_progress, test_review_regressions,
+               test_material_frequencies):
         fn()
 
     failed = [name for name, ok in _results if not ok]
