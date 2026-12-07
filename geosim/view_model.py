@@ -315,14 +315,14 @@ void main(){
 }`,`
 precision mediump float;
 varying vec3 vN; varying vec3 vC; varying vec3 vToEye;
-uniform float uBackMark;
+uniform float uBackMark; uniform float uAlpha;
 void main(){
   vec3 n=normalize(vN); vec3 e=normalize(vToEye);
   float facing=dot(n,e);
   float lambert=abs(facing)*0.72+0.28;
   vec3 base=vC;
   if(facing<0.0 && uBackMark>0.5){ base=vec3(0.76,0.27,0.24); }
-  gl_FragColor=vec4(base*lambert,1.0);
+  gl_FragColor=vec4(base*lambert,uAlpha);
 }`);
 
 const progLine=program(`
@@ -417,6 +417,71 @@ function drawPoints(buf,count,color,size,mvp){
   gl.drawArrays(gl.POINTS,0,count);
 }
 
+function setupGrid(g){
+  if(!g) return null;
+  const box=document.createElement("div");
+  document.getElementById("fname").after(box);
+  function select(title,options){
+    const label=document.createElement("label"), input=document.createElement("select");
+    label.textContent=title;
+    for(const value of options) input.add(new Option(value,value));
+    label.append(input); box.append(label); return input;
+  }
+  const keys=Object.keys(g.datasets).sort((a,b)=>Number(b.startsWith("合算"))-Number(a.startsWith("合算")));
+  const dataset=select("音源・方式 ",keys), band=select("帯域 ",g.columns);
+  const legend=document.createElement("div");
+
+  const bar=document.createElement("div");
+  const rgb=c=>"rgb("+c.map(x=>Math.round(x*255)).join(",")+")";
+  bar.style.cssText="height:10px;background:linear-gradient(to right,"+
+    g.palette.filter((c,i)=>i%16===0 || i===255).map(rgb).join(",")+")";
+  box.append(bar,legend);
+  const order=[0,1,2,0,2,3], positions=buffer(g.tiles.flatMap(q=>order.flatMap(i=>q[i])));
+  const colors=gl.createBuffer();
+  const prog=program("attribute vec3 aPos,aColor;uniform mat4 uMVP;varying vec3 col;void main(){col=aColor;gl_Position=uMVP*vec4(aPos,1.);}",
+                     "precision mediump float;varying vec3 col;void main(){gl_FragColor=vec4(col,1.);}");
+  function recolor(){
+    const adjusted=dataset.value.endsWith("_目標から逆算");
+    const k=band.selectedIndex, [lo,hi]=adjusted?g.target_limits:g.limits;
+    legend.textContent=(g.relative && !adjusted ? "相対 " : "")+lo.toFixed(1)+" ～ "+hi.toFixed(1)+" dB";
+    const scale=adjusted?g.target_scale:g.scale;
+    if(scale){
+      bar.style.display="none";
+      legend.replaceChildren(document.createTextNode((g.relative && !adjusted ? "相対 " : "")+"dB "));
+      scale.labels.forEach((label,i)=>{
+        const item=document.createElement("span"), chip=document.createElement("span");
+        item.style.whiteSpace="nowrap";
+        chip.style.cssText="display:inline-block;width:1em;height:1em;background:"+scale.colors[i];
+        item.append(chip,document.createTextNode(" "+label+" ")); legend.append(item);
+      });
+    }
+    const colorsByStep=scale && scale.colors.map(hex=>[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255));
+    const values=g.datasets[dataset.value].flatMap(row=>{
+      const i=Math.round(255*Math.max(0,Math.min(1,(row[k]-lo)/(hi-lo))));
+      let c=g.palette[i];
+      if(scale){
+        const x=Number(row[k]), edges=scale.edges;
+        const next=edges.findIndex(edge=>x<edge);
+        const index=x===hi?edges.length-1:next<0?edges.length:next;
+        c=colorsByStep[index];
+      }
+      if(row[k]===null) c=[211/255,211/255,211/255];
+      return order.flatMap(()=>c);
+    });
+    gl.bindBuffer(gl.ARRAY_BUFFER,colors);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(values),gl.DYNAMIC_DRAW);
+  }
+  recolor();
+  for(const input of [dataset,band]) input.onchange=()=>{recolor();draw();};
+  return mvp=>{
+    gl.useProgram(prog);
+    gl.uniformMatrix4fv(gl.getUniformLocation(prog,"uMVP"),false,mvp);
+    bindAttr(prog,"aPos",positions,3); bindAttr(prog,"aColor",colors,3);
+    gl.drawArrays(gl.TRIANGLES,0,g.tiles.length*6);
+  };
+}
+const gridPainter=setupGrid(DATA.grid);
+
 function draw(){
   const dpr=Math.min(window.devicePixelRatio||1,2);
   const w=canvas.clientWidth, h=canvas.clientHeight;
@@ -431,8 +496,15 @@ function draw(){
   const view=mLookAt(eye,cam.target,[0,0,1]);
   const mvp=mMul(proj,view);
 
+  if(gridPainter) gridPainter(mvp);
   if(document.getElementById("cbFaces").checked){
     gl.useProgram(progFace);
+    gl.uniform1f(gl.getUniformLocation(progFace,"uAlpha"),gridPainter ? 0.18 : 1);
+    if(gridPainter){
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+    }
     gl.uniformMatrix4fv(gl.getUniformLocation(progFace,"uMVP"),false,mvp);
     gl.uniform3fv(gl.getUniformLocation(progFace,"uEye"),eye);
     gl.uniform1f(gl.getUniformLocation(progFace,"uBackMark"),
@@ -446,6 +518,8 @@ function draw(){
       if(visible[i] && L.faceCount>0) gl.drawArrays(gl.TRIANGLES,L.faceStart,L.faceCount);
     });
     gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
   }
   if(document.getElementById("cbEdges").checked)
     DATA.layers.forEach((L,i)=>{
@@ -529,16 +603,22 @@ requestAnimationFrame(draw);
 """
 
 
-def export_html(model, out_path, title="", subtitle=""):
+def export_html(model, out_path, title="", subtitle="", grid=None):
     """DxfModel を自己完結 HTML に書き出す。
 
     title    … ブラウザのタブに出る名前
     subtitle … パネル上部に出す説明（元の DXF ファイル名など）
     """
     payload = build_payload(model)
+    if grid is not None:
+        from grid_view import tiles
+        from matplotlib import colormaps
+        palette = colormaps["viridis"](np.linspace(0, 1, 256))[:, :3].tolist()
+        payload["grid"] = {**grid, "tiles": tiles(grid).tolist(), "palette": palette}
+        payload["summary"] = grid["model_summary"]
     payload["title"] = subtitle or title
     html = (HTML_TEMPLATE
-            .replace("__DATA__", json.dumps(payload, ensure_ascii=False))
+            .replace("__DATA__", json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c"))
             .replace("__TITLE__", "NEA GeoSim — " + (title or "モデルビューア")))
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(html)
@@ -548,14 +628,19 @@ def export_html(model, out_path, title="", subtitle=""):
 def view(dxf_path, out_path=None, absorption=None, unit=None,
          orient_normals="cad", open_browser=True):
     """DXF を読み込んで 3D ビューアの HTML を書き出し、ブラウザで開く。"""
-    model = rd.read_model(dxf_path, unit=unit, absorption_table=absorption,
-                          orient_normals=orient_normals)
+    grid = None
+    if os.path.isdir(dxf_path) or str(dxf_path).lower().endswith(".json"):
+        import grid_view
+        model, grid = grid_view.read(dxf_path)
+    else:
+        model = rd.read_model(dxf_path, unit=unit, absorption_table=absorption,
+                              orient_normals=orient_normals)
     base = os.path.splitext(os.path.basename(dxf_path))[0]
     if out_path is None:
         out_path = os.path.join(os.path.dirname(os.path.abspath(dxf_path)),
                                 base + "_view.html")
     export_html(model, out_path, title=f"{base} モデルビューア",
-                subtitle=os.path.basename(dxf_path))
+                subtitle=os.path.basename(dxf_path), grid=grid)
     print(f"\n[view_model] 書き出しました: {out_path}")
     if open_browser:
         webbrowser.open("file:///" + os.path.abspath(out_path).replace("\\", "/"))
@@ -564,7 +649,7 @@ def view(dxf_path, out_path=None, absorption=None, unit=None,
 
 def main():
     p = argparse.ArgumentParser(description="DXF モデルの 3D ビューア（HTML を書き出す）")
-    p.add_argument("dxf", help="DXF ファイル")
+    p.add_argument("dxf", help="DXF、結果フォルダ、または条件別の客席音圧分布.json")
     p.add_argument("--out", help="出力する HTML のパス")
     p.add_argument("--absorption", help="吸音率 CSV")
     p.add_argument("--unit", help="'mm' / 'm' など。省略すると $INSUNITS から自動判定")

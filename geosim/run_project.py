@@ -283,6 +283,22 @@ def run(project, verbose=True, make_figures=True, progress=None,
         for source in sources:
             for patch in project._openings.patches:
                 patch.outward(source)
+    if grid_enabled:
+        import json
+        with open(project.path(receiver_grid.FILENAME), encoding="utf-8-sig") as stream:
+            grid_spec = json.load(stream)
+        seat_layer = grid_spec.get("layer")
+        if seat_layer is not None:
+            model = _model_for(project)
+            if seat_layer not in model.face_layers:
+                raise ValueError(f"DXF に客席面レイヤ {seat_layer!r} がありません")
+            if opening_spec and seat_layer in opening_spec[0]:
+                raise ValueError("客席面と開口に同じレイヤは指定できません")
+            if opening_spec is None:
+                project._openings = opening_flux.Openings([], [], range(len(model.mesh)))
+            project._openings.retained = [i for i in project._openings.retained
+                                          if model.face_layers[i] != seat_layer]
+            project._opening_layers = [*getattr(project, "_opening_layers", []), seat_layer]
     if project.ray_echogram and not project.direct_only:
         import absorption as ab
         import ray_echogram as echo
@@ -304,7 +320,8 @@ def run(project, verbose=True, make_figures=True, progress=None,
     if grid_enabled:
         if not sources:
             raise ValueError("格子計算の音源を指定するか DXF に src 点を置いてください")
-        project._grid = receiver_grid.load(project, _model_for(project), sources)
+        project._grid_planes = receiver_grid.prepare(project, _model_for(project), sources, grid_spec)
+        project._grid = np.concatenate([p.points for p in project._grid_planes])
         pairs = len(sources) * len(project._grid)
         message = f"受音点格子 {len(project._grid)} 点 × 音源 {len(sources)} 点。"
         if opening_spec is not None:
@@ -315,6 +332,8 @@ def run(project, verbose=True, make_figures=True, progress=None,
         print("[run] " + message)
         if progress:
             progress(message, None)
+    from grid_distribution import clear_previous
+    clear_previous(project)
     names = [f"src{k + 1}" for k in range(len(sources))]
     project._source_attributes = sa.read_attributes(project.folder, names)
     if len(sources) > 1:
@@ -327,9 +346,8 @@ def run(project, verbose=True, make_figures=True, progress=None,
         result["shelves"] = [None]
         sa.write_snapshot(project.result_path("source_attributes"), project._source_attributes)
     if grid_enabled:
-        for index, item in enumerate(result.get("source_results", [result])):
-            shelf = _sub_source(project, index, sources[index]) if len(sources) > 1 else project
-            receiver_grid.write_results(shelf, item, make_figures)
+        from grid_distribution import write as write_distribution
+        write_distribution(project, result, project._grid_planes, grid_spec, make_figures)
     elapsed = perf_counter() - timing.start
     rows = timing.rows(project, len(sources), elapsed)
     if opening_spec is not None:
@@ -503,7 +521,8 @@ def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths,
                            project.prefixed("格子音圧分布.png"))
     if os.path.isfile(old_map):
         os.remove(old_map)
-    if openings is None and len(receivers) <= 1:
+    has_opening_points = openings is not None and bool(openings.patches)
+    if not has_opening_points and len(receivers) <= 1:
         # 1 点でも `結果/rec1/` に入れる（点数によって置き場が変わらないように）
         result = _run_one(_sub_project(project, 0),
                           receivers[0] if receivers else None,
@@ -518,7 +537,7 @@ def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths,
 
     # ★保存した経路が全受音点ぶんそろっていれば、音線追跡そのものを省く（F-9）。
     #   吸音材だけ変えた計算はここで終わり（あとはエネルギーの掛け算だけ）
-    if openings is None and (project.direct_only or
+    if not has_opening_points and (project.direct_only or
                              (reuse_paths and _paths_ready(project, receivers, verbose=verbose))):
         results, shared_statistical = [], getattr(project, "_statistical", None)
         for k, point in enumerate(receivers):
@@ -579,7 +598,7 @@ def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths,
         # 軌跡は受音点に依らないので `結果/` 直下に 1 つだけ置く。
         # `clear_results` のあとに置かないと消される
         recorder.save_npz(project.result_path("raylog"), original_faces=openings.retained if openings else None)
-    if openings is not None:
+    if openings is not None and openings.patches:
         started = perf_counter()
         opening_statistics = _opening_results(project, model, source, traced, len(receivers), progress)
         project._timing.opening_seconds += perf_counter() - started

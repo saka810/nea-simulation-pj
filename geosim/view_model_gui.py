@@ -1960,7 +1960,7 @@ def patch_outline_actor(plotter, triangles, colour=PATCH_EDGE_COLOR,
 def build_plotter(model, title="モデルビューア", off_screen=False,
                   show_normals=True, normal_ratio=0.06, window_size=(1280, 860),
                   opacity=1.0, show_bounds=True, show_summary=True,
-                  layer_opacity=None, panel=True, screen=None):
+                  layer_opacity=None, panel=True, screen=None, grid=None):
     """DxfModel から Plotter を組み立てて返す（show() はしない）。
 
     opacity … 面の不透明度。音線を重ねるときは 0.15 くらいにすると中が見える
@@ -1977,6 +1977,8 @@ def build_plotter(model, title="モデルビューア", off_screen=False,
     {レイヤ名: {'face', 'edge', 'arrow', 'colour', 'opacity'}} で、
     あとから不透明度や表示を変えるのに使う（`add_opacity_control` が利用する）。
     """
+    if grid is not None:
+        opacity = 0.18
     layer_opacity = dict(layer_opacity or {})
     mesh = model.mesh
     if not mesh:
@@ -2088,6 +2090,9 @@ def build_plotter(model, title="モデルビューア", off_screen=False,
                                         colour=LAYER_PALETTE[i % len(LAYER_PALETTE)]),
                          callback)
 
+    if grid is not None:
+        import grid_view
+        grid_view.attach(plotter, panel, grid)
     plotter.view_isometric()
     # あとから不透明度や表示を変えられるよう、レイヤごとの actor を Plotter に持たせる。
     # pyvista は新しい公開属性の追加を禁じているので、専用の API を使う
@@ -2260,13 +2265,18 @@ def _visibility_callback(plotter, face_actor, arrow_actor, state,
 def view(dxf_path, absorption=None, unit=None, orient_normals="cad",
          screenshot=None, show_normals=True, opacity=1.0, layer_opacity=None):
     """DXF を読み込んで 3D ビューアのウィンドウを開く。"""
-    model = rd.read_model(dxf_path, unit=unit, absorption_table=absorption,
-                          orient_normals=orient_normals)
+    grid = None
+    if os.path.isdir(dxf_path) or str(dxf_path).lower().endswith(".json"):
+        import grid_view
+        model, grid = grid_view.read(dxf_path)
+    else:
+        model = rd.read_model(dxf_path, unit=unit, absorption_table=absorption,
+                              orient_normals=orient_normals)
     base = os.path.splitext(os.path.basename(dxf_path))[0]
     plotter = build_plotter(model, title=f"{base} モデルビューア", screen="model",
                             off_screen=screenshot is not None,
                             show_normals=show_normals, opacity=opacity,
-                            layer_opacity=layer_opacity)
+                            layer_opacity=layer_opacity, grid=grid)
     if screenshot is None:
         add_opacity_control(plotter, font=japanese_font())
         panel = control_panel(plotter)
@@ -2287,7 +2297,7 @@ def view(dxf_path, absorption=None, unit=None, orient_normals="cad",
 def main():
     p = argparse.ArgumentParser(
         description="DXF モデルの 3D ビューア（PyVista のネイティブウィンドウ）")
-    p.add_argument("dxf", help="DXF ファイル")
+    p.add_argument("dxf", help="DXF、結果フォルダ、または条件別の客席音圧分布.json")
     p.add_argument("--absorption", help="吸音率 CSV")
     p.add_argument("--unit", help="'mm' / 'm' など。省略すると $INSUNITS から自動判定")
     p.add_argument("--orient-normals", default="cad",

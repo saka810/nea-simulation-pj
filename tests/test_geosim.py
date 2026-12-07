@@ -7868,8 +7868,9 @@ def test_grid_and_direct():
         check("直接音の追跡時間は0", info()["追跡 の状態"] == "未実行" and float(info()["追跡 [s]"]) == 0)
         with next(root.rglob("*受音点格子音圧.csv")).open(encoding="utf-8-sig") as stream:
             header, *rows = csv.reader(stream)
-        check("座標付き周波数横並び表", len(rows) == 6 and header[-1] == "Lp_8000Hz_dB"
+        check("座標付き周波数横並び表", len(rows) == 6 and header[-3:] == ["Lp_8000Hz_dB", "Lp_OA_dB", "LpA_OA_dB"]
               and np.allclose(np.asarray([row[1:4] for row in rows], float), expected))
+        check("水平格子の従来の125 Hz列名", "Lp_125Hz_dB" in header)
         project.direct_only = False
         rp.clear_model_cache()
         with redirect_stdout(log), patch.object(lr, "loop", wraps=lr.loop) as trace:
@@ -9342,6 +9343,165 @@ def test_material_frequencies():
             octave.resample(4, frequencies=[63, 125, 250, 500]), [.2, .2, .3, .4]))
 
 
+def test_seat_distribution():
+    """客席面・自由音場・二音源・極座標変換を解析値と照合する。"""
+    import json
+    import tempfile
+    from contextlib import redirect_stdout
+    from pathlib import Path
+    from unittest.mock import patch
+    import dxf_faces
+    import grid_distribution as distribution
+    import grid_view
+    import polar_to_directivity as polar
+    import project as pj
+    import receiver_grid as grid
+    import run_project as rp
+    import source_attributes as sa
+    import view_model
+    import view_model_gui as vg
+
+    print("\n[客席面] 面内距離、合算、逆算と表示")
+    room = rd.DxfModel()
+    vertices = [[0,0,0], [2,0,0], [2,1.6,1.2], [0,1.6,1.2]]
+    spec = {"planes": [{"name": "傾斜", "vertices": vertices}], "spacing": .5,
+            "ear_height": 1, "margin": .25}
+    plane, = grid.prepare(None, room, [], spec)
+    expected = [[x, .8*v, 1+.6*v] for v in (.25,.75,1.25,1.75) for x in (.25,.75,1.25,1.75)]
+    check("傾斜面の縁から0.25 m、面内0.5 m間隔の16点と鉛直耳高さ", np.allclose(plane.points, expected))
+    vertices[-1][-1] += .1
+    try:
+        grid.prepare(None, room, [], spec)
+        check("非平面を拒否", False)
+    except ValueError as error:
+        check("非平面を拒否", "同一平面" in str(error))
+    spec["planes"][0]["vertices"] = [[0,0,0],[2,0,0],[2,1,0],[1,1,0],[1,2,0],[0,2,0]]
+    check("凹形客席の切り欠きに点を置かない", len(grid.prepare(None, room, [], spec)[0].points) == 12)
+
+    frequencies = np.array([500, 1000, 2000])
+    masks = distribution.range_masks({"ranges": [[1000, 2000]]}, frequencies, ab.BAND_WIDTH_OCTAVE)
+    correction = distribution.a_correction(frequencies)
+    values = distribution.totals(np.array([[100., 80., 80.]]), correction, masks.values())
+    check("範囲の両端の80 dBを足すと83.01 dB", np.isclose(values[0,-2], 83.0103))
+    check("範囲のA特性は補正後のエネルギー和", abs(values[0,-1] -
+          10*np.log10(1e8 + 10**(81.2/10))) < .03)
+    try:
+        distribution.range_masks({"ranges": [[1200, 1300]]}, frequencies, ab.BAND_WIDTH_OCTAVE)
+        check("該当帯域なしを拒否", False)
+    except ValueError as error:
+        check("該当帯域なしを拒否", "呼び中心周波数" in str(error))
+    scale = distribution.stepped_scale([100,118], 3)
+    check("段階色の範囲外と境界の所属", np.array_equal(distribution.color_indices(
+          np.array([80.,99.99,100.,102.99,103.,118.,118.01,150.]), scale), [0,0,1,1,2,6,7,7]))
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        h, v, pattern = [root / n for n in ("h.csv", "v.csv", "d.csv")]
+        h.write_text("angle_deg,1000\n0,0\n90,-10\n180,-30\n")
+        v.write_text("angle_deg,1000\n0,0\n90,-20\n")
+        with redirect_stdout(io.StringIO()) as message:
+            polar.convert(h, v, pattern, step=45)
+        d = sa.Directivity(pattern)
+        levels = d.levels([[1,0,0], [0,1,0], [0,-1,0], [0,0,1], [0,0,-1], [-1,0,0]],
+                          [1000], 0, 0)[:,0]
+        check("軸上・水平・垂直・背面の実測値と片側対称", np.allclose(levels, [0,-10,-10,-20,-20,-30])
+              and "対称" in message.getvalue())
+        corners = np.array([[0,0,0],[1,0,0],[1,1,0],[0,1,0]])
+        dxf_faces.write_faces_dxf(root/"room.dxf", [], insunits=6,
+                                  triangles=[("seat", corners[i]) for i in ([0,1,2],[0,2,3])],
+                                  points=[("src", [.5,.5,-1]), ("src", [.5,.5,-1])])
+        project = pj.Project(folder, dxf="room.dxf", direct_only=True, level_method="both",
+                             two_sided=True, source_combination="個別のみ", max_time=.03)
+        project.save()
+        saved = (root / pj.PROJECT_FILE).read_bytes()
+        (root/grid.FILENAME).write_text(json.dumps({"layer":"seat","margin":.5,"ear_height":1,
+                                                   "target":{"level_db":105}}), encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            result = rp.run(project, make_figures=False)
+        model, data = grid_view.read(root / pj.RESULT_DIR)
+        datasets = {k: np.asarray(v)[0] for k,v in data["datasets"].items()}
+        single = datasets["src1 energy"][:-2]
+        air = result["atmosphere"]
+        f = result["frequencies"]
+        m = air.absorption_coefficient(ab.exact_midband(f))
+        reference = -10*np.log10(4*np.pi*4) - 20*m/np.log(10) + 10*np.log10(air.density*air.sound_velocity/400)
+        check("透明なDXF客席の裏から2 mの自由音場に届く", data["planes"][0]["name"] == "seat_1"
+              and np.allclose(single, reference))
+        check("同距離二音源のエネルギー和は単独＋3.0103 dB",
+              np.allclose(datasets["合算 energy"][:-2], single + 10*np.log10(2)))
+        check("同距離二音源の複素和は単独＋6.0206 dB",
+              np.allclose(datasets["合算 coherent"][:-2], single + 20*np.log10(2)))
+        items = [r.get("results", [r])[0] for r in result["source_results"]]
+        k = list(f).index(1000)
+        delayed = distribution._mixed(items, [0,.0005], project, f, ["coherent"])
+        check("半周期の電気遅延で1 kHz帯域の干渉が低下",
+              delayed["coherent"][k] < datasets["合算 coherent"][k] - 8)
+        nominal_a = np.array([-26.2,-16.1,-8.6,-3.2,0,1.2,1,-1.1])
+        weights = dict(zip([63,125,250,500,1000,2000,4000,8000], nominal_a))
+        check("OAは帯域のエネルギー合計", np.isclose(datasets["src1 energy"][-2],
+              10*np.log10(sum(10**(single/10)))))
+        check("A特性OAは規格の丸め表と0.1 dB以内", abs(datasets["src1 energy"][-1] -
+              10*np.log10(sum(10**((single+[weights[b] for b in f])/10)))) < .1)
+        check("相対PWLから逆算した合算分布が105 dB、設定は元のまま",
+              np.isclose(datasets["合算 energy_目標から逆算"][-2],105)
+              and (root/pj.PROJECT_FILE).read_bytes() == saved)
+        delta = distribution.target_offset({"level_db":105}, ["Lp_OA_dB"], ["前","後"], np.array([[80],[90]]))
+        check("不均一な2点の目標はエネルギー平均", np.isclose(delta,105-10*np.log10(5.5e8)))
+        html = root/"result.html"
+        view_model.export_html(model, html, grid=data)
+        page = html.read_text("utf-8")
+        check("HTMLに面タイル・切替・色目盛りを保存", all(s in page for s in
+              ('"palette"', '"tiles"', "合算 coherent", "LpA_OA", "band.selectedIndex")))
+        plotter = vg.build_plotter(model, grid=data, off_screen=True, panel=True)
+        try:
+            controls = {control["label"]: control for control in vg.control_panel(plotter).controls}
+            controls["音源・合算方式"]["set"](2)
+            controls["帯域・OA・範囲"]["set"](len(data["columns"])-2)
+            check("PyVistaの非表示画面で目標分布・OAに切替", np.allclose(
+                plotter.scalar_bars["Lp [dB]"].GetLookupTable().GetRange(), data["target_limits"]))
+        finally:
+            plotter.close()
+        from openpyxl import load_workbook
+        book = load_workbook(next((root/pj.RESULT_DIR).glob("*受音点格子音圧.xlsx")), read_only=True)
+        try:
+            header, row = list(book.active.values)
+            check("Excelに面名、座標と数値の帯域・OA", row[header.index("面名")] == "seat_1"
+                  and isinstance(row[header.index("Lp_1000Hz_dB")], float))
+        finally:
+            book.close()
+        check("相対分布と目標分布で各々30 dBの目盛り", np.isclose(np.diff(data["limits"])[0],30)
+              and np.isclose(np.diff(data["target_limits"])[0],30)
+              and data["target_limits"][1] > data["limits"][1] + 50)
+        (root/grid.FILENAME).write_text(json.dumps({"layer":"seat","margin":.5,"ear_height":1,
+                                                   "color_range":[100,118], "color_step":3,
+                                                   "ranges":[[1000,10000]]}), encoding="utf-8")
+        project.direct_only, project.nref, project.rays = False, 2, 30
+        project.nref_mode = project.rays_mode = "manual"
+        project.level_method = "energy"
+        with redirect_stdout(io.StringIO()):
+            reflected = rp.run(project, make_figures=False)
+        _, updated = grid_view.read(root/pj.RESULT_DIR)
+        check("反射ありでも同じ客席面を素通しにする", np.array_equal(
+              reflected["source_results"][0]["pulses"].reflection_count, [0])
+              and np.allclose(updated["datasets"]["合算 energy"][0][:-2], datasets["合算 energy"]))
+        check("範囲列と目標逆算を表示データと照合", updated["columns"][-2:] ==
+              ["Lp_1000-10000Hz_dB", "LpA_1000-10000Hz_dB"] and np.isclose(
+              distribution.target_offset({"level_db":105, "band":"1000-10000"}, updated["columns"],
+                                         ["seat_1"], np.array(updated["datasets"]["合算 energy"])),
+              105-updated["datasets"]["合算 energy"][0][-2]))
+        stepped_plot = vg.build_plotter(model, grid=updated, off_screen=True, panel=True)
+        try:
+            control = next(c for c in vg.control_panel(stepped_plot).controls if c["label"] == "帯域・OA・範囲")
+            control["set"](len(updated["columns"])-1)
+            lut = stepped_plot.scalar_bars["Lp [dB]"].GetLookupTable()
+            check("3D段階凡例の全ラベルを範囲切替後も表示", [lut.GetAnnotation(i)
+                  for i in range(lut.GetNumberOfAnnotatedValues())] == scale["labels"])
+        finally:
+            stepped_plot.close()
+        check("方式変更後は新しい固定目盛りと今回の結果だけ", updated["limits"] == [100.,118.]
+              and not list((root/pj.RESULT_DIR).rglob("*目標から逆算*"))
+              and not list((root/pj.RESULT_DIR).rglob("*格子音圧_coherent.csv")))
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -9377,7 +9537,7 @@ def main():
                test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models,
                test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber, test_wedge_room,
                test_ray_echogram, test_sectioned_material_values, test_cli_progress, test_review_regressions,
-               test_material_frequencies):
+               test_material_frequencies, test_seat_distribution):
         fn()
 
     failed = [name for name, ok in _results if not ok]

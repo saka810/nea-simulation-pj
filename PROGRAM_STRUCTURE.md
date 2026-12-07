@@ -3025,3 +3025,13 @@ Edge / Chrome の**アプリ窓**（`--app=`）で開く。**追加のライブ�
 - `path_cache` 版4は、追跡距離と放射法線（全球なら空配列）を記録する。`procedure.process` と全受音点の再利用判定で同じ指紋を用いる。
 - `run_project.run` は真偽設定の型を検査し、今回作った音源・合成フォルダを返す。`run_conditions` は各フォルダを出力した条件だけで比較表と Excel を作り、CLI の経路再利用指定を各実行へ渡す。
 - `tests/test_geosim.py` の `test_review_regressions` で評価12件を検証。全1389項目。
+
+### 客席分布（SoundVision 比較）
+
+| ファイル | 役割 |
+|---|---|
+| `receiver_grid.py` | 水平・多角形・DXF の同一平面パッチから面内格子、耳位置、所属面と座標軸を作る |
+| `run_project.py` / `project.py` | 客席レイヤの透明化、音源ごとの計算と合算出力、条件別結果名 |
+| `grid_distribution.py` | 保存前のパルスから方式別に合算し、従来名の帯域列、OA・指定範囲の Z/A 合計の CSV・Excel・図、目標 PWL と表示データを作成 |
+| `grid_view.py` / `view_model.py` / `view_model_gui.py` | 結果スナップショットからモデルと面タイルを復元し、HTML / PyVista で音源・方式・帯域・範囲を選択。段階色は 2D 図と共通の境界・ラベル・色を使用 |
+| `polar_to_directivity.py` | 直交二断面の相対 dB 表を `source_attributes.Directivity` 用の完全角度格子に変換 |

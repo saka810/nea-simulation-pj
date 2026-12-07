@@ -408,7 +408,7 @@ class SetupWindow:
         ttk.Checkbutton(frame, text="直接音のみ（反射を計算しない）",
                         variable=self.vars["direct_only"]).grid(row=6, column=1, sticky="w", padx=8)
 
-        ttk.Button(frame, text="水平格子の入力ファイルを編集",
+        ttk.Button(frame, text="受音点格子（水平・客席面）を編集",
                    command=self._edit_receiver_grid).grid(row=6, column=2, sticky="w")
 
     def _edit_receiver_grid(self):
@@ -431,7 +431,7 @@ class SetupWindow:
                 with path.open("x", encoding="utf-8") as stream:
                     json.dump(spec, stream, indent=2)
             subprocess.Popen(["notepad.exe", str(path)])
-            self.status.config(text="格子ファイルがある間は受音点に水平格子を使い、通常の受音点は計算しません"
+            self.status.config(text="格子が有効な間はファイルで指定した格子点を受音点に使います"
                                     "（止めるときは \"enabled\": false）")
         except (OSError, ValueError, TypeError) as error:
             messagebox.showerror("受音点格子", str(error))
