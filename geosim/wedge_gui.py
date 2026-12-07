@@ -34,7 +34,7 @@ from wedge_shell import Page, PageStack, StepRail
 
 
 # 配る EXE の版（窓の表題と EXE のフォルダ名 吸音楔計算_v1_0 に使う。tools/wedge_gui.spec が読む）
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 PROJECT_FILTER = "吸音楔プロジェクト (*.json);;すべてのファイル (*)"
 FORMATS = (("pdf", "PDF（全ページ）"), ("png", "PNG（ページごと）"),
            ("excel", "Excel"), ("csv", "CSV"))
