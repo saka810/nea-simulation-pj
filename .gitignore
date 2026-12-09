@@ -51,3 +51,6 @@ venv/
 # EXE 化の作業場所（tools/build_wedge_exe.py）
 /dist/
 /build/
+
+# 画面操作の写真（物件の画面が写る）
+tools/gll_sv/_shots/

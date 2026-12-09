@@ -3039,3 +3039,7 @@ Edge / Chrome の**アプリ窓**（`--app=`）で開く。**追加のライブ�
 | `grid_distribution.py` | 保存前のパルスから方式別に合算し、従来名の帯域列、OA・指定範囲の Z/A 合計の CSV・Excel・図、目標 PWL と表示データを作成 |
 | `grid_view.py` / `view_model.py` / `view_model_gui.py` | 結果スナップショットからモデルと面タイルを復元し、HTML / PyVista で音源・方式・帯域・範囲を選択。段階色は 2D 図と共通の境界・ラベル・色を使用 |
 | `polar_to_directivity.py` | 直交二断面の相対 dB 表を `source_attributes.Directivity` 用の完全角度格子に変換。全周垂直表は上下の背面も補間し、±90° 表は従来の後方推定を使う。真後ろは水平値を採用し、断面間の差が 1 dB 超なら帯域と差を表示 |
+
+## GLLViewer・SoundVision の画面操作（2026-12-09）
+
+`tools/gll_sv/` に置く（geosim 本体ではない。pywinauto を使うので別の `.venv`）。GLLViewer からポーラー・感度の表を書き出して `polar_to_directivity.py` で `指向性.csv` を作る `export_all.py`、距離の検討用の `distance_study.py`・`distance_compare.py`、SoundVision を座標クリックで操作する `sv.py`。操作の前に `overlay.py` の帯を出す。手順・分かったこと・未決事項は同フォルダの `README.md`。

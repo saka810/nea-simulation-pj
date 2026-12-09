@@ -1,0 +1,8 @@
+# 画面操作用の専用環境（geosim 本体の .venv とは分ける）
+#   py -3.10 -m venv tools\gll_sv\.venv
+#   tools\gll_sv\.venv\Scripts\python -m pip install -r tools\gll_sv\requirements.txt
+comtypes==1.5.0
+pillow==12.3.0
+pywin32==312
+pywinauto==0.6.9
+six==1.17.0
