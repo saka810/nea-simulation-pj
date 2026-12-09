@@ -83,6 +83,7 @@ THIRD_OCTAVE_NOMINAL = (
 
 # 基準の 1000 Hz から 3 格子おきが 1/1 の呼び値。
 OCTAVE_NOMINAL = frozenset(THIRD_OCTAVE_NOMINAL[THIRD_OCTAVE_NOMINAL.index(1000) % 3::3])
+_OCTAVE_NOMINAL_ASCENDING = tuple(sorted(OCTAVE_NOMINAL))
 THIRD_ONLY_NOMINAL = frozenset(THIRD_OCTAVE_NOMINAL) - OCTAVE_NOMINAL
 
 
@@ -149,7 +150,7 @@ def band_edges(centres, band_width=BAND_WIDTH_OCTAVE, exact=True):
 
 
 def frequency_bands(band_number, band_width=BAND_WIDTH_OCTAVE, start=None):
-    """計算に使う帯域の中心周波数。
+    """帯域を識別する呼び中心周波数。
 
     引数:
         band_number  バンド数
@@ -158,22 +159,36 @@ def frequency_bands(band_number, band_width=BAND_WIDTH_OCTAVE, start=None):
                      None ならオクターブは従来どおり（8→63、6→125）、
                      1/3 は 100 Hz から
 
-    ★1/3 のときは**呼び値の表**（`THIRD_OCTAVE_NOMINAL`）から連続して取る。
+    呼び値の表から連続して取る。1/1 の start は最寄りの呼び値から
+    1/6 オクターブ未満の範囲で指定する。
     """
     band_number = int(band_number)
-    if not is_third_octave(band_width):
+    if is_third_octave(band_width):
+        table = np.asarray(THIRD_OCTAVE_NOMINAL)
+        first = 100.0 if start is None else float(start)
+        index = int(np.argmin(np.abs(np.log2(table / first))))
+        bands_per_octave = 3
+    else:
         if start is None:
             return octave_bands(band_number)
-        return float(start) * 2.0 ** np.arange(band_number, dtype=float)
+        table = np.asarray(_OCTAVE_NOMINAL_ASCENDING)
+        first = float(start)
+        if not np.isfinite(first) or first <= 0:
+            raise ValueError(f"1/1 オクターブの band_start は正の有限値 [Hz] で指定してください: {start}")
+        index = int(np.argmin(np.abs(np.log2(table) - np.log2(first))))
+        nearest = table[index]
+        limit = 2.0 ** (1.0 / 6.0)
+        if first <= nearest / limit or first >= nearest * limit:
+            raise ValueError(f"1/1 オクターブの band_start={first:g} Hz は、"
+                             f"最寄りの呼び値 {nearest:g} Hz から 1/6 オクターブ以上離れています")
+        band_number = max(0, band_number)
+        bands_per_octave = 1
 
-    table = np.array(THIRD_OCTAVE_NOMINAL, dtype=float)
-    first = 100.0 if start is None else float(start)
-    index = int(np.argmin(np.abs(np.log2(table / first))))
     chosen = table[index:index + band_number]
     if len(chosen) < band_number:
-        # 表の外まで欲しいときは 2^(1/3) ずつ伸ばす（20 kHz より上など）
+        # 表の上端を超える分は、最後の呼び値を起点に帯域幅の比で伸ばす。
         extra = chosen[-1] * 2.0 ** (np.arange(1, band_number - len(chosen) + 1)
-                                     / 3.0)
+                                     / bands_per_octave)
         chosen = np.concatenate([chosen, extra])
     return chosen
 
@@ -187,9 +202,13 @@ def octave_bands(band_number):
         return OCTAVE_BAND_FREQUENCIES_8.copy()
     if band_number == 6:
         return OCTAVE_BAND_FREQUENCIES_6.copy()
-    # 汎用: 1000 Hz を基準にオクターブで並べる（1000 Hz が必ず入るように中央寄せ）
-    below = (band_number - 1) // 2
-    return 1000.0 * 2.0 ** np.arange(-below, band_number - below, dtype=float)
+    # 1000 Hz を基準に中央寄せし、表の外は両端の呼び値を起点に伸ばす。
+    table = np.asarray(_OCTAVE_NOMINAL_ASCENDING)
+    reference_index = _OCTAVE_NOMINAL_ASCENDING.index(REFERENCE_FREQUENCY)
+    below = int((band_number - 1) // 2)
+    indices = reference_index - below + np.arange(band_number, dtype=int)
+    table_indices = np.clip(indices, 0, len(table) - 1)
+    return table[table_indices] * 2.0 ** (indices - table_indices)
 
 
 # ------------------------------------------------------------------------------

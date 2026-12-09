@@ -9540,6 +9540,37 @@ def test_seat_distribution():
               and not list((root/pj.RESULT_DIR).rglob("*目標から逆算*"))
               and not list((root/pj.RESULT_DIR).rglob("*格子音圧_coherent.csv")))
 
+def test_octave_nominal_bands():
+    print("\n[80] 1/1 オクターブ帯域の呼び値")
+    octave_8 = [63, 125, 250, 500, 1000, 2000, 4000, 8000]
+    octave_9 = octave_8 + [16000]
+    octave_10 = octave_9 + [32000]
+    for start in (63, 62.5):
+        check(f"開始 {start:g} Hz の 8 帯域は 63〜8000 Hz の呼び値",
+              np.array_equal(ab.frequency_bands(8, "1/1", start), octave_8))
+    check("開始 125 Hz から表の上端を超える分は 16000 Hz の倍",
+          np.array_equal(ab.frequency_bands(9, "1/1", 125), octave_10[1:]))
+    check("中央寄せの 10 帯域は 63〜32000 Hz",
+          np.array_equal(ab.octave_bands(10), octave_10))
+    check("中央寄せの 9 帯域は 63〜16000 Hz",
+          np.array_equal(ab.octave_bands(9), octave_9))
+    for start in (80, 1000 * 2.0 ** (1.0 / 6.0), 32000):
+        try:
+            ab.frequency_bands(8, "1/1", start)
+        except ValueError as error:
+            rejected = "最寄りの呼び値" in str(error) and "1/6 オクターブ" in str(error)
+        else:
+            rejected = False
+        check(f"開始 {start:g} Hz は呼び値から 1/6 オクターブ以上離れるため拒否", rejected)
+    check("開始未指定の 1/1 の 8 帯域は 63〜8000 Hz",
+          np.array_equal(ab.frequency_bands(8, "1/1", None), octave_8))
+    check("開始未指定の 1/1 の 6 帯域は 125〜4000 Hz",
+          np.array_equal(ab.frequency_bands(6, "1/1", None), octave_8[1:-1]))
+    check("開始未指定の 1/3 の 8 帯域は 100〜500 Hz",
+          np.array_equal(ab.frequency_bands(8, "1/3", None),
+                         [100, 125, 160, 200, 250, 315, 400, 500]))
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -9575,7 +9606,7 @@ def main():
                test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models,
                test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber, test_wedge_room,
                test_ray_echogram, test_sectioned_material_values, test_cli_progress, test_review_regressions,
-               test_material_frequencies, test_seat_distribution):
+               test_material_frequencies, test_seat_distribution, test_octave_nominal_bands):
         fn()
 
     failed = [name for name, ok in _results if not ok]
