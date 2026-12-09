@@ -1,6 +1,7 @@
 """音線と音粒子の可視化（出力① G-1 / 出力② G-2）。
 
 `ray_recorder.RayRecorder` が保存した npz を読んで、モデルに重ねて表示する。
+新しい記録の間引きは固定シードの無作為抽出。旧形式の記録は保存時の間隔を表示する。
 
   ① 音線の可視化   … 反射経路を折れ線で描く。**どの経路を通ってきたか**を見る
   ② 音粒子の可視化 … 離散化時間ごとに粒子が飛ぶ様子。**音がどう広がるか**を見る
@@ -58,9 +59,9 @@
 起動時の本数は `--max-rays`（既定 60）と `--max-particles`（既定は候補すべて）。
 候補そのものの上限は `--pool`（既定 2000）＝スライダの上限になる。
 
-★**本数を減らすときは等間隔に抜く**（`even_subset`）。音線は Fibonacci 螺旋で
-作っており添字に対して z が単調増加するので、先頭から取ると天頂付近に偏り、
-「片方向にしか飛んでいない」ように見えてしまう。
+画面では候補を固定シードで並べ替えてから表示本数ぶんを選ぶ（`even_subset`）。
+同じ候補から表示本数を増やすと、表示済みの音線に新しい音線が加わる。
+音線の番号は球面上の高さに沿って並ぶため、先頭から取ると一方の極に偏る。
 
 壁の透過はレイヤごとに変えられる。起動時に決めておくなら
 `--opacity`（全体）と `--layer-opacity "1=0.6,2=0.05"`（レイヤ別）。
@@ -109,6 +110,7 @@ RAY_BAR_TITLE = {"energy": "Ray energy [dB]", "time": "Ray time [ms]",
 #   向きがそろう（早い＝強い＝黄色）。虚音源（`view_images.COLOUR_CMAP`）も同じ向きにしてある
 RAY_CMAP = {"ray": "hsv", "time": "plasma_r"}
 PARTICLE_BAR_TITLE = "Particle energy [dB]"
+DISPLAY_SELECTION_SEED = 0
 
 
 class RayLog:
@@ -135,6 +137,7 @@ class RayLog:
         self.terminations = data["terminations"]
         self.total_rays = int(data["total_rays"])
         self.stride = int(data["stride"])
+        self.selection_method = str(data["selection"].item()) if "selection" in data else "stride"
         self.sound_velocity = float(data["sound_velocity"])
         self.energies = data["energies"] if "energies" in data.files else None
 
@@ -172,13 +175,12 @@ class RayLog:
     def selection(self, received_only=False, max_rays=None):
         """描画する音線の添字を選ぶ。
 
-        max_rays を超える場合は**等間隔に間引く**（記録時と同じ考え方）。
-        ランダムに抜くと見た目の密度が変わってしまうため。
+        max_rays を指定した場合は、固定シードで並べ替えた候補から選ぶ。
         """
         keep = self.received.copy() if received_only else np.ones(self.ray_count, bool)
         index = np.nonzero(keep)[0]
-        if max_rays is not None and len(index) > max_rays:
-            index = index[:: max(1, len(index) // max_rays)][:max_rays]
+        if max_rays is not None:
+            index = even_subset(index, max_rays)
         return index
 
     # ---- ① 音線（折れ線）--------------------------------------------
@@ -323,7 +325,13 @@ class RayLog:
         return result[~np.isnan(result)]
 
     def summary(self):
-        return (f"音線 {self.ray_count} 本（元 {self.total_rays} 本を {self.stride} 本おき）"
+        if self.selection_method == "random":
+            selection_note = f"元 {self.total_rays} 本から無作為に {self.ray_count} 本"
+        elif self.selection_method == "all":
+            selection_note = "全記録"
+        else:
+            selection_note = f"元 {self.total_rays} 本を {self.stride} 本おき"
+        return (f"音線 {self.ray_count} 本（{selection_note}）"
                 f" / 受音 {int(self.received.sum())} 本"
                 f" / 反射 0〜{int(self.reflection_counts.max())} 回"
                 f" / 最大時刻 {self.max_time * 1000:.1f} ms"
@@ -335,19 +343,17 @@ class RayLog:
 # ------------------------------------------------------------------------------
 
 def even_subset(index, count):
-    """`index` から `count` 本を**等間隔に**抜く。
+    """固定シードで並べ替えた候補の先頭から選び、元の候補順で返す。
 
-    ★先頭から `count` 本を取ってはいけない。音線は Fibonacci 螺旋で作っており、
-    **添字に対して z が単調増加**するので、先頭から取ると天頂付近の帽子状に偏る
-    （「片方向にしか飛んでいない」ように見える原因になる）。
-    等間隔に抜けば全方向に散ったままになる。
+    音線番号は球面上の高さに沿って並ぶため、そのまま先頭から取ると一方の極に偏る。
+    同じ候補では並べ替えの順が同じなので、本数を増やしても選択済みの音線が残る。
     """
     index = np.asarray(index)
     count = int(np.clip(count, 1, len(index)))
     if count >= len(index):
         return index
-    picked = np.unique(np.round(np.linspace(0, len(index) - 1, count)).astype(int))
-    return index[picked]
+    order = np.random.default_rng(DISPLAY_SELECTION_SEED).permutation(len(index))
+    return index[np.sort(order[:count])]
 
 
 class RayDisplay:
@@ -584,7 +590,7 @@ class ParticleAnimation:
             else 0.0
 
     def set_count(self, count, render=True):
-        """表示する粒子の数を変える。**等間隔に抜く**ので分布の偏りは出ない。
+        """固定シードで並べ替えた候補から、表示する粒子の数だけ選ぶ。
 
         絞り込み（`set_focus`）が効いているときは、**その中から**抜く。
         """

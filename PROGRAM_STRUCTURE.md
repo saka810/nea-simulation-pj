@@ -795,6 +795,7 @@ python view_model_gui.py ..\test.dxf --screenshot shot.png   # ウィンドウ�
 
 音線と音粒子の可視化（出力① G-1 / 出力② G-2）。移植元のない**新規モジュール**（2026-08-14）。
 `ray_recorder.RayRecorder` が保存した npz を読み、`view_model_gui` のモデル表示に重ねる。
+新しい記録は抽出方式（全記録・無作為抽出）を表示し、旧形式は保存された間隔を表示する。
 
 ```python
 RayLog(npz_path)                       # 軌跡データの読み込みと前処理
@@ -829,7 +830,7 @@ python view_rays.py ..\test.dxf ..\結果\test_raylog.npz --mode particles --mov
 > 絞り込みでは何も残らない。初期反射だけを見たいときに使う。
 
 > **`--max-rays` の既定は 80**。多すぎると線が重なって何も読めなくなる。
-> 間引きは**等間隔**（ランダムに抜くと見た目の密度が変わるため）。
+> 画面では固定シードで並べ替えた候補から表示本数ぶんを選ぶ。本数を増やすと表示済みの音線が残る。
 
 **② 音粒子（`--mode particles`）**
 
@@ -914,7 +915,8 @@ class RayTrajectory   # 音線 1 本分の軌跡
 本線（受音経路の反射面 ID 列）とは別チャンネルで、`recorder=None` なら一切動かない。
 
 - 受音しなかった音線も記録する（音の広がりを見るのが目的のため）
-- 間引きは「絶対本数の上限 `max_rays` ＋ 等間隔ストライド」が既定
+- 上限 `max_rays` を超えるときは、固定シードで上限本数を重複なく無作為抽出する。追跡では記録対象を配列で一括判定する。
+- NPZ の `selection` に抽出方式を保存する。無作為抽出時の `stride` は互換用の概算値。
 - `traj.times(c)` で到達時刻、`traj.position_at(t, c)` で任意時刻の音粒子位置（線形補間）
 - `recorder.save_npz(path)` で保存（可変長なので連結＋オフセット方式）
 

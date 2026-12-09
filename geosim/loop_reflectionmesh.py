@@ -248,9 +248,10 @@ def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
 
     # 記録対象の音線だけを相手にする。
     # ここを全音線で回すと、せっかく配列演算にしても Python のループが復活してしまう
-    recorded = np.zeros(n_ray, dtype=bool)
-    if recorder is not None:
-        recorded = np.array([recorder.is_recording(int(r)) for r in ray_ids])
+    if recorder is None:
+        recorded = np.zeros(n_ray, dtype=bool)
+    else:
+        recorded = recorder.recording_mask(ray_ids)
         for i in np.nonzero(recorded)[0]:
             recorder.start_ray(int(ray_ids[i]), directions[i], origins[i])
     termination = np.full(n_ray, "nref", dtype=object)

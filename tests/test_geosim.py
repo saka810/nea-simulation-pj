@@ -987,9 +987,8 @@ def test_ray_log():
                               band_number=8)
     lr.loop(src, rec, rays, 5, model.mesh, 0.2, recorder=recorder)
 
-    check("軌跡が間引かれて記録される",
-          len(recorder.trajectories) == 100 and recorder.stride == 4,
-          f"{len(recorder.trajectories)} 本 / stride {recorder.stride}")
+    check("軌跡は指定した上限の本数だけ記録される",
+          len(recorder.trajectories) == 100, f"{len(recorder.trajectories)} 本")
     check("音線番号が昇順に並ぶ（束処理でも順序が保たれる）",
           all(a.ray_index < b.ray_index for a, b in
               zip(recorder.trajectories, recorder.trajectories[1:])))
@@ -1004,6 +1003,8 @@ def test_ray_log():
         log = vr.RayLog(path)
 
         check("保存して読み直せる", log.ray_count == 100, f"{log.ray_count} 本")
+        check("新形式は無作為に選んだ本数を表示する",
+              log.selection_method == "random" and "無作為に 100 本" in log.summary())
         check("受音の有無が一致",
               int(log.received.sum())
               == sum(1 for t in recorder.trajectories if len(t.receive_steps)),
@@ -9571,6 +9572,75 @@ def test_octave_nominal_bands():
                          [100, 125, 160, 200, 250, 315, 400, 500]))
 
 
+def test_ray_recording_selection():
+    print("\n[81] 音線軌跡の無作為抽出と旧形式の読み込み")
+    import tempfile
+    import ray_recorder as rr
+    import view_rays as vr
+
+    total, count = 40000, 1500
+    indexes = np.arange(total)
+    recorder = rr.RayRecorder(total, count)
+    mask = recorder.recording_mask(indexes)
+    selected = indexes[mask]
+    check("同じ総数と上限から同じ音線番号を選ぶ",
+          np.array_equal(mask, rr.RayRecorder(total, count).recording_mask(indexes)))
+    check("選んだ音線は上限どおりで重複しない",
+          len(selected) == len(np.unique(selected)) == count)
+    check("一括判定と個別判定が全音線で一致する",
+          np.array_equal(mask, [recorder.is_recording(i) for i in indexes]))
+    check("上限が None・0 以下・総数以上なら全記録",
+          all(rr.RayRecorder(total, limit).recording_mask(indexes).all()
+              for limit in (None, 0, -1, total, total + 1)))
+
+    directions = sr.soundray_generator(total)
+    azimuths = np.arctan2(directions[:, 1], directions[:, 0])
+    bins = np.linspace(-np.pi, np.pi, 13)
+    counts = np.histogram(azimuths[selected], bins=bins)[0]
+    check("無作為抽出では方位角 12 区間の最大本数が最小本数の 1.6 倍未満",
+          counts.max() < 1.6 * counts.min(), f"最小 {counts.min()} / 最大 {counts.max()} 本")
+    # 黄金角の 610 倍は整数回転に近く、旧方式では狭い方位に集中する。
+    legacy_counts = np.histogram(azimuths[::610], bins=bins)[0]
+    check("旧方式は間隔によって空の方位区間が生じる", legacy_counts.min() == 0)
+
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "log.npz")
+        full_directions = sr.soundray_generator(2000)
+        full = rr.RayRecorder(total_rays=len(full_directions))
+        for i, direction in enumerate(full_directions):
+            full.start_ray(i, direction, np.zeros(3))
+            full.end_ray("nref", i)
+        full.save_npz(path)
+        full_log = vr.RayLog(path)
+        check("全記録は全記録と表示する", "全記録" in full_log.summary())
+        displayed = full_log.selection(max_rays=60)
+        azimuths = np.arctan2(full_log.directions[:, 1], full_log.directions[:, 0])
+        counts = np.histogram(azimuths[displayed], bins=bins)[0]
+        check("全記録 2000 本から 60 本を表示しても方位角 12 区間に空きがない",
+              len(displayed) == 60 and counts.min() > 0 and counts.max() <= 5 * counts.min(),
+              f"最小 {counts.min()} / 最大 {counts.max()} 本")
+        candidates = full_log.selection()
+        check("表示の抽出は再現でき、本数を増やしても既存の選択が元の順で残る",
+              np.array_equal(displayed, vr.even_subset(candidates, 60))
+              and np.array_equal(displayed, full_log.selection(max_rays=60))
+              and np.all(np.diff(displayed) > 0)
+              and np.isin(displayed, vr.even_subset(candidates, 120)).all())
+
+        legacy_recorder = rr.RayRecorder(total_rays=6, max_rays=None)
+        for i in (0, 3):
+            legacy_recorder.start_ray(i, directions[i], np.zeros(3))
+            legacy_recorder.end_ray("nref", i)
+        legacy_recorder.save_npz(path)
+        with np.load(path, allow_pickle=False) as archive:
+            legacy = {key: archive[key] for key in archive.files if key != "selection"}
+        legacy["stride"] = np.array(3)
+        np.savez_compressed(path, **legacy)
+        log = vr.RayLog(path)
+        check("旧形式から音線番号と従来の間隔表示を復元できる",
+              np.array_equal(log.ray_indexes, [0, 3])
+              and "元 6 本を 3 本おき" in log.summary())
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -9606,7 +9676,8 @@ def main():
                test_ray_count, test_reflection_limit, test_local_server_origin, test_reflection_models,
                test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber, test_wedge_room,
                test_ray_echogram, test_sectioned_material_values, test_cli_progress, test_review_regressions,
-               test_material_frequencies, test_seat_distribution, test_octave_nominal_bands):
+               test_material_frequencies, test_seat_distribution, test_octave_nominal_bands,
+               test_ray_recording_selection):
         fn()
 
     failed = [name for name, ok in _results if not ok]

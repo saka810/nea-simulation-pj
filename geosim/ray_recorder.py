@@ -5,7 +5,7 @@
 可視化で見たいのは「音がどう広がるか」なので、**受音しなかった音線も含めた軌跡**が要る。
 
 `recorder=None` を渡せば何も記録しない。本線の速度には影響しない。
-間引き（`max_rays`）も等間隔なので、密度の見え方が偏らない。
+間引き（`max_rays`）には固定シードの無作為抽出を使い、黄金角らせんに沿う縞を避ける。
 
 役割と保存形式の詳細は下のコメントに書いてある。
 """
@@ -33,10 +33,11 @@ import sound_ray as sr
 #
 # 【間引きについて】
 # 100 万本規模では全音線の記録はメモリに乗らないので間引く。
-# 既定は「絶対本数の上限（max_rays）＋ 等間隔ストライド」。理由は docs/出力・可視化方針.md に記載。
+# 上限（max_rays）まで、重複なしで無作為に選ぶ。固定シードで同じ選択を再現する。
 
 SOUND_VELOCITY_DEFAULT = 343.0
 MAX_RAYS_DEFAULT = 2000
+RAY_SELECTION_SEED = 0
 
 
 def reweight_log(source, destination, mesh, model, sound_velocity, emission_weight=None):
@@ -145,7 +146,7 @@ class RayRecorder:
                  band_number=8, record_energy=True, model="impedance", emission_weight=None):
         """
         total_rays     : 飛ばす音線の総数
-        max_rays       : 記録する音線の本数の上限。None なら全記録
+        max_rays       : 記録する音線の本数の上限。None または 0 以下なら全記録
         sound_velocity : 音速 [m/s]。時刻の算出に使う
         band_number    : エネルギーの周波数バンド数
         record_energy  : 反射ごとのエネルギー減衰も記録するか
@@ -158,11 +159,18 @@ class RayRecorder:
         self.record_energy = bool(record_energy)
         self.model = model
 
-        # 等間隔ストライドで間引く。max_rays=None なら全記録（stride=1）
+        self._selected = None
         if max_rays is None or max_rays <= 0 or self.total_rays <= max_rays:
+            self.selection = "all"
             self.stride = 1
         else:
-            self.stride = max(1, self.total_rays // int(max_rays))
+            count = int(max_rays)
+            rng = np.random.default_rng(RAY_SELECTION_SEED)
+            self._selected = np.zeros(self.total_rays, dtype=bool)
+            self._selected[rng.choice(self.total_rays, count, replace=False)] = True
+            self.selection = "random"
+            # 旧形式との互換用。無作為抽出では総数を選択本数で割った概算の間引き率。
+            self.stride = self.total_rays // count
 
         self.trajectories = []
         # 追跡中の軌跡を音線番号で持つ。
@@ -174,7 +182,15 @@ class RayRecorder:
     # ---- 記録対象かの判定 ----------------------------------------------
 
     def is_recording(self, ray_index):
-        return ray_index % self.stride == 0
+        """指定された音線番号が記録対象かを返す。"""
+        return self._selected is None or bool(self._selected[ray_index])
+
+    def recording_mask(self, ray_indexes):
+        """音線番号の配列に対応する記録対象マスクを返す。"""
+        ray_indexes = np.asarray(ray_indexes, dtype=np.intp)
+        if self._selected is None:
+            return np.ones(ray_indexes.shape, dtype=bool)
+        return self._selected[ray_indexes]
 
     # ---- 音線追跡ループから呼ばれるフック --------------------------------
     #
@@ -242,6 +258,7 @@ class RayRecorder:
             "total_rays": self.total_rays,
             "recorded_rays": len(self.trajectories),
             "stride": self.stride,
+            "selection": self.selection,
             "sound_velocity": self.sound_velocity,
             "max_reflection": max(counts) if counts else 0,
             "max_time": (max(float(t.distances[-1]) for t in self.trajectories)
@@ -279,6 +296,7 @@ class RayRecorder:
             "terminations": np.array([t.termination for t in self.trajectories]),
             "total_rays": np.array(self.total_rays),
             "stride": np.array(self.stride),
+            "selection": np.array(self.selection),
             "sound_velocity": np.array(self.sound_velocity),
             "reflection_model": np.array(self.model),
         }
