@@ -17,21 +17,30 @@ def read_cut(path, horizontal):
             or not np.isfinite(bands).all() or min(bands) <= 0 or len(set(bands)) != len(bands)):
         raise ValueError(f"{path}: 角度・帯域・レベルの数値を確認してください")
     angles, levels = rows[:, 0], rows[:, 1:]
-    limit = 180 if horizontal else 90
-    unsigned_circle = horizontal and angles.min() >= 0 and angles.max() > 180
+    unsigned_circle = angles.min() >= 0 and angles.max() > 180
     if unsigned_circle:
         if angles.max() > 360:
-            raise ValueError(f"{path}: 水平角は 360 度までです")
+            raise ValueError(f"{path}: 全周表の角度は 360 度までです")
         angles = np.where(angles > 180, angles - 360, angles)
-    if max(abs(angles)) > limit:
+    limit = 180 if horizontal or max(abs(angles)) > 90 else 90
+    if max(abs(angles)) > 180:
         raise ValueError(f"{path}: 角度が範囲外です")
     if not np.any(angles == 0) or not np.allclose(levels[angles == 0], 0, atol=1e-6):
         raise ValueError(f"{path}: 軸上 0 度を全帯域 0 dB にしてください")
     if (angles >= 0).all() or (angles <= 0).all():
+        if not horizontal and limit == 180 and max(abs(angles)) < 180:
+            raise ValueError(f"{path}: 90 度を超える片側の垂直表には真後ろの 180 度が必要です")
         print(f"{path}: 片側の測定値を 0 度軸について対称と仮定します")
         mask = angles != 0
         angles, levels = np.r_[angles, -angles[mask]], np.vstack((levels, levels[mask]))
-    if horizontal:
+    if limit == 180:
+        if not horizontal:
+            circle = np.unique(angles % 360)
+            gaps = np.diff(np.r_[circle, circle[0] + 360])
+            if max(gaps) > 90 + 1e-8:
+                raise ValueError(f"{path}: 垂直表に 90 度を超える未測定区間があり、全周を補間できません")
+            if not np.allclose(gaps, gaps[0]):
+                print(f"{path}: 全周の垂直表を不等間隔として補間します（最大間隔 {max(gaps):g} 度）")
         back = abs(angles) == 180
         if np.any(back):
             if not np.allclose(levels[back], levels[back][0]):
@@ -68,12 +77,19 @@ def convert(horizontal, vertical, output, step=5, method="orthogonal"):
     theta = np.degrees(np.arccos(np.clip(x, -1, 1)))
     weight = np.divide(z*z, y*y + z*z, out=np.zeros_like(z), where=y*y + z*z > 1e-20)
     out = [az.ravel(), el.ravel()]
+    full_vertical = v[-1] > 90
     for i, f in enumerate(bands):
         rear = np.interp(180, h, hl[:, i])
         lateral = np.interp(np.copysign(theta, y), h, hl[:, i])
-        vertical = np.interp(np.copysign(theta, z), np.r_[-180, v, 180],
-                             np.r_[rear, vl[:, vb.index(f)], rear])
-        out.append((1-weight)*lateral + weight*vertical)
+        angles, levels = v, vl[:, vb.index(f)]
+        if full_vertical:
+            difference = abs(np.interp(180, angles, levels) - rear)
+            if difference > 1:
+                print(f"真後ろの水平・垂直の差は {f:g} Hz で {difference:g} dB です。軸上は水平値を使います")
+        else:
+            angles, levels = np.r_[-180, v, 180], np.r_[rear, levels, rear]
+        vertical_level = np.interp(np.copysign(theta, z), angles, levels)
+        out.append((1-weight)*lateral + weight*vertical_level)
     with open(output, "w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["azimuth_deg", "elevation_deg", *bands])

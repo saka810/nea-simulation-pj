@@ -3034,4 +3034,4 @@ Edge / Chrome の**アプリ窓**（`--app=`）で開く。**追加のライブ�
 | `run_project.py` / `project.py` | 客席レイヤの透明化、音源ごとの計算と合算出力、条件別結果名 |
 | `grid_distribution.py` | 保存前のパルスから方式別に合算し、従来名の帯域列、OA・指定範囲の Z/A 合計の CSV・Excel・図、目標 PWL と表示データを作成 |
 | `grid_view.py` / `view_model.py` / `view_model_gui.py` | 結果スナップショットからモデルと面タイルを復元し、HTML / PyVista で音源・方式・帯域・範囲を選択。段階色は 2D 図と共通の境界・ラベル・色を使用 |
-| `polar_to_directivity.py` | 直交二断面の相対 dB 表を `source_attributes.Directivity` 用の完全角度格子に変換 |
+| `polar_to_directivity.py` | 直交二断面の相対 dB 表を `source_attributes.Directivity` 用の完全角度格子に変換。全周垂直表は上下の背面も補間し、±90° 表は従来の後方推定を使う。真後ろは水平値を採用し、断面間の差が 1 dB 超なら帯域と差を表示 |

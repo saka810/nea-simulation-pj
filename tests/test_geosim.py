@@ -9406,6 +9406,44 @@ def test_seat_distribution():
                           [1000], 0, 0)[:,0]
         check("軸上・水平・垂直・背面の実測値と片側対称", np.allclose(levels, [0,-10,-10,-20,-20,-30])
               and "対称" in message.getvalue())
+        v.write_text("angle_deg,1000\n-90,-10\n0,0\n90,-20\n")
+        polar.convert(h, v, pattern, step=45)
+        rear_directions = [[-1,0,1], [-1,0,-1], [-1,0,0]]
+        def rear_levels():
+            return sa.Directivity(pattern).levels(rear_directions, [1000], 0, 0)[:,0]
+        check("垂直±90度は上下極と水平背面の中点を返す",
+              np.allclose(rear_levels(), [-25, -20, -30]))
+
+        h.write_text("angle_deg,1000,500\n0,0,0\n90,-10,-8\n180,-30,-20\n")
+        # 135 度は 120 度と 150 度の中点。上下と帯域を意図的に非対称にする。
+        v.write_text("angle_deg,500,1000\n0,0,0\n90,-5,-10\n120,-8,-12\n150,-10,-24\n"
+                     "180,-21,-34\n210,-12,-28\n240,-6,-18\n270,-3,-6\n360,0,0\n")
+        with redirect_stdout(io.StringIO()) as message:
+            polar.convert(h, v, pattern, step=45)
+        check("全周垂直の後方135度を上下別に線形補間し、背面軸は水平値",
+              np.allclose(rear_levels(), [-18, -23, -30]))
+        warning = message.getvalue()
+        check("真後ろの差が1 dBを超えた帯域と差だけを表示",
+              "1000 Hz で 4 dB" in warning and "500 Hz" not in warning)
+        unsigned_grid = pattern.read_bytes()
+        v.write_text("angle_deg,500,1000\n-180,-21,-34\n-150,-12,-28\n-120,-6,-18\n"
+                     "-90,-3,-6\n0,0,0\n90,-5,-10\n120,-8,-12\n150,-10,-24\n180,-21,-34\n")
+        polar.convert(h, v, pattern, step=45)
+        check("0～360度と符号付き垂直角で出力格子全体が一致", pattern.read_bytes() == unsigned_grid)
+        v.write_text("angle_deg,1000,500\n0,0,0\n90,-8,-4\n180,-32,-20\n")
+        with redirect_stdout(io.StringIO()) as message:
+            polar.convert(h, v, pattern, step=45)
+        check("0～180度の垂直は対称を表示して後方も上下同値",
+              str(v) + ": 片側" in message.getvalue() and np.allclose(rear_levels(), [-20,-20,-30]))
+        for angles in ([0,90,135], [-45,0,45,90,180]):
+            v.write_text("angle_deg,1000\n" + "".join(f"{a},0\n" for a in angles))
+            try:
+                polar.read_cut(v, False)
+            except ValueError as error:
+                rejected = "垂直" in str(error)
+            else:
+                rejected = False
+            check(f"後方が不完全な垂直表 {angles} を理由付きで拒否", rejected)
         corners = np.array([[0,0,0],[1,0,0],[1,1,0],[0,1,0]])
         dxf_faces.write_faces_dxf(root/"room.dxf", [], insunits=6,
                                   triangles=[("seat", corners[i]) for i in ([0,1,2],[0,2,3])],
