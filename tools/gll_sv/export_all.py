@@ -106,19 +106,32 @@ def main():
     p.add_argument("--out", type=Path, help="書き出し先（既定は <data>\\GLL書き出し）")
     p.add_argument("--distance", type=float, help="バルーンの計算距離 [m]（省略時は画面の値のまま）")
     p.add_argument("--input-signal", choices=g.INPUT_SIGNALS, help="入力信号（帯域ごとのポーラーには効かなかった）")
+    p.add_argument("--distance-csv", type=Path,
+                   help="構成ごとの距離の表（列「構成」と「最適距離_m」）。ここにある構成は --distance より優先")
     p.add_argument("--only", nargs="*", help="この構成名だけ書き出す")
     p.add_argument("--redo", action="store_true", help="書き出し済みの構成もやり直す")
     a = p.parse_args()
     out = a.out or a.data / "GLL書き出し"
     out.mkdir(parents=True, exist_ok=True)
-    (out / "設定.json").write_text(json.dumps({"distance_m": a.distance, "input_signal": a.input_signal,
+    per_config = {}
+    if a.distance_csv:
+        per_config = {r["構成"]: float(r["最適距離_m"]) for r in csv.DictReader(open(a.distance_csv, encoding="utf-8-sig"))}
+    items = groups(a.data)
+    missing = [it["files"][0].stem for it in items if a.distance_csv and it["files"][0].stem not in per_config and a.distance is None]
+    if missing:  # 距離の表に無い構成を画面の値のまま黙って書き出さない
+        raise SystemExit(f"距離の表に無い構成があります（--distance で既定値も渡すこと）: {missing}")
+    (out / "設定.json").write_text(json.dumps({"distance_m": a.distance, "distance_per_config_m": per_config or None,
+                                              "input_signal": a.input_signal,
                                               "resolution": "Intermediate (5°)", "air_attenuation": False},
                                              ensure_ascii=False, indent=1), encoding="utf-8")
-    items = groups(a.data)
     with open(out / "構成の対応.csv", "w", newline="", encoding="utf-8-sig") as s:
         w = csv.writer(s); w.writerow(["書き出しフォルダ", "機種", "同じ中身の構成ファイル"])
         for it in items:
             w.writerow([it["files"][0].stem, it["system"], " / ".join(f.name for f in it["files"])])
+    log_path = out / "書き出しログ.json"
+    previous = []  # 一部だけやり直すときは前回のログを残し、やり直した構成だけ差し替える
+    if a.only and log_path.exists():
+        previous = [r for r in json.loads(log_path.read_text(encoding="utf-8")) if r["構成"] not in a.only]
     log, current_gll = [], None
     for n, it in enumerate(items, 1):
         name = it["files"][0].stem
@@ -129,27 +142,32 @@ def main():
             log.append({"構成": name, "結果": "済み（飛ばした）"}); continue
         gll = a.data / "GLL" / f"{it['system']}.gll"
         started = time.time()
-        try:
-            if not gll.exists():
-                raise FileNotFoundError(f"{gll} がありません（xglc の Used System と同じ名前の GLL が必要）")
-            with w32.operating(f"GLLViewer：{n}/{len(items)} {name} を計算して表を書き出し中"):
-                g.close_calculation_dialog(); g.dismiss_messages()
-                if current_gll != gll:
-                    g.open_gll(gll); current_gll = gll
-                g.open_configuration(it["files"][0])
-                shown, _ = g.calculate(a.distance, a.input_signal)
-                tables = g.polar_tables()
-                sens = g.sensitivity_table()
-            folder.mkdir(parents=True, exist_ok=True)
-            write_tables(folder, tables, sens)
-            make_directivity(folder)
-            log.append({"構成": name, "結果": "OK", "距離欄": shown, "秒": round(time.time() - started)})
-        except Exception as e:
-            traceback.print_exc()
-            log.append({"構成": name, "結果": f"失敗: {e}"})
-            g.dismiss_messages(); current_gll = None
+        for attempt in (1, 2):  # 表が空で返ることがたまにある（40 件中 6 件）ので 1 回だけやり直す
+            try:
+                if not gll.exists():
+                    raise FileNotFoundError(f"{gll} がありません（xglc の Used System と同じ名前の GLL が必要）")
+                with w32.operating(f"GLLViewer：{n}/{len(items)} {name} を計算して表を書き出し中"):
+                    g.restart_with(gll); current_gll = gll  # 毎回起動し直す（長く使うとメモリ不足で止まるため）
+                    g.open_configuration(it["files"][0])
+                    distance = per_config.get(name, a.distance)
+                    shown, _ = g.calculate(distance, a.input_signal)
+                    tables = g.polar_tables()
+                    sens = g.sensitivity_table()
+                folder.mkdir(parents=True, exist_ok=True)
+                write_tables(folder, tables, sens)
+                make_directivity(folder)
+                log.append({"構成": name, "結果": "OK", "指定距離_m": distance, "距離欄": shown,
+                            "試行": attempt, "秒": round(time.time() - started)})
+                break
+            except Exception as e:
+                traceback.print_exc()
+                g.dismiss_messages(); current_gll = None
+                if attempt == 2 or isinstance(e, FileNotFoundError):
+                    log.append({"構成": name, "結果": f"失敗: {e}"})
+                    break
+                print(f"{name}: 失敗したのでやり直します（{e}）", flush=True)
         print(log[-1], flush=True)
-        (out / "書き出しログ.json").write_text(json.dumps(log, ensure_ascii=False, indent=1), encoding="utf-8")
+        log_path.write_text(json.dumps(previous + log, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 if __name__ == "__main__":

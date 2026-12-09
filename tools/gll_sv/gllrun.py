@@ -35,6 +35,31 @@ def close_calculation_dialog():
         pass
 
 
+def restart_with(path, timeout=90):
+    """GLLViewer を閉じて起動し直し、起動時に出る「Open GLL File」の画面で GLL を開く。
+
+    GLLViewer は 32 ビット版で、長く使うと GLL を開くときに OutOfMemoryException の通知が出て止まる
+    （2026-12-09。そのあと全構成が連鎖して失敗した）。構成ごとに起動し直してメモリを空にする。
+    """
+    import subprocess
+    subprocess.run(["taskkill", "/IM", Path(w32.EXE).name, "/F"], capture_output=True)
+    time.sleep(3)
+    subprocess.Popen([w32.EXE])
+    started = time.time()
+    while True:
+        try:
+            w32.app().window(title="Open GLL File", class_name="#32770").wait("exists visible", timeout=5)
+            break
+        except Exception:
+            if time.time() - started > timeout:
+                raise RuntimeError("GLLViewer を起動し直しましたが「Open GLL File」の画面が出ません")
+    w32.file_dialog("Open GLL File", str(path), wait=6)
+    w32.main_window().wait("exists visible", timeout=60)
+    dismiss_messages()
+    w32.main_window().maximize()  # 小さい画面（リモートを返した後の 1024×768）で窓がはみ出さないように
+    time.sleep(1)
+
+
 def open_gll(path):
     """新しい GLL を開く（File → Open GLL）。"""
     w32.main_window().set_focus()

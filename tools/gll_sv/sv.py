@@ -6,7 +6,8 @@ SoundVision は JUCE で作られていて、ボタンやメニューを部品�
 
 使い方（tools\\gll_sv\\.venv の python で）:
     sv.py open <プロジェクト.xmlp>        起動してプロジェクトを開く（40 秒待つ）
-    sv.py shot                            画面全体を sv_view.png（0.75 倍）に撮る
+    sv.py front                           SoundVision を前に出して撮る
+    sv.py shot                            画面全体を sv_view.png に撮る（1920 幅は 0.75 倍、狭い画面は等倍）
     sv.py zoom X0 Y0 X1 Y1                その範囲を等倍で sv_zoom.png に撮る
     sv.py click X Y 説明 / dclick X Y 説明  クリック・ダブルクリック（座標は画面の実ピクセル）
     sv.py key "{ESC}" 説明                キー操作
@@ -58,9 +59,11 @@ def ensure_front():
         raise SystemExit(f"前面が SoundVision ではないので押しません: {buf.value!r}")
 
 
-def shot(name="sv_view.png", box=None, scale=0.75):
+def shot(name="sv_view.png", box=None, scale=None):
     SHOTS.mkdir(exist_ok=True)
     im = ImageGrab.grab(all_screens=True)
+    if scale is None:  # 1920 幅なら 0.75 倍、狭い画面（リモートを返した後の 1024×768 など）は等倍
+        scale = 0.75 if im.width > 1400 else 1
     im = im.crop(box) if box else im
     if scale != 1:
         im = im.resize((int(im.width * scale), int(im.height * scale)))
@@ -76,6 +79,10 @@ def main(argv):
             time.sleep(40)
         w = sv_window()
         print(w.window_text() if w else "SoundVision の窓が見つかりません")
+    elif cmd == "front":
+        with w32.operating("SoundVision を前に出します"):
+            ensure_front()
+            time.sleep(1)
     elif cmd in ("click", "dclick", "key"):
         with w32.operating(f"SoundVision：{argv[-1]}"):
             ensure_front()
