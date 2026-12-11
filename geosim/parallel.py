@@ -4,6 +4,7 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from numbers import Integral
 import multiprocessing as mp
+import multiprocessing.spawn as mp_spawn
 import os
 from threading import Lock
 
@@ -52,6 +53,26 @@ def _execute(function, arguments):
     return function(_worker_faces, _worker_absorption, *arguments)
 
 
+def _light_preparation_data(name):
+    """ワーカーに**起動スクリプト（`__main__`）を読み直させない**。
+
+    spawn は子プロセスで起動スクリプトをもう一度読み込む。`run_project.py` や `app.py` から
+    起動すると、図・画面まわりの重いライブラリまでワーカーの数だけ読み直すことになり、
+    大規模アリーナのモデル・12 コアで追跡が 18 秒かかった（読み直しをやめると 3 秒。
+    2026-12-11 実測）。ワーカーが呼ぶ関数はすべて `geosim/` のモジュールにあるので、
+    起動スクリプトは要らない（`sys.path` は引き継がれる）。
+    ★副作用として、起動スクリプトに `if __name__ == "__main__":` が無くても
+      子プロセスが画面や計算を再実行することがなくなる。
+    """
+    data = _original_preparation_data(name)
+    data.pop("init_main_from_path", None)
+    data.pop("init_main_from_name", None)
+    return data
+
+
+_original_preparation_data = mp_spawn.get_preparation_data
+
+
 @contextmanager
 def _single_thread_before_spawn():
     # spawn では初期化関数より先に NumPy が読み込まれる。子が環境を継承する間だけ設定する。
@@ -59,8 +80,10 @@ def _single_thread_before_spawn():
         previous = {name: os.environ.get(name) for name in _THREAD_ENV}
         try:
             os.environ.update(dict.fromkeys(_THREAD_ENV, "1"))
+            mp_spawn.get_preparation_data = _light_preparation_data
             yield
         finally:
+            mp_spawn.get_preparation_data = _original_preparation_data
             for name, value in previous.items():
                 if value is None:
                     os.environ.pop(name, None)
