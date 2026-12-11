@@ -20,6 +20,7 @@
 import numpy as np
 
 import mesh_method as mm
+import parallel
 import sound_ray as sr
 from atmosphere import Atmosphere
 
@@ -452,7 +453,8 @@ def energy_from_geometry(walls, cosines, absorption, energy=None, model="impedan
 
 
 def backtrace_batch(soundsource_point, receiver_point, histories, mesh, faces,
-                    band_number, sound_velocity=SOUND_VELOCITY, model="impedance"):
+                    band_number, sound_velocity=SOUND_VELOCITY, model="impedance",
+                    *, absorption=None):
     """経路の束をまとめてバックトレースする。戻り値は `backtrace_path` と同じ dict のリスト。
 
     却下された経路は入らない（1 本ずつの版が None を返すのと同じ扱い）。
@@ -473,7 +475,8 @@ def backtrace_batch(soundsource_point, receiver_point, histories, mesh, faces,
 
     receiver = np.asarray(receiver_point, dtype=float)
     source = np.asarray(soundsource_point, dtype=float)
-    absorption = np.array([np.atleast_1d(m.absorption_coefficient) for m in mesh])
+    if absorption is None:
+        absorption = np.array([np.atleast_1d(m.absorption_coefficient) for m in mesh])
 
     origin = np.repeat(receiver[None, :], n_path, axis=0)
     ray = np.zeros((n_path, 3))
@@ -564,10 +567,15 @@ def backtrace_batch(soundsource_point, receiver_point, histories, mesh, faces,
     return records
 
 
+def _backtrace_job(faces, absorption, source, receiver, histories, bands, velocity, model):
+    return backtrace_batch(source, receiver, histories, None, faces, bands, velocity, model,
+                           absorption=absorption)
+
+
 def loop(soundsource_point, receiver_point, reflectionmeshid_history, mesh,
          sound_velocity=SOUND_VELOCITY, band_number=None, filename=None,
          verbose=True, two_sided=False, progress=None, path_chunk=20000, model="impedance",
-         faces=None):
+         faces=None, workers=1, pool=None):
     """非重複経路ループ。元コード 878 行 `do i = 1, countred`。
 
     引数:
@@ -602,7 +610,7 @@ def loop(soundsource_point, receiver_point, reflectionmeshid_history, mesh,
         band_number = len(np.atleast_1d(mesh[0].absorption_coefficient))
 
     if faces is None:
-        faces = mm.collision_arrays(mesh, two_sided=two_sided)
+        faces = pool.faces if pool is not None else mm.collision_arrays(mesh, two_sided=two_sided)
     records = []
 
     # ★履歴を平面の番号に直して重複を除く（照合を平面で行うため。`plane_histories`）
@@ -617,14 +625,27 @@ def loop(soundsource_point, receiver_point, reflectionmeshid_history, mesh,
     # 参照実装として残してあり、結果が一致することをテストで確かめている。
     # 塊に分けるのは虚音源の表 (経路 × 反射回数 × 3) がメモリに乗る大きさに保つため
     step = max(1, int(path_chunk))
-    for start in range(0, total, step):
-        stop = min(start + step, total)
-        records.extend(backtrace_batch(
-            soundsource_point, receiver_point,
-            reflectionmeshid_history[start:stop], mesh, faces,
-            band_number, sound_velocity, model))
-        if progress is not None:
-            progress(stop / total)
+    if workers > 1 and total > 1:
+        from contextlib import nullcontext
+        with (parallel.RunPool(workers, mesh, faces=faces)
+              if pool is None else nullcontext(pool)) as active_pool:
+            if mesh:
+                active_pool.absorption[:] = [np.atleast_1d(m.absorption_coefficient) for m in mesh]
+            tasks = ((stop - start, (soundsource_point, receiver_point,
+                                    reflectionmeshid_history[start:stop],
+                                    band_number, sound_velocity, model))
+                     for _, start, stop in parallel.chunks(total, step, workers))
+            for part in active_pool.map(_backtrace_job, tasks, total, progress):
+                records.extend(part)
+    else:
+        for start in range(0, total, step):
+            stop = min(start + step, total)
+            records.extend(backtrace_batch(
+                soundsource_point, receiver_point,
+                reflectionmeshid_history[start:stop], mesh, faces,
+                band_number, sound_velocity, model))
+            if progress is not None:
+                progress(stop / total)
     rejected = total - len(records)
 
     pulses = PulseList.from_records(records, band_number, sound_velocity).sort_by_time()

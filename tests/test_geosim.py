@@ -7880,9 +7880,12 @@ def test_grid_and_direct():
         check("6受音点で追跡1回・7段階の時間を記録", trace.call_count == 1 and
               all(float(measured[stage + " [s]"]) > 0 for stage in STAGES) and
               float(measured["追跡1音線×1反射 [s]"]) > 0)
+        log.seek(0)
+        log.truncate()
         with redirect_stdout(log):
             rp.run(project, make_figures=False)
-        check("再計算の見積もりと経路再利用を記録", "秒（前回" in log.getvalue()
+        check("再計算の見積もりと経路再利用を記録", "[見積もり] 約" in log.getvalue()
+              and "前回実測から換算" in log.getvalue()
               and info()["バックトレース の状態"] == "再利用")
 
         # 最大反射0を指定した旧計算でも試し追跡を回さず、前回の残響表を取り違えない。
@@ -9641,6 +9644,154 @@ def test_ray_recording_selection():
               and "元 6 本を 3 本おき" in log.summary())
 
 
+def test_parallel_calculation():
+    print("\n[82] コア数・試し追跡・並列計算の完全一致")
+    from concurrent.futures import ThreadPoolExecutor
+    import json
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    import mesh as geometry
+    import parallel
+    import project as pj
+    from ray_recorder import RayRecorder, RayTrajectory
+    from run_timing import estimate
+
+    for mode, count, cores, expected in (("half", 1, 25, 12), ("all", 1, 24, 24),
+                                         ("quarter", 1, 25, 6), ("quarter", 1, 2, 1),
+                                         ("manual", 3, 24, 3), ("manual", 30, 24, 24)):
+        check(f"{mode}、論理 {cores} コア → {expected} コア",
+              parallel.resolve(mode, count, cores) == expected)
+    for mode, count in (("未知", 1), (None, 1), ("manual", 0), ("manual", 1.5),
+                        ("manual", True)):
+        try:
+            parallel.resolve(mode, count, 24)
+        except ValueError as error:
+            check(f"不正な設定 {mode!r} / {count!r} を拒否", "指定" in str(error) or "不正" in str(error))
+        else:
+            check(f"不正な設定 {mode!r} / {count!r} を拒否", False)
+    with TemporaryDirectory() as folder:
+        Path(folder, "project.json").write_text(json.dumps({"rays": 1000}), encoding="utf-8")
+        old = pj.Project.load(folder)
+        check("旧 project.json では全コアの半分", old.cpu_mode == "half")
+        forecast = estimate(old, 2, 4, "計算情報.csv", sample=(0.001, 5.0), workers=2)
+        check("初回の追跡概算が有限の秒数と範囲を返す",
+              np.isfinite(forecast.seconds) and forecast.seconds > 0
+              and "追跡のみの概算" in forecast.message)
+        import platform
+        info = Path(old.result_dir(), old.name_candidates("計算情報.csv")[0])
+        info.parent.mkdir(parents=True, exist_ok=True)
+        with info.open("w", encoding="utf-8-sig", newline="") as stream:
+            csv.writer(stream).writerows([
+                ("計算モード", "反射あり"), ("PC 名", platform.node()),
+                ("使ったコア数", 2), ("概算の受音判定点数（音源あたり）", 2),
+                ("追跡の実行回数", 1), ("音源数", 1), ("追跡の直列換算 [s]", 16),
+                ("追跡 [s]", 10), ("実測合計 [s]", 18), ("本計算前の準備 [s]", 5),
+                ("音源×受音点の組数", 2), ("経路再利用の組数", 0),
+            ])
+        forecast = estimate(old, 2, 4, "計算情報.csv", sample=(0.001, 5.0), workers=2, receivers=2)
+        check("同じ PC・コア数の実測を優先し、追跡以外を点数で換算",
+              forecast.efficiency == 0.8 and forecast.trace == 1.25 and forecast.seconds == 7.25)
+
+    model, source, receiver = load_test_room()
+    angle = 0.32
+    rotation = np.array([[np.cos(angle), -np.sin(angle), 0.0],
+                         [np.sin(angle), np.cos(angle), 0.0], [0.0, 0.0, 1.0]])
+    mesh = [geometry.Mesh(*(rotation @ vertex for vertex in face.vertexes),
+                          rotation @ face.normal, face.material, face.absorption_coefficient)
+            for face in model.mesh]
+    source = rotation @ source
+    receivers = np.array([rotation @ receiver, rotation @ np.array([0.65, 2.4, 0.55])])
+    rays = sr.soundray_generator(241)
+    settings = dict(ray_chunk=600, max_length=17.0, two_sided=True)
+
+    def calculate(pool=None):
+        recorder = RayRecorder(len(rays), max_rays=32,
+                               emission_weight=lambda directions: 1.1 + directions[:, :1] / 5)
+        stats = {"length": 1}
+        fractions = []
+        workers = pool.workers if pool else 1
+        paths = lr.loop(source, receivers, rays, 8, mesh, 0.3, recorder=recorder,
+                        workers=workers, pool=pool, stats=stats, progress=fractions.append, **settings)
+        sample = lr.sample_reflections(source, rays, mesh, 17.0, cap=12, workers=workers,
+                                       pool=pool, two_sided=True)
+        pulses = ln.loop(source, receivers[0], ld.delete(paths[0]), mesh, verbose=False,
+                         workers=workers, pool=pool, two_sided=True)
+        return paths, stats, recorder.trajectories, sample, pulses, fractions
+
+    serial = calculate()
+    label = "2 プロセス"
+    # 画面と同じく、計算スレッドから spawn する。
+    def from_background():
+        with parallel.RunPool(2, mesh, two_sided=True) as pool:
+            return calculate(pool)
+
+    with ThreadPoolExecutor(max_workers=1) as thread:
+        try:
+            split = thread.submit(from_background).result()
+        except parallel.ParallelError as error:
+            if getattr(error.__cause__, "winerror", None) != 5:
+                raise
+            print(f"  [未確認] Windows の別プロセスでの実行（{error}）")
+            label = "2 スレッドでの塊処理"
+            def local_executor(*, max_workers, mp_context, initializer, initargs):
+                return ThreadPoolExecutor(max_workers=max_workers, initializer=initializer,
+                                          initargs=initargs)
+            with patch.object(parallel, "ProcessPoolExecutor", local_executor):
+                split = thread.submit(from_background).result()
+    check(f"{label}で受音経路の順と打ち切り統計が直列と完全一致",
+          bool(serial[0][0]) and serial[:2] == split[:2])
+    check(f"{label}で軌跡・受音マーク・エネルギーが直列と完全一致",
+          len(serial[2]) == len(split[2]) == 32 and
+          all(np.array_equal(getattr(a, key), getattr(b, key))
+              for a, b in zip(serial[2], split[2]) for key in RayTrajectory.__slots__))
+    check(f"{label}で反射上限の試し追跡が直列と完全一致", serial[3] == split[3])
+    check(f"{label}で到来方向・時刻・経路・エネルギーが直列と完全一致",
+          len(serial[4]) > 1 and all(np.array_equal(value, vars(split[4])[key])
+                                     for key, value in vars(serial[4]).items()))
+    check("塊の終了で進捗が進み最後は 100%", split[5] and split[5][-1] == 1
+          and all(a < b for a, b in zip(split[5], split[5][1:])))
+
+
+def benchmark_parallel():
+    """この PC の並列効率を求める。同一の追跡結果と 1 コア比も確認する。"""
+    from time import perf_counter
+    import parallel
+
+    model = rd.read_model(TEST_DXF, verbose=False)
+    rays = sr.soundray_generator(450_000)
+    baseline = None
+    incomplete = False
+    for workers in (1, 6, 12, 24):
+        def trace(pool=None):
+            stats = {}
+            paths = lr.loop(model.source_points[0], model.receiver_points[:1], rays, 120,
+                            model.mesh, 0.1, max_length=85.75, stats=stats,
+                            workers=workers, pool=pool)
+            return paths, stats
+
+        start = perf_counter()
+        try:
+            if workers == 1:
+                result = trace()
+            else:
+                with parallel.RunPool(workers, model.mesh) as pool:
+                    result = trace(pool)
+        except parallel.ParallelError as error:
+            print(f"{workers} コアは計測できませんでした（{error}）", flush=True)
+            incomplete = True
+            continue
+        seconds = perf_counter() - start
+        if baseline is None:
+            baseline, baseline_seconds = result, seconds
+        print(f"{workers} コア  {seconds:.2f} 秒  {baseline_seconds / seconds:.2f} 倍  "
+              f"効率 {baseline_seconds / seconds / workers:.1%}  "
+              f"直列との一致 {result == baseline}", flush=True)
+        if result != baseline:
+            return 1
+    return int(incomplete)
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -9677,7 +9828,7 @@ def main():
                test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber, test_wedge_room,
                test_ray_echogram, test_sectioned_material_values, test_cli_progress, test_review_regressions,
                test_material_frequencies, test_seat_distribution, test_octave_nominal_bands,
-               test_ray_recording_selection):
+               test_ray_recording_selection, test_parallel_calculation):
         fn()
 
     failed = [name for name, ok in _results if not ok]
@@ -9690,4 +9841,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(benchmark_parallel() if sys.argv[1:] == ["--benchmark-parallel"] else main())

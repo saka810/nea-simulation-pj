@@ -10,6 +10,7 @@ GUI（`app.py`）とコマンドラインの両方からここを呼ぶので、
 
 import os
 import re
+from contextlib import ExitStack
 from time import perf_counter
 import receiver_grid
 import opening_flux
@@ -20,6 +21,7 @@ import numpy as np
 
 import condition_table as ct
 import plots
+import parallel
 import procedure
 import project as pj
 
@@ -153,7 +155,7 @@ def _freeze_ray_count(project, verbose=True):
 _REFLECTION_SAMPLES = {}
 
 
-def _freeze_reflection_limit(project, verbose=True):
+def _freeze_reflection_limit(project, verbose=True, progress=None):
     """**この実行で使う反射回数の上限を、計算を始める前に確定させる**（2026-10-30。
     豊田氏の修正版 backtrace_rev.f90 10-23 版の改善 7）。
 
@@ -201,11 +203,21 @@ def _freeze_reflection_limit(project, verbose=True):
         if verbose:
             print(f"[run] 反射回数の上限を決める試し追跡（{rc.NREF_SAMPLE:,} 本 × "
                   f"音源 {len(points)} 点、応答の長さ {project.max_time:g} s まで）")
+        if progress:
+            progress("最大反射回数を決める試し追跡", 0.0)
         sample = {"max": 0, "mean": 0.0, "escaped": 0, "capped": 0}
-        for point, rays in zip(points, directions):
-            got = lr.sample_reflections(point, rays, _tracing_mesh(project, model), max_length,
+        timing = getattr(project, "_timing", None)
+        pool = timing.pool if timing is not None else None
+        mesh = _tracing_mesh(project, model)
+        for index, (point, rays) in enumerate(zip(points, directions)):
+            def notify(fraction):
+                progress("最大反射回数を決める試し追跡", (index + fraction) / len(points))
+
+            got = lr.sample_reflections(point, rays, mesh, max_length,
                                         sphere_radius=project.radius,
-                                        cap=rc.NREF_CAP, two_sided=project.two_sided)
+                                        cap=rc.NREF_CAP, two_sided=project.two_sided,
+                                        workers=pool.workers if pool else 1, pool=pool,
+                                        progress=notify if progress else None)
             sample["max"] = max(sample["max"], got["max"])
             sample["mean"] = max(sample["mean"], got["mean"])
             sample["escaped"] += got["escaped"]
@@ -238,6 +250,13 @@ def run(project, verbose=True, make_figures=True, progress=None,
     `source_mix` が見方（平均・重ね合わせ）を作る。
     **音源が 1 点だけなら置き場は従来どおり**（`結果/recN/`）。
     """
+    with ExitStack() as resources:
+        return _run(project, verbose, make_figures, progress, reuse_paths, save_settings, resources)
+
+
+def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, resources):
+    cores = parallel.logical_cores()
+    workers = parallel.resolve(project.cpu_mode, project.cpu_count, cores)
     project.ensure_dirs()
     grid_enabled = receiver_grid.enabled(project)
     opening_spec = opening_flux.read(project)
@@ -307,31 +326,43 @@ def run(project, verbose=True, make_figures=True, progress=None,
                                                      frequencies)
         echo.validate(project.rays if project.ray_echogram_rays is None else project.ray_echogram_rays,
                       project.ray_echogram_seed, project.radius, project.max_time, project.ray_echogram_bin_ms)
-    if not project.direct_only:
-        _freeze_reflection_limit(project, verbose=verbose)
-
+    timing.cpu_label = parallel.CPU_LABELS[project.cpu_mode]
+    model = _model_for(project)
+    sources = _sources(project, model)
+    if not sources:
+        raise ValueError("音源を指定するか DXF に src 点を置いてください")
+    if project.direct_only:
+        timing.cpu_label += "、直接音のみは直列"
+    elif workers > 1:
+        try:
+            timing.pool = resources.enter_context(
+                parallel.RunPool(workers, _tracing_mesh(project, model), project.two_sided))
+        except parallel.ParallelError as error:
+            print(f"[run] 警告: 1 コアで計算します（{error}）")
+            timing.cpu_label += "、プール作成に失敗したため直列"
+        else:
+            timing.workers = workers
+    print(f"[run] 使うコア数 {timing.workers} / {cores}（{timing.cpu_label}）")
     # ★★**音源が複数あれば 1 点ずつ回す**（2026-09-15 ユーザー要望。不具合報告 ⑨）。
     #   それまでは `model.source_points[0]` を黙って使い、2 点目以降を捨てていた。
     #   結果は `結果/srcM/recN/` に分かれ、そのあと `source_mix` が合成を作る
     # 実行用の複製だけに方式を固定する。次の実行ではシートを読み直す。
     project._reflection_model = ct.reflection_model(project)
     import source_attributes as sa
-    sources = _sources(project)
     if grid_enabled:
-        if not sources:
-            raise ValueError("格子計算の音源を指定するか DXF に src 点を置いてください")
-        project._grid_planes = receiver_grid.prepare(project, _model_for(project), sources, grid_spec)
+        project._grid_planes = receiver_grid.prepare(project, model, sources, grid_spec)
         project._grid = np.concatenate([p.points for p in project._grid_planes])
-        pairs = len(sources) * len(project._grid)
-        message = f"受音点格子 {len(project._grid)} 点 × 音源 {len(sources)} 点。"
+        message = f"受音点格子 {len(project._grid)} 点 × 音源 {len(sources)} 点"
         if opening_spec is not None:
             extra = sum(len(patch.points) for patch in project._openings.patches)
-            pairs += len(sources) * extra
-            message += f"各音源の開口点 {extra} 点を含めて"
-        message += estimate(project, len(sources), pairs, RUN_INFO_FILE)
+            message += f"（開口点は各音源に {extra} 点追加）"
         print("[run] " + message)
         if progress:
             progress(message, None)
+    _estimate_run(project, model, sources, progress)
+    if not project.direct_only:
+        _freeze_reflection_limit(project, verbose=verbose, progress=progress)
+    timing.preparation = perf_counter() - timing.start
     from grid_distribution import clear_previous
     clear_previous(project)
     names = [f"src{k + 1}" for k in range(len(sources))]
@@ -365,6 +396,44 @@ def run(project, verbose=True, make_figures=True, progress=None,
         except Exception as error:
             print(f"[run] 結果一式（Excel）を作れませんでした: {error}")
     return result
+
+
+def _estimate_run(project, model, sources, progress):
+    """結果の消去や本計算の前に、対象モデルで追跡時間を測る。"""
+    receivers = _receivers(project)
+    openings = getattr(project, "_openings", None)
+    if openings is not None:
+        receivers.extend(point for patch in openings.patches for point in patch.points)
+    count = len(receivers)
+    sample = None
+    timing = project._timing
+    if not project.direct_only:
+        import loop_reflectionmesh as lr
+        import mesh_method as mm
+        import ray_count as rc
+        import sound_ray as sr
+        import source_placement as spl
+
+        if progress:
+            progress("計算時間の見積もり用に試し追跡しています", None)
+        placement = placement_for(project, model, sources[0], verbose=False)
+        directions = sr.soundray_generator(min(project.rays, 2048))
+        if placement.on_surface:
+            directions = spl.hemisphere(directions, placement.normal)
+        air = Atmosphere(temperature=project.temperature, humidity=project.humidity,
+                         pressure=project.pressure)
+        faces = (timing.pool.faces if timing.pool else
+                 mm.collision_arrays(_tracing_mesh(project, model), project.two_sided))
+        # 自動の 10 万本の試し追跡を待たず、設定した応答の長さで先に概算を出す。
+        nref = rc.NREF_CAP if project.nref_mode == rc.NREF_AUTO else project.nref
+        sample = lr.timed_sample(placement.point, receivers, directions, nref, faces,
+                                 project.radius, air.sound_velocity * project.max_time)
+    forecast = timing.estimate = estimate(
+        project, len(sources), max(1, count) * len(sources), RUN_INFO_FILE,
+        sample=sample, workers=timing.workers, receivers=count)
+    print(forecast.message)
+    if progress:
+        progress(forecast.message, None)
 
 
 def _sources(project, model=None):
@@ -479,6 +548,8 @@ def _run_source(project, verbose=True, make_figures=True, progress=None,
         import ray_echogram as echo
 
         started = perf_counter()
+        if project._timing.workers > 1:
+            print("[音線エコーグラム] 乱数とエネルギーの加算順を保つため 1 コアで計算します")
         if progress:
             progress("音線エコーグラムを計算中", None)
         model = result["model"]
@@ -1202,12 +1273,15 @@ def _trace_once(project, receivers, verbose=True, progress=None):
                             recorder=recorder, two_sided=project.two_sided,
                             progress=(lambda f: progress("音線追跡（共有）", f))
                             if progress else None,
-                            max_length=velocity * project.max_time, stats=trace_stats)
+                            max_length=velocity * project.max_time, stats=trace_stats,
+                            workers=timing.workers, pool=timing.pool)
         lr.report_stats(trace_stats, project.nref)
         print("音線軌跡:", recorder.summary())
         # ★軌跡の保存は**呼び出し側が `_run_one` のあとで**行う。
         #   `_run_one` の頭で `clear_results()` が走るので、先に置くと消される
         return histories, recorder
+    except parallel.ParallelError:
+        raise
     except Exception as error:      # 何かあっても従来どおり受音点ごとに追跡できる
         print(f"[run] 音線追跡の共有に失敗したので受音点ごとに追跡します: "
               f"{type(error).__name__}: {error}")
@@ -1809,9 +1883,17 @@ def main():
                         "ファイル名を並べるか、値なしでフォルダ内の条件表を全部")
     p.add_argument("--no-reuse", action="store_true",
                    help="保存した経路を使わず、音線追跡からやり直す")
+    p.add_argument("--cpu-mode", choices=tuple(parallel.CPU_LABELS),
+                   help="使うコア数の決め方（既定: 全コアの半分）")
+    p.add_argument("--cpu-count", type=int, help="使うコア数を整数で指定する")
     a = p.parse_args()
 
     project = pj.Project.load(a.folder)
+    if a.cpu_count is not None:
+        project.cpu_count = a.cpu_count
+        project.cpu_mode = "manual"
+    if a.cpu_mode is not None:
+        project.cpu_mode = a.cpu_mode
     if not project.dxf:
         raise SystemExit(f"{a.folder} に project.json が無いか、DXF が設定されていません。"
                          f"先に app.py で条件を入力してください")

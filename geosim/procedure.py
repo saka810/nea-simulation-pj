@@ -224,6 +224,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         statistical_result = None
         statistical = clarity = reuse_paths = False
         reverberation_filename = decay_filename = paths_filename = None
+    pool = timing.pool if not direct_only else None
     def report(stage, fraction=None):
         if progress is not None:
             progress(stage, fraction)
@@ -421,7 +422,8 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                                      progress=lambda f: report("音線追跡", f),
                                      max_length=(sound_velocity * max_time
                                                  if limit_length else None),
-                                     stats=trace_stats)
+                                     stats=trace_stats,
+                                     workers=pool.workers if pool else 1, pool=pool)
         lr.report_stats(trace_stats, nref, limit_length)
 
         if recorder is not None:
@@ -447,7 +449,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         pulses = timing.call("バックトレース", ln.loop, soundsource_point, receiver_point, reflection_history, mesh,
                          sound_velocity=sound_velocity, band_number=len(frequencies),
                          filename=None, two_sided=two_sided, model=reflection_model,
-                         faces=opening_faces,
+                         faces=opening_faces, workers=pool.workers if pool else 1, pool=pool,
                          progress=lambda f: report("バックトレース", f))
 
         # ★経路の幾何を保存する。**吸音材だけ変えた次の計算はここから再開できる**（F-9）

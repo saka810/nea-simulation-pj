@@ -25,6 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import dialog_dirs as dd
 
+import parallel
 import project as pj
 import source_mix as sx
 
@@ -85,6 +86,8 @@ RAYS_MODE_CHOICES = [("自動（応答の長さから決める）", "auto"),
 #   固定の 120 回だと小さい室では応答の長さまで届かなかった（JR 研修室で 1.5 s）
 NREF_MODE_CHOICES = [("自動（試し追跡で応答の長さまでの反射回数を数える）", "auto"),
                      ("指定（「最大反射回数」の回数で打ち切る）", "manual")]
+CPU_MODE_CHOICES = [("半分（既定）", "half"), ("全部", "all"),
+                    ("1/4", "quarter"), ("数を指定", "manual")]
 DECAY_FIT_CHOICES = [("ISO 3382（区間の全点に直線を当てる）", "least_squares"),
                      ("2 点法（開始 dB と終了 dB を横切る時刻の差）", "crossing")]
 SOURCE_FIELDS = [
@@ -335,6 +338,18 @@ class SetupWindow:
                          row=row + 2, column=1, columnspan=2, sticky="w", padx=8)
         for key in ("rays_mode", "rays", "rays_hits", "max_time", "radius"):
             self.vars[key].trace_add("write", lambda *_: self._update_ray_note())
+        cores = parallel.logical_cores()
+        ttk.Label(frame, text=f"使うコア数（この PC は論理 {cores} コア）").grid(
+            row=row + 3, column=0, sticky="w", pady=3)
+        self.vars["cpu_mode"] = cpu_mode = tk.StringVar()
+        self.vars["cpu_count"] = cpu_count = tk.StringVar()
+        ttk.Combobox(frame, textvariable=cpu_mode, state="readonly", width=17,
+                     values=[label for label, _ in CPU_MODE_CHOICES]).grid(
+                         row=row + 3, column=1, sticky="w", padx=8)
+        count_field = ttk.Spinbox(frame, from_=1, to=cores, textvariable=cpu_count, width=7)
+        count_field.grid(row=row + 3, column=2, sticky="w")
+        cpu_mode.trace_add("write", lambda *_: count_field.configure(
+            state="normal" if cpu_mode.get() == "数を指定" else "disabled"))
 
         frame = self._section(parent, "室（統計残響式に使う）")
         cell = self._number_row(frame, 0, "volume", "室容積 [m³]",
@@ -536,6 +551,11 @@ class SetupWindow:
                         getattr(p, "decay_fit", "least_squares"))
         self._set_combo("rays_mode", RAYS_MODE_CHOICES, getattr(p, "rays_mode", "manual"))
         self._set_combo("nref_mode", NREF_MODE_CHOICES, getattr(p, "nref_mode", "manual"))
+        if isinstance(p.cpu_mode, str) and p.cpu_mode in parallel.CPU_LABELS:
+            self._set_combo("cpu_mode", CPU_MODE_CHOICES, p.cpu_mode)
+        else:
+            self.vars["cpu_mode"].set(f"不正な設定 {p.cpu_mode!r}")
+        self.vars["cpu_count"].set(str(p.cpu_count))
         self._set_combo("source_combination", MIX_CHOICES,
                         getattr(p, "source_combination", sx.MIX_ALL))
         self._set_combo("impulse_method", IMPULSE_CHOICES,
@@ -601,6 +621,19 @@ class SetupWindow:
         self.project.decay_fit = self._combo_value("decay_fit", DECAY_FIT_CHOICES)
         self.project.rays_mode = self._combo_value("rays_mode", RAYS_MODE_CHOICES)
         self.project.nref_mode = self._combo_value("nref_mode", NREF_MODE_CHOICES)
+        cpu_mode = self.vars["cpu_mode"].get()
+        modes = dict(CPU_MODE_CHOICES)
+        if cpu_mode not in modes:
+            return f"使うコア数の決め方を選び直してください（{cpu_mode}）"
+        self.project.cpu_mode = modes[cpu_mode]
+        if self.project.cpu_mode == "manual":
+            try:
+                count = int(self.vars["cpu_count"].get())
+            except ValueError:
+                return "使うコア数は 1 以上の整数で指定してください"
+            if count < 1:
+                return "使うコア数は 1 以上の整数で指定してください"
+            self.project.cpu_count = count
         self.project.source_combination = self._combo_value("source_combination",
                                                             MIX_CHOICES)
         self.project.impulse_method = self._combo_value("impulse_method",

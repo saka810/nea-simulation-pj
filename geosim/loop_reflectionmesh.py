@@ -12,9 +12,14 @@
 """
 
 
+from contextlib import nullcontext
+from itertools import groupby
+from time import perf_counter
+
 import numpy as np
 
 import mesh_method as mm
+import parallel
 import receiver_sphere as rs
 
 
@@ -47,7 +52,7 @@ import receiver_sphere as rs
 # ------------------------------------------------------------------------------
 def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_radius,
          recorder=None, ray_chunk=20000, two_sided=False, progress=None,
-         max_length=None, stats=None):
+         max_length=None, stats=None, workers=1, pool=None):
     """音線追跡。
 
     引数:
@@ -105,7 +110,7 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
     one_receiver = np.asarray(receiver_point, dtype=float).ndim == 1
     one_source = np.asarray(soundsource_point, dtype=float).ndim == 1
 
-    faces = mm.collision_arrays(mesh, two_sided=two_sided)
+    faces = pool.faces if pool is not None else mm.collision_arrays(mesh, two_sided=two_sided)
     soundray_list = np.atleast_2d(np.asarray(soundray_list, dtype=float))
     n_direction = len(soundray_list)
 
@@ -123,25 +128,102 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
     # 音線を塊に分けて処理する。1 塊のなかは配列演算なので Python のループが回らない
     step = max(1, int(ray_chunk))
     total = len(directions)
-    for start in range(0, total, step):
-        stop = min(start + step, total)
-        _trace_chunk(origins[start:stop], receivers,
-                     directions[start:stop], ray_ids[start:stop],
-                     ray_source[start:stop],
-                     nref, mesh, faces, sphere_radius, results, recorder,
-                     max_length=max_length, stats=stats)
-        if progress is not None:
-            # 塊ごとに進み具合を知らせる（GUI の進捗表示用。本線の計算には影響しない）
-            progress(stop / total)
+    from ray_recorder import RayRecorder
+    if workers > 1 and recorder is not None and type(recorder) is not RayRecorder:
+        print("[音線追跡] 独自の軌跡レコーダーを使うため、追跡は 1 コアで行います")
+        workers = 1
+    if workers > 1 and total > 1:
+        args = (origins, receivers, directions, ray_ids, ray_source, nref, mesh,
+                sphere_radius, results, recorder, max_length, stats, step, progress)
+        if pool is None:
+            with parallel.RunPool(workers, mesh, faces=faces) as local:
+                _trace_parallel(local, *args)
+        else:
+            _trace_parallel(pool, *args)
+    else:
+        for start in range(0, total, step):
+            stop = min(start + step, total)
+            _trace_chunk(origins[start:stop], receivers,
+                         directions[start:stop], ray_ids[start:stop],
+                         ray_source[start:stop],
+                         nref, mesh, faces, sphere_radius, results, recorder,
+                         max_length=max_length, stats=stats)
+            if progress is not None:
+                progress(stop / total)
 
     if one_source:
         return results[0][0] if one_receiver else results[0]
     return [r[0] for r in results] if one_receiver else results
 
 
+class _RecorderEvents:
+    """記録対象の交点だけ返し、親側で本来のレコーダーに渡す。"""
+
+    def __init__(self, selected):
+        self.selected = selected
+        self.events = []
+
+    def recording_mask(self, ray_ids):
+        return self.selected
+
+    def start_ray(self, ray_index, direction, origin):
+        self.events.append(("start_ray", (ray_index, direction.copy(), origin.copy()), {}))
+
+    def mark_receive(self, step, *, ray_index):
+        self.events.append(("mark_receive", (step,), {"ray_index": ray_index}))
+
+    def add_reflection(self, node, face, direction, mesh_face, *, ray_index):
+        self.events.append(("add_reflection", (node.copy(), face, direction.copy()),
+                            {"ray_index": ray_index}))
+
+    def end_ray(self, termination, *, ray_index):
+        self.events.append(("end_ray", (termination,), {"ray_index": ray_index}))
+
+
+def _trace_job(faces, _absorption, group, origins, receivers, directions, ray_ids,
+               sources, n_sources, nref, radius, max_length, selected):
+    results = [[[] for _ in receivers] for _ in range(n_sources)]
+    stats = {}
+    recorder = None if selected is None else _RecorderEvents(selected)
+    _trace_chunk(origins, receivers, directions, ray_ids, sources, nref, None, faces,
+                 radius, results, recorder, max_length=max_length, stats=stats)
+    return group, results, stats, () if recorder is None else recorder.events
+
+
+def _trace_parallel(pool, origins, receivers, directions, ray_ids, sources, nref, mesh,
+                    radius, results, recorder, max_length, stats, step, progress):
+    total = len(directions)
+    tasks = ((stop - start, (group, origins[start:stop], receivers, directions[start:stop],
+                            ray_ids[start:stop], sources[start:stop], len(results),
+                            nref, radius, max_length,
+                            None if recorder is None else recorder.recording_mask(ray_ids[start:stop])))
+             for group, start, stop in parallel.chunks(total, step, pool.workers))
+    for _, parts in groupby(pool.map(_trace_job, tasks, total, progress), key=lambda part: part[0]):
+        combined = [[[] for _ in receivers] for _ in results]
+        count = 0
+        for _, histories, counts, events in parts:
+            count += 1
+            for dest, rows in zip(combined, histories):
+                for paths, additions in zip(dest, rows):
+                    paths.extend(additions)
+            if stats is not None:
+                for key, value in counts.items():
+                    stats[key] = stats.get(key, 0) + value
+            for name, args, kwargs in events:
+                if name == "add_reflection":
+                    args += (mesh[args[1]],)
+                getattr(recorder, name)(*args, **kwargs)
+        for dest, rows in zip(results, combined):
+            for paths, additions in zip(dest, rows):
+                # 元の塊の中では反射回数順。同じ回数の中では元の音線番号順。
+                if count > 1:
+                    additions.sort(key=len)
+                paths.extend(additions)
+
+
 def sample_reflections(soundsource_point, soundray_list, mesh, max_length,
                        sphere_radius=0.0, cap=1_000_000, two_sided=False,
-                       ray_chunk=20000):
+                       ray_chunk=20000, workers=1, pool=None, progress=None):
     """**反射回数の上限を決めるための試し追跡**（2026-10-30。豊田氏の修正版
     backtrace_rev.f90 10-23 版の改善 7）。
 
@@ -154,49 +236,99 @@ def sample_reflections(soundsource_point, soundray_list, mesh, max_length,
         `escaped` 壁に当たらず抜けた本数 / `capped` `cap` に達した本数 / `rays` 本数
     """
     sources = np.atleast_2d(np.asarray(soundsource_point, dtype=float))
-    faces = mm.collision_arrays(mesh, two_sided=two_sided)
+    faces = pool.faces if pool is not None else mm.collision_arrays(mesh, two_sided=two_sided)
     soundray_list = np.atleast_2d(np.asarray(soundray_list, dtype=float))
     directions_all = np.tile(soundray_list, (len(sources), 1))
     origins_all = np.repeat(sources, len(soundray_list), axis=0)
 
-    kmax, total, escaped, capped = 0, 0, 0, 0
     step = max(1, int(ray_chunk))
-    for start in range(0, len(directions_all), step):
-        origins = np.array(origins_all[start:start + step], copy=True)
-        directions = directions_all[start:start + step]
-        directions = directions / np.linalg.norm(directions, axis=1)[:, None]
-        travelled = np.zeros(len(origins))
-        count = np.zeros(len(origins), dtype=np.int64)
-        last_face = np.full(len(origins), -1, dtype=np.int64)
-        alive = np.arange(len(origins))
-        while len(alive):
-            hit_id, distance, node = faces.nearest_hit(
-                origins[alive], directions[alive],
-                ignore=last_face[alive] if faces.two_sided else None)
-            collision = hit_id >= 0
-            escaped += int(np.count_nonzero(~collision))
-            alive, hit_id, distance, node = (alive[collision], hit_id[collision],
-                                             distance[collision], node[collision])
-            travelled[alive] += distance
-            # ★修正版と同じ順：距離が応答の長さ（受音球の半径ぶんの余裕込み）を
-            #   超えたらその反射は数えずにやめる。本番の追跡（`_trace_chunk`）と同じ条件
-            going = travelled[alive] - sphere_radius <= max_length
-            alive, hit_id, node = alive[going], hit_id[going], node[going]
-            at_cap = count[alive] >= cap
-            capped += int(np.count_nonzero(at_cap))
-            alive, hit_id, node = alive[~at_cap], hit_id[~at_cap], node[~at_cap]
-            count[alive] += 1
-            last_face[alive] = hit_id
-            origins[alive] = node
-            normal = faces.normal[hit_id]
-            d = directions[alive]
-            reflected = d - 2.0 * np.einsum("ij,ij->i", d, normal)[:, None] * normal
-            directions[alive] = reflected / np.linalg.norm(reflected, axis=1)[:, None]
-        kmax = max(kmax, int(count.max(initial=0)))
-        total += int(count.sum())
     rays = len(directions_all)
+
+    def collect(pool):
+        tasks = ((stop - start, (origins_all[start:stop], directions_all[start:stop],
+                                max_length, sphere_radius, cap))
+                 for _, start, stop in parallel.chunks(rays, step, pool.workers if pool else 1))
+        if pool is not None:
+            yield from pool.map(_sample_chunk, tasks, rays, progress)
+        else:
+            done = 0
+            for size, args in tasks:
+                yield _sample_chunk(faces, None, *args)
+                done += size
+                if progress is not None:
+                    progress(done / rays)
+
+    kmax, total, escaped, capped = 0, 0, 0, 0
+    with (parallel.RunPool(workers, mesh, faces=faces)
+          if workers > 1 and pool is None and rays > 1 else nullcontext(pool)) as active_pool:
+        for peak, reflections, lost, limited in collect(active_pool):
+            kmax = max(kmax, peak)
+            total += reflections
+            escaped += lost
+            capped += limited
     return {"max": kmax, "mean": total / rays if rays else 0.0,
             "escaped": escaped, "capped": capped, "rays": rays}
+
+
+def _sample_chunk(faces, _absorption, ray_origins, directions, max_length, sphere_radius, cap):
+    origins = ray_origins.copy()
+    escaped = capped = 0
+    directions = directions / np.linalg.norm(directions, axis=1)[:, None]
+    travelled = np.zeros(len(origins))
+    count = np.zeros(len(origins), dtype=np.int64)
+    last_face = np.full(len(origins), -1, dtype=np.int64)
+    alive = np.arange(len(origins))
+    while len(alive):
+        hit_id, distance, node = faces.nearest_hit(
+            origins[alive], directions[alive],
+            ignore=last_face[alive] if faces.two_sided else None)
+        collision = hit_id >= 0
+        escaped += int(np.count_nonzero(~collision))
+        alive, hit_id, distance, node = (alive[collision], hit_id[collision],
+                                         distance[collision], node[collision])
+        travelled[alive] += distance
+        # ★修正版と同じ順：距離が応答の長さ（受音球の半径ぶんの余裕込み）を
+        #   超えたらその反射は数えずにやめる。本番の追跡（`_trace_chunk`）と同じ条件
+        going = travelled[alive] - sphere_radius <= max_length
+        alive, hit_id, node = alive[going], hit_id[going], node[going]
+        at_cap = count[alive] >= cap
+        capped += int(np.count_nonzero(at_cap))
+        alive, hit_id, node = alive[~at_cap], hit_id[~at_cap], node[~at_cap]
+        count[alive] += 1
+        last_face[alive] = hit_id
+        origins[alive] = node
+        normal = faces.normal[hit_id]
+        d = directions[alive]
+        reflected = d - 2.0 * np.einsum("ij,ij->i", d, normal)[:, None] * normal
+        directions[alive] = reflected / np.linalg.norm(reflected, axis=1)[:, None]
+    return int(count.max(initial=0)), int(count.sum()), escaped, capped
+
+
+class _TraceProbe:
+    def __init__(self):
+        self.start = perf_counter()
+        self.deadline = self.start + 2.0
+        self.segments = 0
+        self.receiver_seconds = 0.0
+        self.remaining = 0.0
+
+
+def timed_sample(source, receivers, directions, nref, faces, radius, max_length):
+    """約 2 秒まで本追跡と同じ処理を測り、残った区間を伝搬距離から換算する。"""
+    points = np.asarray(receivers)
+    if len(points) > 8:
+        indexes = np.linspace(0, len(points) - 1, 8, dtype=int)
+        points = points[indexes]
+    size = len(directions)
+    probe = _TraceProbe()
+    _trace_chunk(np.broadcast_to(source, directions.shape), points, directions,
+                 np.arange(size), np.zeros(size, dtype=int), nref, None, faces, radius,
+                 [[[] for _ in points]], None, max_length=max_length, probe=probe)
+    seconds = perf_counter() - probe.start
+    if len(points):
+        seconds += probe.receiver_seconds * (len(receivers) / len(points) - 1)
+    segments = probe.segments + probe.remaining
+    return seconds * segments / probe.segments / size, segments / size
 
 
 def report_stats(stats, nref, limited=True):
@@ -222,7 +354,7 @@ def report_stats(stats, nref, limited=True):
 
 def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
                  nref, mesh, faces, sphere_radius, results, recorder,
-                 max_length=None, stats=None):
+                 max_length=None, stats=None, probe=None):
     """音線の塊 1 つぶんを追跡する。処理の順序は元コードと同じ。
 
     `receivers` は (R,3)、`ray_origins` は音線ごとの出発点 (A,3)、
@@ -236,7 +368,8 @@ def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
 
     # 反射履歴。元コードの固定長配列 tractmp と同じ持ち方にした。
     # 可変長リストを音線ごとに持つより、行をスライスするだけで済むので速い
-    history = np.full((n_ray, nref + 1), -1, dtype=np.int64)
+    last_step = nref if probe is None else min(nref, 255)
+    history = np.full((n_ray, last_step + 1), -1, dtype=np.int64)
     depth = np.zeros(n_ray, dtype=np.int64)      # 各音線がこれまでに反射した回数
 
     # まだ追跡中の音線（元コードで exit していないもの）の添字
@@ -261,9 +394,13 @@ def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
 
     # ■反射回数ループ■ 元コード 545行 do k = 0, nref
     # k = 0 は直接音の区間。k = nref まで回すので反射回数は 0〜nref 回になる。
-    for k in range(nref + 1):
+    for k in range(last_step + 1):
         if len(alive) == 0:
             break
+        if probe is not None:
+            if k and perf_counter() >= probe.deadline:
+                break
+            probe.segments += len(alive)
 
         origin_alive = origins[alive]
         direction_alive = directions[alive]
@@ -281,6 +418,8 @@ def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
         # ★**受音点ごとに判定する。**追跡そのものは受音点に依らない（受音しても
         #   音線は打ち切られない）ので、受音球をいくつ置いても追跡は 1 回で済む。
         #   受音点ごとに追い直していたときは、その回数だけ全部やり直していた
+        if probe is not None:
+            receive_start = perf_counter()
         for r, receiver in enumerate(receivers):
             inside = rs.inside_sphere_batch(sphere_radius, direction_alive, origin_alive,
                                             receiver, min_distance)
@@ -296,6 +435,8 @@ def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
                     history[ray, :depth[ray]].tolist())
                 if recorded[ray]:
                     recorder.mark_receive(k, ray_index=int(ray_ids[ray]))
+        if probe is not None:
+            probe.receiver_seconds += perf_counter() - receive_start
 
         # 当たる壁がなければその音線は終了（元コード 709〜712行）
         collision = hit_id >= 0
@@ -331,7 +472,7 @@ def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
             for local in np.nonzero(recorded[alive_next])[0]:
                 ray = alive_next[local]
                 recorder.add_reflection(node[local], int(hit_id[local]),
-                                        direction_hit[local], mesh[hit_id[local]],
+                                        direction_hit[local], None if mesh is None else mesh[hit_id[local]],
                                         ray_index=int(ray_ids[ray]))
 
         # 次回の基点 = 最寄り面との交点（元コード 680〜694行）
@@ -348,6 +489,15 @@ def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
         directions[alive_next] = reflected / np.linalg.norm(reflected, axis=1)[:, None]
 
         alive = alive_next
+
+    if probe is not None and len(alive):
+        reflected = depth[alive]
+        distance = travelled[alive]
+        # 生き残った音線は、これまでの平均区間長で打ち切り距離までの区間数を推定する。
+        left = np.maximum(max_length + sphere_radius - distance, 0.0)
+        extra = np.divide(left * reflected, distance,
+                          out=np.full(len(alive), nref + 1.0), where=distance > 0)
+        probe.remaining = float(np.minimum(np.ceil(extra), nref + 1 - reflected).sum())
 
     # 反射回数の上限まで回っても追跡が続いていた音線（＝nref で打ち切った）
     counts["nref"] += int(len(alive))

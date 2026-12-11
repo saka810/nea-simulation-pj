@@ -137,8 +137,9 @@ class FaceArrays:
         node = origins.copy()
 
         # 音線が面の表側から向かっているか（scalar 版 collision_distance の最初の判定）
-        denominator = directions @ self.normal.T                   # (A,M)
-        numerator = origins @ self.normal.T + self.d[None, :]      # (A,M)
+        # 束の大きさで BLAS の積和順が変わると、交点と到来方向が丸めの桁で変わる。
+        denominator = np.einsum("ij,kj->ik", directions, self.normal)  # (A,M)
+        numerator = np.einsum("ij,kj->ik", origins, self.normal) + self.d[None, :]
         if self.two_sided:
             candidate = denominator != 0.0     # 面と平行でなければ表裏どちらでも当てる
         else:
@@ -526,8 +527,9 @@ class PatchArrays:
         distance = np.full(n_ray, np.inf)
         node = origins.copy()
 
-        denominator = directions @ self.patch_normal.T             # (A,P)
-        numerator = origins @ self.patch_normal.T + self.d[None, :]
+        # 束を分けても同じ交点になるよう、座標 3 成分の積和順を固定する。
+        denominator = np.einsum("ij,kj->ik", directions, self.patch_normal)  # (A,P)
+        numerator = np.einsum("ij,kj->ik", origins, self.patch_normal) + self.d[None, :]
         if self.two_sided:
             candidate = denominator != 0.0
         else:

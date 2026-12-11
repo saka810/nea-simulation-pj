@@ -203,6 +203,8 @@ DEFAULTS = {
     "rays_mode": "auto",
     "rays_hits": 3.0,
     "nref": 120,
+    "cpu_mode": "half",
+    "cpu_count": 1,
     # ★反射回数の上限の決め方（2026-10-30。豊田氏の修正版 10-23 版の改善 7。`ray_count.py`）。
     #   `auto` … 試し追跡で応答の長さまでの最大反射回数を数え、`nref_margin` を掛ける
     #   `manual` … `nref` の回数で打ち切る
