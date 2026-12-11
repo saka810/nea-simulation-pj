@@ -41,10 +41,18 @@ def delete(reflectionhistory_redundancy):
     ※ set ではなく dict.fromkeys を使っているのは順序を決定的にするため。
       set だと実行のたびに順序が変わり、結果の突き合わせやデバッグがしづらい。
     """
-    tuple_dummy = [tuple(data) for data in reflectionhistory_redundancy]
-    reflection_history = [list(data) for data in dict.fromkeys(tuple_dummy)]
-
-    return reflection_history
+    originals = reflectionhistory_redundancy
+    if not isinstance(originals, (list, tuple)):
+        originals = list(originals)      # 1 回しか読めない入力でも 2 度使えるように
+    tuple_dummy = [tuple(data) for data in originals]
+    unique = dict.fromkeys(tuple_dummy)
+    # ★残す経路は**中身を作り直さず、初出のものをそのまま返す**（2026-12-11。
+    #   受音球が大きいと経路の大半が一意で、数百万本のリストを作り直すのに数秒かかっていた）。
+    #   後ろから詰めると同じ並びは前のもので上書きされるので、`first` には初出が残る。
+    #   外側のリストは新しく作るので、呼び出し側の並べ替え・追加は元に響かない
+    first = dict(zip(reversed(tuple_dummy), reversed(originals)))
+    return [data if isinstance(data, list) else list(data)
+            for data in map(first.__getitem__, unique)]
 
 
 if __name__ == '__main__':

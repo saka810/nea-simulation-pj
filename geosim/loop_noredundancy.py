@@ -369,7 +369,7 @@ def _plane_of_face(faces):
     return np.asarray(plane, dtype=np.int64)
 
 
-def plane_histories(histories, faces):
+def plane_histories(histories, faces, as_tuples=False):
     """反射履歴を**平面の番号**に直して重複を除く。
 
     ★同じ平面の別パッチ（別レイヤ）で反射した履歴は**同じ虚音源**を作る。
@@ -381,7 +381,10 @@ def plane_histories(histories, faces):
     #   Python のリストに直してから引く。結果（整数の組）は同じ
     plane_of = _plane_of_face(faces).tolist().__getitem__
     canonical = (tuple(map(plane_of, h)) for h in histories)
-    return [list(h) for h in dict.fromkeys(canonical)]
+    unique = dict.fromkeys(canonical)
+    # ★`as_tuples` は `loop()` の中だけで使う。数百万本をリストへ作り直す手間を省く
+    #   （534 万本で約 5 秒。バックトレースは長さと中身を読むだけなので組のままでよい）
+    return list(unique) if as_tuples else [list(h) for h in unique]
 
 
 def _image_source_table(soundsource_point, walls, lengths, faces):
@@ -617,7 +620,7 @@ def loop(soundsource_point, receiver_point, reflectionmeshid_history, mesh,
 
     # ★履歴を平面の番号に直して重複を除く（照合を平面で行うため。`plane_histories`）
     given = len(reflectionmeshid_history)
-    reflectionmeshid_history = plane_histories(reflectionmeshid_history, faces)
+    reflectionmeshid_history = plane_histories(reflectionmeshid_history, faces, as_tuples=True)
     if verbose and len(reflectionmeshid_history) < given:
         print(f"[loop_noredundancy] 同じ平面の別レイヤを同じ鏡とみなして "
               f"経路 {given} → {len(reflectionmeshid_history)} 本にまとめました")
