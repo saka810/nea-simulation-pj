@@ -208,6 +208,10 @@ kbd{
   font-family:var(--mono);font-size:10px;background:var(--panel-2);border:1px solid var(--rule);
   border-radius:2px;padding:1px 4px;color:var(--ink);
 }
+.axlabel{
+  position:fixed;font-family:var(--mono);font-size:11px;color:#ffd27a;pointer-events:none;
+  transform:translate(-50%,-50%);text-shadow:0 0 3px #000,0 0 3px #000;white-space:nowrap;
+}
 #readout{
   position:fixed;left:14px;bottom:12px;font-family:var(--mono);font-size:11px;
   color:var(--muted);pointer-events:none;
@@ -228,6 +232,7 @@ kbd{
     <label class="row"><input type="checkbox" id="cbCull"><span>裏向きの面を描かない（手前の壁を消して中を見る）</span></label>
     <label class="row"><input type="checkbox" id="cbPoints" checked><span>音源・受音点</span></label>
     <label class="row"><input type="checkbox" id="cbAxes" checked><span>座標軸</span></label>
+    <label class="row" id="rowGrid" style="display:none"><input type="checkbox" id="cbGrid" checked><span>通り芯</span></label>
 
     <h2>法線の向き</h2>
     <div class="legend"><span class="swatch" style="background:var(--front)"></span>
@@ -366,6 +371,14 @@ const axLen=diag*0.15;
 const bAxX=buffer([lo[0],lo[1],lo[2], lo[0]+axLen,lo[1],lo[2]]);
 const bAxY=buffer([lo[0],lo[1],lo[2], lo[0],lo[1]+axLen,lo[2]]);
 const bAxZ=buffer([lo[0],lo[1],lo[2], lo[0],lo[1],lo[2]+axLen]);
+
+// 通り芯（書き出すときに渡されたときだけ。線は手前の面に隠さず、名前は画面に重ねた文字で出す）
+const AX=DATA.axisLines||null;
+const bGridLine=AX?buffer(AX.lines):null;
+const axLabels=AX?AX.labels.map(L=>{
+  const d=document.createElement("div"); d.className="axlabel"; d.textContent=L.name;
+  document.body.appendChild(d); return d;}):[];
+if(AX) document.getElementById("rowGrid").style.display="";
 
 // ---------- カメラ ----------
 const cam={az:-Math.PI*0.32, el:Math.PI*0.22, dist:diag*2.0,
@@ -538,6 +551,23 @@ function draw(){
     drawLines(bAxY,0,2,[0.38,0.80,0.45,1],mvp);
     drawLines(bAxZ,0,2,[0.40,0.60,0.95,1],mvp);
   }
+  const showAx=AX&&document.getElementById("cbGrid").checked;
+  if(showAx){
+    gl.disable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+    drawLines(bGridLine,0,AX.lines.length/3,[1.0,0.82,0.48,0.55],mvp);
+    gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST);
+  }
+  const rect=canvas.getBoundingClientRect();
+  axLabels.forEach((d,i)=>{
+    const q=AX.labels[i].pos;
+    const cw=mvp[3]*q[0]+mvp[7]*q[1]+mvp[11]*q[2]+mvp[15];
+    if(!showAx||cw<=0){ d.style.display="none"; return; }
+    const cx=(mvp[0]*q[0]+mvp[4]*q[1]+mvp[8]*q[2]+mvp[12])/cw;
+    const cy=(mvp[1]*q[0]+mvp[5]*q[1]+mvp[9]*q[2]+mvp[13])/cw;
+    d.style.display="";
+    d.style.left=(rect.left+(cx*0.5+0.5)*rect.width)+"px";
+    d.style.top=(rect.top+(0.5-cy*0.5)*rect.height)+"px";
+  });
   if(document.getElementById("cbPoints").checked){
     if(bSrc) drawPoints(bSrc,DATA.source.length,[0.95,0.30,0.25,1],14*dpr,mvp);
     if(bRcv) drawPoints(bRcv,DATA.receiver.length,[0.35,0.72,0.98,1],14*dpr,mvp);
@@ -601,19 +631,52 @@ document.querySelectorAll("#panel input[type=checkbox]:not([data-layer])")
 document.querySelectorAll("button[data-view]")
   .forEach(b=>b.addEventListener("click",()=>setView(b.dataset.view)));
 
+// 書き出すときに決めた、チェックの初期状態（例：法線を消す・裏向きの面を描かない）
+if(DATA.defaults) Object.keys(DATA.defaults).forEach(k=>{
+  const e=document.getElementById(k); if(e) e.checked=!!DATA.defaults[k];});
+
 // レイアウト確定後に描く（canvas.clientWidth が 0 のまま描かないように）
 requestAnimationFrame(draw);
 </script>
 """
 
 
-def export_html(model, out_path, title="", subtitle="", grid=None):
+def axis_lines_payload(spec, bbox, margin=3.0):
+    """通り芯の指定 → 線と名前の座標。
+
+    spec … {"x": {"X5": -68.5, ...}, "y": {"Y10": 24.75, ...}, "z": 0.0}（モデルの単位 m。"z" は省略可で、省くとモデルの底）
+    線は通り芯の交わる範囲より margin [m] だけ外へ延ばし、名前はその両端に置く
+    """
+    xs, ys = spec.get("x", {}), spec.get("y", {})
+    if not xs and not ys:
+        raise ValueError("通り芯の指定に x も y もありません（{\"x\": {名前: 座標}, \"y\": {...}} の形で書く）")
+    (x_lo, y_lo, z_lo), (x_hi, y_hi, _) = bbox
+    z = float(spec.get("z", z_lo))
+    x0, x1 = min([x_lo, *xs.values()]) - margin, max([x_hi, *xs.values()]) + margin
+    y0, y1 = min([y_lo, *ys.values()]) - margin, max([y_hi, *ys.values()]) + margin
+    lines, labels = [], []
+    for name, x in xs.items():
+        lines += [x, y0, z, x, y1, z]
+        labels += [{"name": name, "pos": [x, y0 - 1.0, z]}, {"name": name, "pos": [x, y1 + 1.0, z]}]
+    for name, y in ys.items():
+        lines += [x0, y, z, x1, y, z]
+        labels += [{"name": name, "pos": [x0 - 1.5, y, z]}, {"name": name, "pos": [x1 + 1.5, y, z]}]
+    return {"lines": [float(v) for v in lines], "labels": labels}
+
+
+def export_html(model, out_path, title="", subtitle="", grid=None, axis_lines=None, defaults=None):
     """DxfModel を自己完結 HTML に書き出す。
 
     title    … ブラウザのタブに出る名前
     subtitle … パネル上部に出す説明（元の DXF ファイル名など）
+    axis_lines … 通り芯（axis_lines_payload の spec）。渡すと線と名前を重ねて描く
+    defaults … チェックの初期状態。{"cbNormals": False, "cbCull": True} のように画面の id で渡す
     """
     payload = build_payload(model)
+    if axis_lines:
+        payload["axisLines"] = axis_lines_payload(axis_lines, payload["bbox"])
+    if defaults:
+        payload["defaults"] = dict(defaults)
     if grid is not None:
         from grid_view import tiles
         from matplotlib import colormaps
@@ -630,7 +693,7 @@ def export_html(model, out_path, title="", subtitle="", grid=None):
 
 
 def view(dxf_path, out_path=None, absorption=None, unit=None,
-         orient_normals="cad", open_browser=True):
+         orient_normals="cad", open_browser=True, axis_lines=None, defaults=None):
     """DXF を読み込んで 3D ビューアの HTML を書き出し、ブラウザで開く。"""
     grid = None
     if os.path.isdir(dxf_path) or str(dxf_path).lower().endswith(".json"):
@@ -644,7 +707,7 @@ def view(dxf_path, out_path=None, absorption=None, unit=None,
         out_path = os.path.join(os.path.dirname(os.path.abspath(dxf_path)),
                                 base + "_view.html")
     export_html(model, out_path, title=f"{base} モデルビューア",
-                subtitle=os.path.basename(dxf_path), grid=grid)
+                subtitle=os.path.basename(dxf_path), grid=grid, axis_lines=axis_lines, defaults=defaults)
     print(f"\n[view_model] 書き出しました: {out_path}")
     if open_browser:
         webbrowser.open("file:///" + os.path.abspath(out_path).replace("\\", "/"))
@@ -659,9 +722,20 @@ def main():
     p.add_argument("--unit", help="'mm' / 'm' など。省略すると $INSUNITS から自動判定")
     p.add_argument("--orient-normals", default="cad", choices=["cad", "flip", "shells"])
     p.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
+    p.add_argument("--axis-lines", help='通り芯の JSON（{"x": {"X5": -68.5, ...}, "y": {...}}。単位 m）')
+    p.add_argument("--hide-normals", action="store_true", help="開いたときに法線ベクトルを消しておく")
+    p.add_argument("--cull-back", action="store_true", help="開いたときに裏向きの面を描かない（中が見える）")
     a = p.parse_args()
+    axis_lines = None
+    if a.axis_lines:
+        with open(a.axis_lines, encoding="utf-8") as f:
+            axis_lines = json.load(f)
+    defaults = {}
+    if a.hide_normals: defaults["cbNormals"] = False
+    if a.cull_back: defaults["cbCull"] = True
     view(a.dxf, out_path=a.out, absorption=a.absorption, unit=a.unit,
-         orient_normals=a.orient_normals, open_browser=not a.no_open)
+         orient_normals=a.orient_normals, open_browser=not a.no_open,
+         axis_lines=axis_lines, defaults=defaults or None)
 
 
 if __name__ == "__main__":
