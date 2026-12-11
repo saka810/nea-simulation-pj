@@ -9871,12 +9871,19 @@ def test_shared_ray_method():
         old = pj.Project.load(folder)
         check("旧 project.json は虚像法・従来の指定本数", old.calc_method == "image" and
               old.rays_mode == "manual" and old.rays == 3000)
+        check("旧 project.json も音線法の波形は包絡方式が既定", old.ray_ir_method == "envelope")
         try:
             pj.Project(folder, calc_method="unknown")
         except ValueError as error:
             check("不正な計算方法は理由付きで停止", "計算方法" in str(error))
         else:
             check("不正な計算方法は理由付きで停止", False)
+        try:
+            pj.Project(folder, ray_ir_method="unknown")
+        except ValueError as error:
+            check("不正な波形再構築方式は理由付きで停止", "envelope / comsol" in str(error))
+        else:
+            check("不正な波形再構築方式は理由付きで停止", False)
 
     volume, radius, duration, velocity = 1200, 0.3, 0.5, 343
     expected_image = math.ceil(4 * 3 * (velocity * duration) ** 2 / radius ** 2)
@@ -9960,7 +9967,7 @@ def test_shared_ray_method():
           np.allclose(fluence, expected_fluence, rtol=0.15), str(fluence))
     time = distances / air.sound_velocity
     pressure_squared = ray_source.impedance * intensity
-    waves = rm.reconstruct(time, pressure_squared, reflections, ray_source.filter_bank, 44100, 6174)
+    waves = rm.reconstruct(time, pressure_squared, reflections, ray_source.edges, 44100, 6174)
     echo = rm.calculate(ray_source, receiver, paths, hits, radius, duration, 1, None,
                         None, "least_squares")["echo"]
     check("再構築した帯域別応答の二乗和がエコーグラムの総和と一致",
@@ -9998,6 +10005,15 @@ def test_shared_ray_method():
         check("可聴化一覧が音線法を区別し、CSV と WAV の波形が一致",
               len(catalog.results) == 1 and "音線法" in catalog.results[0]["condition"]
               and fs == browser_fs and np.allclose(wave, browser_wave, rtol=1e-7, atol=1e-10))
+        check("既定の包絡方式では試作段階の知らせを出さない",
+              ray_only["ray_method"]["ir_method"] == "envelope" and "試作段階" not in log.getvalue())
+        p.ray_ir_method = "comsol"
+        old_log = StringIO()
+        with redirect_stdout(old_log):
+            old_run = rp.run(p, verbose=False, make_figures=False)
+        check("COMSOL 方式を設定から選べて試作段階の知らせを出す",
+              old_run["ray_method"]["ir_method"] == "comsol" and "試作段階" in old_log.getvalue())
+        p.ray_ir_method = "envelope"
 
         # DXF の既存の音源・受音点に 1 点ずつ加える。2 音源×2 受音点を通常の入口で回す。
         lines = Path(TEST_DXF).read_bytes().splitlines()
@@ -10114,6 +10130,111 @@ def benchmark_parallel():
     return int(incomplete)
 
 
+def test_ray_ir_envelope():
+    print("\n[85] 音線法の可聴化の帯域・時間窓エネルギー")
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from scipy.signal import butter, sosfiltfilt
+    import absorption as ab
+    import mesh_method as mm
+    import ray_method as rm
+    import source_placement as placement
+    from atmosphere import Atmosphere
+    from source_attributes import SourceAttributes
+
+    fs, duration, radius = 44100, 11, 1.6
+    frequencies = ab.frequency_bands(8, "1/1", 63)
+    alpha = [.074, .082, .092, .105, .123, .15, .18, .22]
+    origin, receiver = np.array([3.5, 6.5, 4.6]), np.array([14., 18., 5.])
+    air = Atmosphere()
+    with redirect_stdout(StringIO()):
+        model = rd.read_model(TEST_DXF, unit=.01, default_absorption=np.array(alpha), band_number=8)
+    directions = sr.soundray_generator(4500)
+    paths, hits = lr.loop(origin, receiver, directions, 600, model.mesh, radius,
+                         receive_hits=True, max_length=air.sound_velocity * duration)
+    emitter = SourceAttributes("src1")
+    source = rm.Source(model.mesh, mm.collision_arrays(model.mesh),
+                       placement.detect(origin, model.mesh), emitter, len(directions),
+                       frequencies, "1/1", air, "random", fs)
+    result = rm.calculate(source, receiver, paths, hits, radius, duration, 5, None,
+                          None, "least_squares", seed=(0, 1, 1))
+    t30 = result["reverberation"]["measures"]["T30"]
+    check("箱モデルの 63 Hz の T30 が 8 kHz の 5 倍以上",
+          t30[0] >= 5 * t30[-1], str(t30))
+    echo = result["echo"].reshape(-1, 20, 8).sum(axis=1)
+    scale = 4 * np.pi / source.impedance * 2 * np.diff(source.edges, axis=1).ravel() / fs
+    expected = echo * scale
+    # WAV と同じ float32 を使う。比較には位相遅れを含まない往復フィルタを使い、
+    # 端点の外側は無音として、ライブラリの端点反射が比較に混ざらないようにする。
+    wave = result["impulse"][1].astype(np.float32).astype(float)
+    padded = np.pad(wave, fs)
+    measured = []
+    for lo, hi in source.edges:
+        sos = butter(8, (lo, hi), fs=fs, btype="bandpass", output="sos")
+        filtered = sosfiltfilt(sos, padded)[fs:-fs]
+        measured.append(np.sum(filtered.reshape(-1, fs // 10) ** 2, axis=1))
+    measured = np.array(measured).T
+    valid = echo >= echo[:1] * 1e-6
+    check("各帯域のエコーグラムが初区間から 60 dB 以上減衰するまで追跡", not valid[-1].any())
+    error = np.full_like(expected, np.nan)
+    error[valid] = 10 * np.log10(measured[valid] / expected[valid])
+    print("  開始時刻 [s] / " + " / ".join(f"{f:g} Hz" for f in frequencies))
+    for i in (0, 1, 4, 6, 8, 9, 14, 19, 24, 29, 39, 49, 59, 70, 80, 90):
+        print(f"  {i / 10:4.1f} / " + " / ".join(
+            f"{value:+.2f}" if np.isfinite(value) else "—" for value in error[i]))
+    peak_error = np.nanmax(np.abs(error), axis=0)
+    for band, deviation in zip(frequencies, peak_error):
+        check(f"{band:g} Hz の 100 ms ごとの絶対エネルギー偏差が ±1.5 dB 以内",
+              deviation <= 1.5, f"最大 {deviation:.3f} dB")
+    high_tail = 10 * np.log10(measured[25:, -1] / expected[0, -1])
+    check("8 kHz の 2.5 s 以降は初区間より 60 dB 以上低い",
+          np.max(high_tail) <= -60, f"最大 {np.max(high_tail):.2f} dB")
+
+    count = fs // 2
+    edges = source.edges[-2:]
+    times = np.arange(100, 900) / 2000
+    energy = np.broadcast_to([1., 2.], (len(times), 2))
+    reflections = np.ones(len(times), dtype=int)
+    sample = rm.reconstruct(times, energy, reflections, edges, fs, count, seed=(0, 1, 1))
+    check("同じ種の雑音から波形を完全に再現",
+          np.array_equal(sample, rm.reconstruct(times, energy, reflections, edges, fs, count,
+                                                seed=(0, 1, 1))))
+    check("音源・受音点を変えるとそれぞれ雑音系列が変わる",
+          all(not np.array_equal(sample, rm.reconstruct(times, energy, reflections, edges, fs, count,
+                                                       seed=seed))
+              for seed in ((0, 2, 1), (0, 1, 2))))
+    check("同じ帯域端と入力でも帯域番号ごとに雑音系列が異なる",
+          not np.array_equal(*rm.reconstruct(times, np.ones_like(energy), reflections,
+                                              edges[[0, 0]], fs, count, seed=(0, 1, 1))))
+    check("圧力二乗を 4 倍にすると波形の振幅が 2 倍になる",
+          np.allclose(2 * sample, rm.reconstruct(times, 4 * energy, reflections, edges, fs, count,
+                                                 seed=(0, 1, 1)), rtol=1e-12, atol=1e-12))
+
+    position = 2250.3
+    args = (edges[-1:], fs, count)
+    direct = rm.reconstruct(np.array([position / fs]), np.ones((1, 1)), np.array([0]), *args)[0]
+    reflected = rm.reconstruct(np.array([position / fs]), np.ones((1, 1)), np.array([1]), *args)[0]
+    reference = rm.reconstruct(np.array([2250 / fs]), np.ones((1, 1)), np.array([0]), *args)[0]
+    peak = np.argmax(direct)
+    neighbouring = direct[peak - 1:peak + 2]
+    estimate = peak + (neighbouring[0] - neighbouring[2]) / (2 * np.diff(neighbouring, n=2)[0])
+    check("直接音のパルスは正極性で端数を含む到来時刻に置く",
+          direct[peak] > 0 and abs(estimate - position) < .05 and not np.array_equal(direct, reference))
+    check("疎な奇数回反射は同じ時刻の直接音と逆極性", np.array_equal(direct, -reflected))
+    overlap = rm.reconstruct(np.full(2, position / fs), np.ones((2, 1)), np.array([1, 2]), *args)
+    check("同時刻の正負の反射は雑音の包絡でエネルギーを保つ",
+          np.isclose(np.sum(overlap ** 2), 2, rtol=1e-12))
+
+    direct_args = (source, receiver, [], lr.ReceiveHits([], [], []), radius, .2, 5,
+                   None, None, "least_squares")
+    undelayed = rm.calculate(*direct_args)
+    emitter.delay_ms = 10
+    delayed = rm.calculate(*direct_args)
+    check("音源の電気遅延は波形の先頭に加わり、伝搬エコーグラムは同じ",
+          np.array_equal(delayed["impulse"][1], np.pad(undelayed["impulse"][1], (fs // 100, 0)))
+          and np.array_equal(delayed["echo"], undelayed["echo"]))
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -10151,7 +10272,7 @@ def main():
                test_ray_echogram, test_sectioned_material_values, test_cli_progress, test_review_regressions,
                test_material_frequencies, test_seat_distribution, test_octave_nominal_bands,
                test_ray_recording_selection, test_parallel_calculation,
-               test_single_point_setting, test_shared_ray_method):
+               test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope):
         fn()
 
     failed = [name for name, ok in _results if not ok]

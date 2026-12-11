@@ -74,7 +74,8 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             progress=None, reflection_model="impedance", previous_raylog=None, emitter=None,
             direct_only=False, timing=None, openings=None, opening_faces=None,
             calc_method="image", traced_hits=None, ray_paths_filename=None,
-            ray_bin_ms=5.0, ray_context=None, statistical_estimate=None):
+            ray_bin_ms=5.0, ray_context=None, statistical_estimate=None,
+            ray_ir_method="envelope", ray_ir_seed=None):
     """
     閉じた室でも、一面だけの壁のような**開いた形状**でも計算できる
     （当たる壁がなくなった音線はそこで打ち切られる）。
@@ -218,8 +219,9 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                （計算しなかったものは None）
     """
     timing = timing or StageTimes()
-    from project import validate_calc_method
+    from project import validate_calc_method, validate_ray_ir_method
     validate_calc_method(calc_method)
+    validate_ray_ir_method(ray_ir_method)
     if not direct_only and nref == 0:
         print("[procedure] 警告: nref=0 は直接音のみで計算します。direct_only を指定してください")
         direct_only = True
@@ -496,11 +498,13 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             ray_context["source"] = ray_method.Source(
                 mesh, faces_for_mark, source_placement, emitter, soundray_number,
                 frequencies, band_width, atmosphere, reflection_model, sampling_frequency,
-                directions=ray_directions() if emitter.pattern is not None else None)
+                directions=ray_directions() if emitter.pattern is not None else None,
+                ray_ir_method=ray_ir_method)
         ray_result = timing.call(
             "音線法後段", ray_method.calculate, ray_context["source"], receiver_point,
             reflection_history, hits, sphere_radius, max_time, ray_bin_ms, source_power_db,
-            rv.measures_with_any(rt_any_start_db, rt_any_end_db), decay_fit or rv.DEFAULT_DECAY_FIT)
+            rv.measures_with_any(rt_any_start_db, rt_any_end_db), decay_fit or rv.DEFAULT_DECAY_FIT,
+            seed=ray_ir_seed)
 
     if calc_method == "ray":
         timing.pairs += 1

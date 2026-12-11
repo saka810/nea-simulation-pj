@@ -294,6 +294,7 @@ def run(project, verbose=True, make_figures=True, progress=None,
 
 def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, resources):
     pj.validate_calc_method(project.calc_method)
+    pj.validate_ray_ir_method(project.ray_ir_method)
     pj.validate_rays_quality(project.rays_quality)
     cores = parallel.logical_cores()
     workers = parallel.resolve(project.cpu_mode, project.cpu_count, cores)
@@ -1539,6 +1540,8 @@ def _run_one(project, receiver, verbose=True, make_figures=True,
         ray_paths_filename=project.existing_result_path("ray_paths")
         if getattr(project, "_keep_ray_hits", False) else None,
         ray_bin_ms=project.ray_echogram_bin_ms,
+        ray_ir_method=project.ray_ir_method,
+        ray_ir_seed=(0, project.source_index or 1, project.receiver_index or 1),
         atmosphere=Atmosphere(temperature=project.temperature,
                               humidity=project.humidity,
                               pressure=project.pressure),

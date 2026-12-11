@@ -3,6 +3,7 @@
 import csv
 
 import numpy as np
+from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
 from scipy.io import wavfile
 from scipy.signal import fftconvolve, firwin
 
@@ -34,7 +35,7 @@ def kernels(frequencies, band_width, fs):
     return result
 
 
-def reconstruct(times, pressure_squared, reflections, filter_bank, fs, samples):
+def reconstruct_comsol(times, pressure_squared, reflections, filter_bank, fs, samples):
     """符号付き二乗和を畳み込みで作り、符号付き平方根で帯域別の応答へ戻す。"""
     sample = np.minimum(times * fs, samples - 1)
     index = sample.astype(np.int64)
@@ -59,11 +60,112 @@ def reconstruct(times, pressure_squared, reflections, filter_bank, fs, samples):
     return result
 
 
+def reconstruct(times, pressure_squared, reflections, edges, fs, samples, *, seed=(0, 0, 0)):
+    """疎な到来はパルス、密な反射は帯域別エネルギーを包絡にした雑音で合成する。"""
+    bands = np.zeros((len(edges), samples))
+    if not len(times):
+        return bands
+
+    # 5 ms 刻みで包絡を取り、20 区間ずつ（100 ms）エネルギーを補正する。
+    # 44.1 kHz では 5 ms が端数になるので、各境界を時刻から求める。
+    starts = np.ceil(np.arange(int((samples - 1) * 200 // fs) + 1) * fs / 200).astype(int)
+    bins = np.minimum((times * 200).astype(int), len(starts) - 1)
+    reflected = reflections > 0
+    # 最初に 10 ms に 10 本以上入った区間から雑音化する。疎な区間では個別の到来を
+    # 残し、密になったあとの偶然の空白では切り戻さない。直接音は常にパルスにする。
+    density = np.bincount(bins[reflected] // 2, minlength=(len(starts) + 1) // 2)
+    dense = np.flatnonzero(density >= 10)
+    late = reflected & (bins >= 2 * dense[0]) if len(dense) else np.zeros_like(reflected)
+    # 同じサンプル間隔以内の疎な到来も、正負のパルスで相殺せずエネルギーで扱う。
+    # 直接音はその時刻に残し、重なった反射音だけを雑音の包絡へ移す。
+    order = np.flatnonzero(~late)
+    if len(order) > 1:
+        order = order[np.argsort(times[order])]
+        close = np.diff(times[order]) < 1 / fs
+        overlapping = order[np.r_[False, close] | np.r_[close, False]]
+        late[overlapping] = reflected[overlapping]
+    early = ~late
+
+    windows = starts[::20]
+    sample_index = np.arange(samples)
+    centres = (windows + np.r_[windows[1:], samples] - 1) / 2
+    # 前後をゼロ詰めし、対称フィルタの裾が応答の反対側に回り込むのを抑える。
+    pad = max(64, int(np.ceil(24 * fs / np.min(edges[:, 1] - edges[:, 0]))))
+    nfft = next_fast_len(samples + 2 * pad, real=True)
+    frequency = rfftfreq(nfft, 1 / fs)
+    early_time = times[early] + pad / fs
+    # impulse_train は sqrt(energy)/距離 のパルスを置くため、距離で割る分を戻す。
+    early_energy = pressure_squared[early].T
+    train_energy = early_energy * early_time ** 2
+    odd = reflections[early] % 2 == 1
+    trains = impulse.impulse_train(train_energy[:, ~odd], early_time[~odd], nfft, 1.0,
+                                   sampling_frequency=fs)
+    if np.any(odd):
+        trains -= impulse.impulse_train(train_energy[:, odd], early_time[odd], nfft, 1.0,
+                                        sampling_frequency=fs)
+    response = slice(pad, pad + samples)
+    for band, (lo, hi) in enumerate(edges):
+        energy = pressure_squared[:, band]
+        total = energy.sum()
+        if total == 0:
+            continue
+        # 帯域の両端 20% を滑らかに下げ、隣の帯域への漏れと時間方向の裾を抑える。
+        transition = np.clip(np.minimum(frequency - lo, hi - frequency) /
+                             (0.2 * (hi - lo)), 0, 1)
+        taper = transition ** 3 * (10 + transition * (-15 + 6 * transition))
+        pulse = irfft(rfft(trains[band], nfft) * taper, nfft)[response]
+        pulse_norm = np.sqrt(np.sum(pulse ** 2))
+        if pulse_norm:
+            pulse *= np.sqrt(early_energy[band].sum()) / pulse_norm
+
+        envelope = np.bincount(bins[late], energy[late], minlength=len(starts))
+        tail = np.zeros(samples)
+        if np.any(envelope):
+            target = np.add.reduceat(envelope, np.arange(0, len(starts), 20))
+            lengths = np.diff(np.r_[starts, samples])
+            power = envelope / lengths
+            rng = np.random.default_rng(np.random.SeedSequence((*seed, band)))
+            noise = rng.standard_normal(samples) * np.repeat(np.sqrt(power), lengths)
+            excitation = np.zeros(nfft)
+            # 時間窓ごとの利得は雑音の入力側で補正し、出力には必ず帯域フィルタを通す。
+            # 利得は窓の中央間で補間するので、窓の境界に段差を作らない。
+            for iteration in range(12):
+                excitation[response] = noise
+                tail = irfft(rfft(excitation) * taper, nfft)[response]
+                if iteration == 11:
+                    break
+                measured = np.add.reduceat(tail ** 2, windows)
+                log_gain = np.zeros_like(target)
+                active = (target > target.max() * 1e-8) & (measured > 0)
+                # 到来が窓端に集中して補正しきれない場合も、利得を急変させない。
+                log_gain[active] = np.clip(
+                    0.5 * (np.log(target[active]) - np.log(measured[active])),
+                    -np.log(2), np.log(2))
+                if np.max(np.abs(log_gain)) < 0.02:
+                    break
+                noise *= np.exp(np.interp(sample_index, centres, log_gain))
+            tail_norm = np.sqrt(np.sum(tail ** 2))
+            if tail_norm:
+                tail *= np.sqrt(envelope.sum()) / tail_norm
+        wave = pulse + tail
+        norm = np.sqrt(np.sum(wave ** 2))
+        if norm:
+            bands[band] = wave * (np.sqrt(total) / norm)
+        else:
+            print(f"[音線法] 帯域 {band + 1} の到来が相殺され、波形を再構築できません")
+    return bands
+
+
 class Source:
     """受音点によらない放射・反射係数・フィルタを共有する。"""
 
     def __init__(self, mesh, faces, placement, emitter, ray_count, frequencies,
-                 band_width, atmosphere, reflection_model, fs, *, directions=None):
+                 band_width, atmosphere, reflection_model, fs, *, directions=None,
+                 ray_ir_method="envelope"):
+        from project import validate_ray_ir_method
+
+        validate_ray_ir_method(ray_ir_method)
+        self.ir_method = ray_ir_method
         self.faces = faces
         self.placement = placement
         self.emitter = emitter
@@ -79,7 +181,11 @@ class Source:
             print("[音線法] 反射履歴に入射角が無いため、計算用の垂直入射吸音率を乱入射へ変換して使います")
             alpha = ab.normal_to_random(alpha)
         self.reflection = 1 - alpha
-        self.filter_bank = kernels(frequencies, band_width, fs)
+        lower, upper = ab.band_edges(frequencies, band_width)
+        if np.any(upper >= fs / 2):
+            raise ValueError("音線法の帯域上端がナイキスト周波数以上です。帯域またはサンプリング周波数を見直してください")
+        self.edges = np.column_stack((lower, upper))
+        self.filter_bank = kernels(frequencies, band_width, fs) if ray_ir_method == "comsol" else None
         self.fs = fs
 
     def received(self, receiver, histories, hits, radius, max_time):
@@ -123,7 +229,7 @@ class Source:
 
 
 def calculate(source, receiver, histories, hits, radius, max_time, bin_ms,
-              source_power_db, measures, fit):
+              source_power_db, measures, fit, *, seed=None):
     """エコーグラム、指標、帯域再構築と合成波形を作る。"""
     if not np.isfinite(bin_ms) or bin_ms <= 0:
         raise ValueError("音線法のエコーグラムの時間刻みは正の値にしてください")
@@ -155,16 +261,24 @@ def calculate(source, receiver, histories, hits, radius, max_time, bin_ms,
     if not len(times):
         print("[音線法] 応答の長さ以内に届く音がありません")
     fs = source.fs
-    bands = reconstruct(times, pressure_squared, reflections, source.filter_bank, fs,
-                        max(2, int(round(max_time * fs))))
+    samples = max(2, int(round(max_time * fs)))
+    if source.ir_method == "comsol":
+        bands = reconstruct_comsol(times, pressure_squared, reflections, source.filter_bank, fs, samples)
+    else:
+        if seed is None:
+            # プロジェクト番号のない直接呼び出しでも、音源・受音点の位置で系列を分ける。
+            points = np.asarray([source.placement.point, receiver], dtype="<f8")
+            seed = tuple(points.view("<u4").ravel().tolist())
+        bands = reconstruct(times, pressure_squared, reflections, source.edges, fs, samples, seed=seed)
     # 虚像法は距離 1 m の無指向パルスを通過帯域で振幅 1 とする。
     # 圧力二乗からこの単位へ戻し、単位利得の通過帯域が持つ二乗和 2Δf/fs を掛ける。
-    widths = np.array([width for width, _ in source.filter_bank])
+    widths = source.edges[:, 1] - source.edges[:, 0]
     wave = np.sqrt(4 * np.pi / source.impedance * 2 * widths / fs) @ bands
     if source.emitter.delay_ms:
         wave = impulse.delay_waveform(wave, source.emitter.delay_ms * fs / 1000)
     return {"echo": echo, "counts": counts, "reverberation": rt, "clarity": clarity, "level": level,
-            "impulse": (np.arange(len(wave)) / fs, wave), "bin_ms": bin_ms, "fs": fs}
+            "impulse": (np.arange(len(wave)) / fs, wave), "bin_ms": bin_ms, "fs": fs,
+            "ir_method": source.ir_method}
 
 
 def write(project, result, frequencies):
@@ -186,11 +300,9 @@ def write(project, result, frequencies):
     rv.write_clarity_measures(path("clarity"), result["clarity"])
     sl.write_levels(path("spl"), result["level"])
     time, wave = result["impulse"]
-    # ★再構築した波形は試作段階（2026-12-11 の実測）。大規模アリーナで帯域ごとに切ると、
-    #   後半がエコーグラムと合わなかった（250 Hz〜4 kHz は 1.5 s 以降で過大、63・125 Hz は過小）。
-    #   指標はエコーグラムから求めるので影響しない。直すまでは毎回知らせる（TODO.md）。
-    print("[音線法] ★可聴化用の波形（ir_音線法）は試作段階です。応答の後半がエコーグラムと合わない"
-          "ことがあるので、響きの長さの判断には使わないでください（指標には影響しません）")
+    if result["ir_method"] == "comsol":
+        print("[音線法] ★可聴化用の波形（ir_音線法）は試作段階です。応答の後半がエコーグラムと合わない"
+              "ことがあるので、響きの長さの判断には使わないでください（指標には影響しません）")
     impulse.write_impulse_response(path("ir"), time, wave)
     # 浮動小数点 WAV に書き、条件ごとのピーク調整やクリップを避ける。
     wavfile.write(path("wav"), int(result["fs"]), wave.astype(np.float32))

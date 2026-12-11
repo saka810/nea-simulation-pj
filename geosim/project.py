@@ -154,6 +154,11 @@ RAYS_QUALITIES = {"standard": "標準", "fast": "速い", "strict": "厳密"}
 def validate_calc_method(method):
     if method not in tuple(CALC_METHODS):
         raise ValueError(f"計算方法 calc_method={method!r} は使えません。image / ray / both を指定してください")
+
+
+def validate_ray_ir_method(method):
+    if method not in ("envelope", "comsol"):
+        raise ValueError(f"音線法の波形再構築 ray_ir_method={method!r} は使えません。envelope / comsol を指定してください")
     return method
 
 
@@ -228,6 +233,7 @@ DEFAULTS = {
     "rays_mode": "auto",
     "rays_quality": "standard",
     "calc_method": "image",
+    "ray_ir_method": "envelope",
     "rays_hits": 3.0,              # 旧設定の読込みと手動指定時の従来の推奨表示用
     "nref": 120,
     "cpu_mode": "half",
@@ -357,6 +363,7 @@ class Project:
         for key, default in DEFAULTS.items():
             setattr(self, key, values.get(key, default))
         validate_calc_method(self.calc_method)
+        validate_ray_ir_method(self.ray_ir_method)
         validate_rays_quality(self.rays_quality)
         # ★`name` は**空のままにしておく**（既定はフォルダ名ではない）。
         #   空なら DXF のファイル名を対象室の名前として使う（2026-08-21 ユーザー要望。
