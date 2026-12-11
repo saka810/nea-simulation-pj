@@ -5,7 +5,7 @@ import csv
 import numpy as np
 from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
 from scipy.io import wavfile
-from scipy.signal import fftconvolve, firwin
+from scipy.signal import butter, fftconvolve, firwin, sosfiltfilt
 
 import absorption as ab
 import impulse
@@ -17,6 +17,7 @@ from table import band_column
 # 低域でも帯域幅を分解するために、帯域幅の 6 周期ぶんを FIR に使う。
 KAISER_BETA = 8.6
 KERNEL_PERIODS = 6
+PULSE_SEPARATION_PERIODS = 1
 HIT_CHUNK = 4096
 
 
@@ -65,6 +66,7 @@ def reconstruct(times, pressure_squared, reflections, edges, fs, samples, *, see
     bands = np.zeros((len(edges), samples))
     if not len(times):
         return bands
+    times = np.asarray(times, dtype=float)
 
     # 5 ms 刻みで包絡を取り、20 区間ずつ（100 ms）エネルギーを補正する。
     # 44.1 kHz では 5 ms が端数になるので、各境界を時刻から求める。
@@ -75,85 +77,162 @@ def reconstruct(times, pressure_squared, reflections, edges, fs, samples, *, see
     # 残し、密になったあとの偶然の空白では切り戻さない。直接音は常にパルスにする。
     density = np.bincount(bins[reflected] // 2, minlength=(len(starts) + 1) // 2)
     dense = np.flatnonzero(density >= 10)
-    late = reflected & (bins >= 2 * dense[0]) if len(dense) else np.zeros_like(reflected)
-    # 同じサンプル間隔以内の疎な到来も、正負のパルスで相殺せずエネルギーで扱う。
-    # 直接音はその時刻に残し、重なった反射音だけを雑音の包絡へ移す。
-    order = np.flatnonzero(~late)
-    if len(order) > 1:
-        order = order[np.argsort(times[order])]
-        close = np.diff(times[order]) < 1 / fs
-        overlapping = order[np.r_[False, close] | np.r_[close, False]]
-        late[overlapping] = reflected[overlapping]
-    early = ~late
+    dense_tail = reflected & (bins >= 2 * dense[0]) if len(dense) else np.zeros_like(reflected)
+    order = np.flatnonzero(~dense_tail)
+    order = order[np.argsort(times[order], kind="stable")]
+    lengths = np.diff(np.r_[starts, samples])
 
-    windows = starts[::20]
-    sample_index = np.arange(samples)
-    centres = (windows + np.r_[windows[1:], samples] - 1) / 2
-    # 前後をゼロ詰めし、対称フィルタの裾が応答の反対側に回り込むのを抑える。
-    pad = max(64, int(np.ceil(24 * fs / np.min(edges[:, 1] - edges[:, 0]))))
+    # 対称フィルタの裾が応答の反対側に回り込まないよう前後に余白を取る。
+    min_width = np.min(edges[:, 1] - edges[:, 0])
+    pad = max(64, int(np.ceil(24 * fs / min_width)))
     nfft = next_fast_len(samples + 2 * pad, real=True)
     frequency = rfftfreq(nfft, 1 / fs)
-    early_time = times[early] + pad / fs
-    # impulse_train は sqrt(energy)/距離 のパルスを置くため、距離で割る分を戻す。
-    early_energy = pressure_squared[early].T
-    train_energy = early_energy * early_time ** 2
-    odd = reflections[early] % 2 == 1
-    trains = impulse.impulse_train(train_energy[:, ~odd], early_time[~odd], nfft, 1.0,
-                                   sampling_frequency=fs)
-    if np.any(odd):
-        trains -= impulse.impulse_train(train_energy[:, odd], early_time[odd], nfft, 1.0,
-                                        sampling_frequency=fs)
     response = slice(pad, pad + samples)
     for band, (lo, hi) in enumerate(edges):
         energy = pressure_squared[:, band]
         total = energy.sum()
         if total == 0:
             continue
+        # 下端周波数の 1 周期より近い到来は、その帯域での干渉を抑えるため反射だけを雑音化する。
+        active_order = order[energy[order] > 0]
+        late = dense_tail.copy()
+        separation = max(1 / fs, PULSE_SEPARATION_PERIODS / lo)
+        if len(active_order) > 1:
+            close = np.diff(times[active_order]) < separation
+            overlapping = active_order[np.r_[False, close] | np.r_[close, False]]
+            late[overlapping] = reflected[overlapping]
+        sparse_reflections = active_order[reflected[active_order]]
+        if len(sparse_reflections):
+            first_dense_time = np.min(times, where=dense_tail & (energy > 0), initial=np.inf)
+            late[sparse_reflections] |= first_dense_time - times[sparse_reflections] < separation
+        early = active_order[~late[active_order]]
+        early_time = times[early] + pad / fs
+        # impulse_train は sqrt(energy)/距離 のパルスを置くため、距離で割る分を戻す。
+        train_energy = energy[early] * early_time ** 2
+        odd = reflections[early] % 2 == 1
+        train = impulse.impulse_train(train_energy[None, ~odd], early_time[~odd], nfft, 1.0,
+                                      sampling_frequency=fs)[0]
+        if np.any(odd):
+            train -= impulse.impulse_train(train_energy[None, odd], early_time[odd], nfft, 1.0,
+                                           sampling_frequency=fs)[0]
         # 帯域の両端 20% を滑らかに下げ、隣の帯域への漏れと時間方向の裾を抑える。
         transition = np.clip(np.minimum(frequency - lo, hi - frequency) /
                              (0.2 * (hi - lo)), 0, 1)
         taper = transition ** 3 * (10 + transition * (-15 + 6 * transition))
-        pulse = irfft(rfft(trains[band], nfft) * taper, nfft)[response]
+        pulse = irfft(rfft(train) * taper, nfft)[response]
         pulse_norm = np.sqrt(np.sum(pulse ** 2))
         if pulse_norm:
-            pulse *= np.sqrt(early_energy[band].sum()) / pulse_norm
+            pulse *= np.sqrt(energy[early].sum()) / pulse_norm
 
         envelope = np.bincount(bins[late], energy[late], minlength=len(starts))
-        tail = np.zeros(samples)
+        wave = pulse
         if np.any(envelope):
-            target = np.add.reduceat(envelope, np.arange(0, len(starts), 20))
-            lengths = np.diff(np.r_[starts, samples])
-            power = envelope / lengths
+            target = np.bincount(bins, energy, minlength=len(starts))
             rng = np.random.default_rng(np.random.SeedSequence((*seed, band)))
-            noise = rng.standard_normal(samples) * np.repeat(np.sqrt(power), lengths)
-            excitation = np.zeros(nfft)
-            # 時間窓ごとの利得は雑音の入力側で補正し、出力には必ず帯域フィルタを通す。
-            # 利得は窓の中央間で補間するので、窓の境界に段差を作らない。
-            for iteration in range(12):
-                excitation[response] = noise
-                tail = irfft(rfft(excitation) * taper, nfft)[response]
-                if iteration == 11:
-                    break
-                measured = np.add.reduceat(tail ** 2, windows)
-                log_gain = np.zeros_like(target)
-                active = (target > target.max() * 1e-8) & (measured > 0)
-                # 到来が窓端に集中して補正しきれない場合も、利得を急変させない。
-                log_gain[active] = np.clip(
-                    0.5 * (np.log(target[active]) - np.log(measured[active])),
-                    -np.log(2), np.log(2))
-                if np.max(np.abs(log_gain)) < 0.02:
-                    break
-                noise *= np.exp(np.interp(sample_index, centres, log_gain))
-            tail_norm = np.sqrt(np.sum(tail ** 2))
-            if tail_norm:
-                tail *= np.sqrt(envelope.sum()) / tail_norm
-        wave = pulse + tail
+            direct_bin = bins[early[0]] if len(early) == 1 and not reflected[early[0]] else None
+            wave = _match_envelope(pulse, envelope, target, starts, lengths, rng, taper,
+                                   pad, nfft, fs, lo, hi, direct_bin)
         norm = np.sqrt(np.sum(wave ** 2))
         if norm:
             bands[band] = wave * (np.sqrt(total) / norm)
         else:
             print(f"[音線法] 帯域 {band + 1} の到来が相殺され、波形を再構築できません")
     return bands
+
+
+def _match_envelope(pulse, envelope, target, starts, lengths, rng, taper, pad, nfft, fs, lo, hi,
+                    direct_bin):
+    """雑音を帯域に制限し、パルスを足した二乗和をエコーグラムに近づける。"""
+    samples = len(pulse)
+    width = hi - lo
+    noise = rng.standard_normal(samples) * np.repeat(np.sqrt(envelope / lengths), lengths)
+    breaks = np.arange(0, len(starts), 20)
+    # 末尾まで反射が続く場合は、最後の 100 ms の前半と後半を別々に補正する。
+    sustained = (len(starts) >= 20 and np.count_nonzero(envelope[-10:]) >= 5
+                 and np.any(envelope[-2:]))
+    if sustained:
+        breaks = np.unique(np.r_[breaks[breaks < len(starts) - 20],
+                                 len(starts) - 20, len(starts) - 10])
+    windows = starts[breaks]
+    ends = np.r_[windows[1:], samples]
+    centres = (windows + ends - 1) / 2
+    # 応答開始直後にも成分がある場合は、無音との境界を含む先頭窓も測り直す。
+    # 過去側へ雑音を外挿せず、先頭窓に属する反射の雑音だけを補正する。
+    boundary_windows = []
+    if np.any(target[starts < fs / width]) and np.any(envelope[starts < ends[0]]):
+        boundary_windows.append((0, 1))
+    if sustained:
+        boundary_windows.append((len(windows) - 2, len(windows)))
+    target = np.add.reduceat(target, breaks)
+    pulse_energy = np.add.reduceat(pulse ** 2, windows)
+    # 雑音の入力がない窓の測定値には、隣の窓からフィルタの裾が入る。
+    # その値で利得を求めると、補間を介して隣の窓の励振まで変えてしまう。
+    has_noise = np.add.reduceat(envelope, breaks) > 0
+    active = has_noise & (target > target.max() * 1e-8)
+    direct_window = None
+    direct_energy = 0.0
+    if direct_bin is not None:
+        index = np.searchsorted(breaks, direct_bin, side="right") - 1
+        if index + 1 < len(active) and not has_noise[index] and active[index + 1]:
+            direct_window = index
+            direct_energy = pulse_energy[index]
+
+    filtered_pulses = []
+    if boundary_windows:
+        # 切断で帯域外へ漏れる分は、前後を無音とした保存波形を帯域で測り直す。
+        # 補正用の測定だけに往復フィルタを使い、保存する波形には掛けない。
+        analysis_pad = int(np.ceil(24 * fs / width))
+        sos = butter(8, (lo, hi), fs=fs, btype="bandpass", output="sos")
+
+        def filter_boundary(wave, start, end):
+            left = max(0, start - analysis_pad)
+            right = min(samples, end + analysis_pad)
+            leading = analysis_pad if left == 0 else 0
+            trailing = analysis_pad if right == samples else 0
+            padded = np.pad(wave[left:right], (leading, trailing))
+            offset = start - left + leading
+            return sosfiltfilt(sos, padded, padtype=None)[offset:offset + end - start]
+
+        for first, stop in boundary_windows:
+            component = filter_boundary(pulse, windows[first], ends[stop - 1])
+            local_starts = windows[first:stop] - windows[first]
+            pulse_energy[first:stop] = np.add.reduceat(component ** 2, local_starts)
+            filtered_pulses.append(component)
+    pulse_gain = 1.0
+    sample_index = np.arange(samples)
+    response = slice(pad, pad + samples)
+    excitation = np.zeros(nfft)
+    for iteration in range(12):
+        excitation[response] = noise
+        tail = irfft(rfft(excitation) * taper, nfft)[response]
+        measured = np.add.reduceat(tail ** 2, windows)
+        cross = np.add.reduceat(pulse * tail, windows)
+        if direct_window is not None and direct_energy > 0:
+            # 単独の直接音が窓境界に近いと、パルスのエネルギーが次の窓にも入る。
+            # ここでは直接音の振幅だけを調整し、次の窓ではパルスの裾も含めて雑音を補正する。
+            pulse_cross = cross[direct_window] / direct_energy
+            pulse_target = max(0, target[direct_window] - measured[direct_window]) / direct_energy
+            pulse_gain = np.clip(np.sqrt(pulse_cross ** 2 + pulse_target) - pulse_cross, .5, 2)
+        if iteration == 11:
+            break
+        for (first, stop), component in zip(boundary_windows, filtered_pulses):
+            filtered_tail = filter_boundary(tail, windows[first], ends[stop - 1])
+            local_starts = windows[first:stop] - windows[first]
+            measured[first:stop] = np.add.reduceat(filtered_tail ** 2, local_starts)
+            cross[first:stop] = np.add.reduceat(component * filtered_tail, local_starts)
+        # ||pulse + g*tail||² = target の非負の解を使い、干渉の交差項も含めて補正する。
+        remaining = np.maximum(target - pulse_gain ** 2 * pulse_energy, 0)
+        adjust = active & (measured > 0)
+        gain = np.ones_like(target)
+        normalized_cross = pulse_gain * cross[adjust] / measured[adjust]
+        gain[adjust] = (np.sqrt(normalized_cross ** 2 + remaining[adjust] / measured[adjust])
+                        - normalized_cross)
+        log_gain = np.log(np.clip(gain, .5, 2))
+        if np.max(np.abs(log_gain)) < .005:
+            break
+        # 利得は窓の中央間で補間し、雑音に掛けてから毎回帯域フィルタを通す。
+        noise *= np.exp(np.interp(sample_index, centres, log_gain))
+    return pulse_gain * pulse + tail
 
 
 class Source:

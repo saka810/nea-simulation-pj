@@ -10184,8 +10184,9 @@ def test_ray_ir_envelope():
             f"{value:+.2f}" if np.isfinite(value) else "—" for value in error[i]))
     peak_error = np.nanmax(np.abs(error), axis=0)
     for band, deviation in zip(frequencies, peak_error):
-        check(f"{band:g} Hz の 100 ms ごとの絶対エネルギー偏差が ±1.5 dB 以内",
-              deviation <= 1.5, f"最大 {deviation:.3f} dB")
+        limit = 1.5 if band < 250 else .85
+        check(f"{band:g} Hz の 100 ms ごとの絶対エネルギー偏差が ±{limit:g} dB 以内",
+              deviation <= limit, f"最大 {deviation:.3f} dB")
     high_tail = 10 * np.log10(measured[25:, -1] / expected[0, -1])
     check("8 kHz の 2.5 s 以降は初区間より 60 dB 以上低い",
           np.max(high_tail) <= -60, f"最大 {np.max(high_tail):.2f} dB")
@@ -10235,6 +10236,114 @@ def test_ray_ir_envelope():
           and np.array_equal(delayed["echo"], undelayed["echo"]))
 
 
+def test_ray_ir_low_frequency():
+    print("\n[86] 音線法の長い低域残響と間隔の短い初期到来")
+    from scipy.signal import butter, sosfiltfilt
+    import absorption as ab
+    import ray_method as rm
+
+    fs = 44100
+
+    def band_wave(wave, edges):
+        # 保存された float32 の波形を使い、応答の外側は無音として往復フィルタを通す。
+        sos = butter(8, edges, fs=fs, btype="bandpass", output="sos")
+        return sosfiltfilt(sos, np.pad(wave.astype(np.float32), fs))[fs:-fs]
+
+    times = (np.arange(6000) + .5) / 2000
+    energy = 10 ** (-times[:, None])  # 3 s の末尾で −30 dB の密な反射
+    reflections = np.ones(len(times), dtype=int)
+    edges = np.column_stack(ab.band_edges([63], "1/1"))
+    errors = []
+    for seed in range(8):
+        wave = rm.reconstruct(times, energy, reflections, edges, fs, 3 * fs, seed=(0, 1, seed))[0]
+        filtered = band_wave(wave, edges[0])
+        errors.append([10 * np.log10(np.sum(filtered[-round(fs * duration):] ** 2) /
+                                     np.sum(energy[times >= 3 - duration]))
+                       for duration in (.05, .10)])
+    for millis, deviation in zip((50, 100), np.max(np.abs(errors), axis=0)):
+        check(f"63 Hz が末尾で −30 dB のとき最後の {millis} ms のエネルギー偏差が ±1.5 dB 以内",
+              deviation <= 1.5, f"8 系列の最大 {deviation:.3f} dB")
+
+    # 壁 x=0 の手前 0.343 m に受音点を置く。法線上の音源からの直接音と
+    # 壁の向こうの鏡像音源からの 1 次反射は、35 ms と 37 ms に到着する。
+    speed = 343.
+    receiver_x, source_x = .343, 12.348
+    early_times = np.array([source_x - receiver_x, source_x + receiver_x]) / speed
+    times = np.r_[early_times, .144, .238, (np.arange(510, 1000) + .5) / 2000]
+    reflection_energy = .9 * (early_times[0] / early_times[1]) ** 2
+    hit_energy = np.r_[1., reflection_energy, .25, .7, .02 * 10 ** (-2 * times[4:])]
+    frequencies = [63, 125, 4000]
+    edges = np.column_stack(ab.band_edges(frequencies, "1/1"))
+    energy = np.broadcast_to(hit_energy[:, None], (len(times), len(edges)))
+    reflections = np.r_[0, 1, 2, 2, np.full(len(times) - 4, 3)]
+    scale = np.sqrt(4 * np.pi / (1.2 * speed) * 2 * (edges[:, 1] - edges[:, 0]) / fs)
+    echo = np.bincount((times * 10).astype(int), weights=hit_energy, minlength=5)
+    cumulative_errors, window_errors, peaks = [], [], []
+    for seed in (1, 2, 3):
+        bands = rm.reconstruct(times, energy, reflections, edges, fs, fs // 2, seed=(0, 1, seed))
+        wave = scale @ bands
+        measured = [np.sum(band_wave(wave, edge).reshape(5, fs // 10) ** 2, axis=1) / gain ** 2
+                    for edge, gain in zip(edges[:2], scale[:2])]
+        measured = np.asarray(measured)
+        cumulative_errors.append(10 * np.log10(measured[:, :2].sum(axis=1) / echo[:2].sum()))
+        window_errors.append(10 * np.log10(measured / echo))
+        # 符号付きのピークを到来の前後に探す。別々の時刻で正・負のピークが立つ。
+        for arrival, sign in zip(early_times, (1, -1)):
+            position = arrival * fs
+            left, right = np.rint(position + np.array([-.0005, .0005]) * fs).astype(int)
+            segment = sign * bands[-1, left:right]
+            peak = np.argmax(segment)
+            peaks.append((segment[peak], abs(left + peak - position)))
+    for band, cumulative, window in zip(frequencies[:2], np.max(np.abs(cumulative_errors), axis=0),
+                                        np.max(np.abs(window_errors), axis=(0, 2))):
+        check(f"{band} Hz の先頭 0.2 s の累積エネルギー偏差が ±1 dB 以内",
+              cumulative <= 1, f"3 系列の最大 {cumulative:.3f} dB")
+        check(f"{band} Hz の 100 ms 窓ごとのエネルギー偏差が ±1.5 dB 以内",
+              window <= 1.5, f"3 系列の最大 {window:.3f} dB")
+    for label, offset in (("直接音", 0), ("1 次反射", 1)):
+        amplitude, deviation = np.asarray(peaks[offset::2]).T
+        check(f"4 kHz の{label}は所定の極性で到来時刻の 1 サンプル以内に立つ",
+              np.min(amplitude) > 0 and np.max(deviation) <= 1,
+              f"3 系列の最大時刻差 {np.max(deviation):.3f} サンプル")
+
+
+def test_ray_ir_dense_after_direct():
+    print("\n[87] 直接音の次の窓から密な反射が始まる音線法の可聴化")
+    import absorption as ab
+    import ray_method as rm
+
+    fs, window_count = 44100, 9
+    window_samples = fs // 10
+    frequencies = ab.frequency_bands(8, "1/1", 63)
+    edges = np.column_stack(ab.band_edges(frequencies, "1/1"))
+    # 105 ms から応答末尾まで毎秒 3 万本。帯域ごとにエネルギーの減衰を変える。
+    hit_rate = 30000
+    late_times = .105 + (np.arange(23700) + .5) / hit_rate
+    late_energy = np.exp(-(late_times - .105)[:, None] * np.linspace(2, 12, len(edges)))
+    energy = np.vstack((np.full(len(edges), .06), late_energy / hit_rate))
+    reflections = np.r_[0, np.ones(len(late_times), dtype=int)]
+
+    worst = np.zeros(len(edges))
+    # 直接音を窓の中央寄りと境界近くに置き、反射の雑音系列も変える。
+    for direct_time in (.080, .0975):
+        times = np.r_[direct_time, late_times]
+        window = (times * 10).astype(int)
+        expected = np.array([np.bincount(window, band_energy, minlength=window_count)
+                             for band_energy in energy.T])
+        for seed in (1, 2, 3):
+            bands = rm.reconstruct(times, energy, reflections, edges, fs,
+                                   window_samples * window_count, seed=(0, 1, seed))
+            measured = np.sum(bands.reshape(len(edges), window_count, window_samples) ** 2, axis=2)
+            # 最初と最後の窓を含め、帯域別の波形をそのまま比較する。
+            error = np.abs(10 * np.log10(measured / expected))
+            worst = np.maximum(worst, error.max(axis=1))
+
+    for frequency, deviation in zip(frequencies, worst):
+        limit = 2 if frequency < 250 else 1
+        check(f"{frequency:g} Hz の全 100 ms 窓のエネルギー偏差が ±{limit} dB 以内",
+              deviation <= limit, f"6 条件の最大 {deviation:.3f} dB")
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -10272,7 +10381,8 @@ def main():
                test_ray_echogram, test_sectioned_material_values, test_cli_progress, test_review_regressions,
                test_material_frequencies, test_seat_distribution, test_octave_nominal_bands,
                test_ray_recording_selection, test_parallel_calculation,
-               test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope):
+               test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope,
+               test_ray_ir_low_frequency, test_ray_ir_dense_after_direct):
         fn()
 
     failed = [name for name, ok in _results if not ok]
