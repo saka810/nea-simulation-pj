@@ -160,7 +160,12 @@ def _efficiency(previous, workers, receivers):
     # 数百万本の条件で 6 コア 33%・12 コア 13%（親プロセスの 1 コア処理が残るため）。
     # ★条件で大きく変わるので暫定の中間値。同じ PC・コア数の前回実測があれば
     #   そちらを使う（上の分岐）。
-    return 0.4, "、並列効率は暫定 40%"
+    # ★2026-12-11 追記：大規模アリーナのモデル（849 パッチ）の追跡は 6 コア 5.5 倍・
+    #   12 コア 5.8 倍・24 コア 4.4 倍。ネアシムと無関係な単純計算でもこの PC は
+    #   12 個同時で 6〜7.5 倍までしか伸びない（性能コア 8 ＋効率コア 8）。
+    #   そこで「コア数 × 0.9、ただし 5.5 倍まで」とする。PC が違えば上限も違うので暫定
+    speedup = min(0.9 * workers, 5.5)
+    return speedup / workers, f"、並列の伸びは暫定 {speedup:.1f} 倍"
 
 
 def estimate(project, sources, pairs, info_file, *, sample=None, workers=1, receivers=0):

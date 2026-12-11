@@ -185,8 +185,17 @@ def _trace_job(faces, _absorption, group, origins, receivers, directions, ray_id
     results = [[[] for _ in receivers] for _ in range(n_sources)]
     stats = {}
     recorder = None if selected is None else _RecorderEvents(selected)
-    _trace_chunk(origins, receivers, directions, ray_ids, sources, nref, None, faces,
-                 radius, results, recorder, max_length=max_length, stats=stats)
+    # ★ワーカーの中でさらに小さく刻む（`parallel.ray_piece`）。交差判定の一時配列を
+    #   キャッシュに収めるため。親から細かく配ると受け渡しの回数が増えて親が詰まるので、
+    #   刻むのはここで行う。並びは親が元の塊ごとに反射回数順へ戻す（`_trace_parallel`）
+    piece = parallel.ray_piece(faces)
+    for start in range(0, len(directions), piece):
+        part = slice(start, start + piece)
+        if recorder is not None:
+            recorder.selected = selected[part]
+        _trace_chunk(origins[part], receivers, directions[part], ray_ids[part], sources[part],
+                     nref, None, faces, radius, results, recorder,
+                     max_length=max_length, stats=stats)
     return group, results, stats, () if recorder is None else recorder.events
 
 
@@ -200,9 +209,7 @@ def _trace_parallel(pool, origins, receivers, directions, ray_ids, sources, nref
              for group, start, stop in parallel.chunks(total, step, pool.workers))
     for _, parts in groupby(pool.map(_trace_job, tasks, total, progress), key=lambda part: part[0]):
         combined = [[[] for _ in receivers] for _ in results]
-        count = 0
         for _, histories, counts, events in parts:
-            count += 1
             for dest, rows in zip(combined, histories):
                 for paths, additions in zip(dest, rows):
                     paths.extend(additions)
@@ -216,8 +223,8 @@ def _trace_parallel(pool, origins, receivers, directions, ray_ids, sources, nref
         for dest, rows in zip(results, combined):
             for paths, additions in zip(dest, rows):
                 # 元の塊の中では反射回数順。同じ回数の中では元の音線番号順。
-                if count > 1:
-                    additions.sort(key=len)
+                # （安定な並べ替えなので、刻んだ順＝音線番号順は保たれる）
+                additions.sort(key=len)
                 paths.extend(additions)
 
 
@@ -249,7 +256,7 @@ def sample_reflections(soundsource_point, soundray_list, mesh, max_length,
                                 max_length, sphere_radius, cap))
                  for _, start, stop in parallel.chunks(rays, step, pool.workers if pool else 1))
         if pool is not None:
-            yield from pool.map(_sample_chunk, tasks, rays, progress)
+            yield from pool.map(_sample_job, tasks, rays, progress)
         else:
             done = 0
             for size, args in tasks:
@@ -268,6 +275,21 @@ def sample_reflections(soundsource_point, soundray_list, mesh, max_length,
             capped += limited
     return {"max": kmax, "mean": total / rays if rays else 0.0,
             "escaped": escaped, "capped": capped, "rays": rays}
+
+
+def _sample_job(faces, _absorption, ray_origins, directions, max_length, sphere_radius, cap):
+    """ワーカー側の試し追跡。`_trace_job` と同じ理由で、中で小さく刻んで足し合わせる。"""
+    piece = parallel.ray_piece(faces)
+    kmax = total = escaped = capped = 0
+    for start in range(0, len(directions), piece):
+        part = slice(start, start + piece)
+        peak, reflections, lost, limited = _sample_chunk(
+            faces, None, ray_origins[part], directions[part], max_length, sphere_radius, cap)
+        kmax = max(kmax, peak)
+        total += reflections
+        escaped += lost
+        capped += limited
+    return kmax, total, escaped, capped
 
 
 def _sample_chunk(faces, _absorption, ray_origins, directions, max_length, sphere_radius, cap):
