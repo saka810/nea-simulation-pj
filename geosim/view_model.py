@@ -49,8 +49,10 @@ def _summary_text(model, patch_of_face):
     return "\n".join(lines)
 
 
-def build_payload(model, normal_ratio=0.06):
-    """DxfModel から HTML に埋め込む JSON 用の dict を作る。"""
+def build_payload(model, normal_ratio=0.06, layer_colors=None):
+    """DxfModel から HTML に埋め込む JSON 用の dict を作る。
+
+    layer_colors … {レイヤ名: "#RRGGBB"}。渡したレイヤはその色、無いレイヤは従来どおり順に配る"""
     mesh = model.mesh
     if not mesh:
         raise ValueError("表示できる三角形がありません")
@@ -58,6 +60,9 @@ def build_payload(model, normal_ratio=0.06):
     layers = sorted({t.material for t in mesh})
     layer_color = {name: LAYER_PALETTE[i % len(LAYER_PALETTE)]
                    for i, name in enumerate(layers)}
+    for name, color in (layer_colors or {}).items():
+        if name in layer_color:
+            layer_color[name] = "#" + str(color).lstrip("#")
 
     lo = model.extents[0]
     hi = model.extents[1]
@@ -664,15 +669,17 @@ def axis_lines_payload(spec, bbox, margin=3.0):
     return {"lines": [float(v) for v in lines], "labels": labels}
 
 
-def export_html(model, out_path, title="", subtitle="", grid=None, axis_lines=None, defaults=None):
+def export_html(model, out_path, title="", subtitle="", grid=None, axis_lines=None, defaults=None,
+                layer_colors=None):
     """DxfModel を自己完結 HTML に書き出す。
 
     title    … ブラウザのタブに出る名前
     subtitle … パネル上部に出す説明（元の DXF ファイル名など）
     axis_lines … 通り芯（axis_lines_payload の spec）。渡すと線と名前を重ねて描く
     defaults … チェックの初期状態。{"cbNormals": False, "cbCull": True} のように画面の id で渡す
+    layer_colors … レイヤの色 {レイヤ名: "#RRGGBB"}（手書きの凡例に色を合わせたいとき）
     """
-    payload = build_payload(model)
+    payload = build_payload(model, layer_colors=layer_colors)
     if axis_lines:
         payload["axisLines"] = axis_lines_payload(axis_lines, payload["bbox"])
     if defaults:
@@ -693,7 +700,8 @@ def export_html(model, out_path, title="", subtitle="", grid=None, axis_lines=No
 
 
 def view(dxf_path, out_path=None, absorption=None, unit=None,
-         orient_normals="cad", open_browser=True, axis_lines=None, defaults=None):
+         orient_normals="cad", open_browser=True, axis_lines=None, defaults=None,
+         layer_colors=None):
     """DXF を読み込んで 3D ビューアの HTML を書き出し、ブラウザで開く。"""
     grid = None
     if os.path.isdir(dxf_path) or str(dxf_path).lower().endswith(".json"):
@@ -707,7 +715,8 @@ def view(dxf_path, out_path=None, absorption=None, unit=None,
         out_path = os.path.join(os.path.dirname(os.path.abspath(dxf_path)),
                                 base + "_view.html")
     export_html(model, out_path, title=f"{base} モデルビューア",
-                subtitle=os.path.basename(dxf_path), grid=grid, axis_lines=axis_lines, defaults=defaults)
+                subtitle=os.path.basename(dxf_path), grid=grid, axis_lines=axis_lines, defaults=defaults,
+                layer_colors=layer_colors)
     print(f"\n[view_model] 書き出しました: {out_path}")
     if open_browser:
         webbrowser.open("file:///" + os.path.abspath(out_path).replace("\\", "/"))
@@ -725,7 +734,12 @@ def main():
     p.add_argument("--axis-lines", help='通り芯の JSON（{"x": {"X5": -68.5, ...}, "y": {...}}。単位 m）')
     p.add_argument("--hide-normals", action="store_true", help="開いたときに法線ベクトルを消しておく")
     p.add_argument("--cull-back", action="store_true", help="開いたときに裏向きの面を描かない（中が見える）")
+    p.add_argument("--layer-colors", help='レイヤの色の JSON（{"レイヤ名": "#RRGGBB", ...}）。無いレイヤは従来どおり')
     a = p.parse_args()
+    layer_colors = None
+    if a.layer_colors:
+        with open(a.layer_colors, encoding="utf-8") as f:
+            layer_colors = json.load(f)
     axis_lines = None
     if a.axis_lines:
         with open(a.axis_lines, encoding="utf-8") as f:
@@ -735,7 +749,7 @@ def main():
     if a.cull_back: defaults["cbCull"] = True
     view(a.dxf, out_path=a.out, absorption=a.absorption, unit=a.unit,
          orient_normals=a.orient_normals, open_browser=not a.no_open,
-         axis_lines=axis_lines, defaults=defaults or None)
+         axis_lines=axis_lines, defaults=defaults or None, layer_colors=layer_colors)
 
 
 if __name__ == "__main__":
