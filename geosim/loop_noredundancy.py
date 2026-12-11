@@ -377,8 +377,10 @@ def plane_histories(histories, faces):
       （エネルギーが倍になる）。修正版 backtrace_rev.f90 が反射履歴に平面の
       番号を記録しているのと同じ扱い。順序は初出順（`loop_deleteredundancy.delete` と同じ）。
     """
-    plane = _plane_of_face(faces)
-    canonical = (tuple(int(plane[w]) for w in h) for h in histories)
+    # ★NumPy の配列を 1 要素ずつ引くと遅い（経路 180 万本で 15 秒。2026-12-11 実測）。
+    #   Python のリストに直してから引く。結果（整数の組）は同じ
+    plane_of = _plane_of_face(faces).tolist().__getitem__
+    canonical = (tuple(map(plane_of, h)) for h in histories)
     return [list(h) for h in dict.fromkeys(canonical)]
 
 

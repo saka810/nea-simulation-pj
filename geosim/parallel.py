@@ -68,12 +68,22 @@ def _single_thread_before_spawn():
                     os.environ[name] = value
 
 
-def chunks(total, step, workers):
-    """元の塊を保ち、塊の数が足りないときだけ細分する。"""
-    if (total + step - 1) // step < workers:
-        substep = max(1, total // workers)
-    else:
+# ワーカーへ 1 回に渡す本数の上限（2026-12-11 実測。HBN240018・論理 24 コア・箱モデル）。
+#   元の塊（2 万本）のまま渡すと、一時配列がキャッシュに収まらず、同時に走るワーカーが
+#   メモリの読み書きを取り合って伸びない（12 コアで 2.4 倍）。1,000 本に刻むと 6.4 倍。
+#   500 本にしても変わらない。★結果を並べる単位は元の塊のままなので、結果は変わらない
+PIECE = 1000
+
+
+def chunks(total, step, workers, piece=PIECE):
+    """元の塊（結果を並べる単位）を保ったまま、ワーカーへ渡す大きさに刻む。
+
+    `workers` が 1 のとき（直列の試し追跡）は刻まない。
+    """
+    if workers <= 1:
         substep = step
+    else:
+        substep = max(1, min(step, piece, total // workers))
     for group in range(0, total, step):
         end = min(group + step, total)
         for start in range(group, end, substep):
