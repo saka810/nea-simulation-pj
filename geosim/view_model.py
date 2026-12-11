@@ -225,6 +225,7 @@ kbd{
     <label class="row"><input type="checkbox" id="cbEdges" checked><span>面の輪郭（計算で使う面の単位）</span></label>
     <label class="row"><input type="checkbox" id="cbNormals" checked><span>法線ベクトル</span></label>
     <label class="row"><input type="checkbox" id="cbBack" checked><span>法線の裏側を赤で塗る</span></label>
+    <label class="row"><input type="checkbox" id="cbCull"><span>裏向きの面を描かない（手前の壁を消して中を見る）</span></label>
     <label class="row"><input type="checkbox" id="cbPoints" checked><span>音源・受音点</span></label>
     <label class="row"><input type="checkbox" id="cbAxes" checked><span>座標軸</span></label>
 
@@ -315,10 +316,11 @@ void main(){
 }`,`
 precision mediump float;
 varying vec3 vN; varying vec3 vC; varying vec3 vToEye;
-uniform float uBackMark; uniform float uAlpha;
+uniform float uBackMark; uniform float uAlpha; uniform float uCull;
 void main(){
   vec3 n=normalize(vN); vec3 e=normalize(vToEye);
   float facing=dot(n,e);
+  if(facing<0.0 && uCull>0.5) discard;   // 裏向きの面を描かない：室内向きの法線なら、外から見た手前の壁が消えて中が見える
   float lambert=abs(facing)*0.72+0.28;
   vec3 base=vC;
   if(facing<0.0 && uBackMark>0.5){ base=vec3(0.76,0.27,0.24); }
@@ -509,6 +511,8 @@ function draw(){
     gl.uniform3fv(gl.getUniformLocation(progFace,"uEye"),eye);
     gl.uniform1f(gl.getUniformLocation(progFace,"uBackMark"),
                  document.getElementById("cbBack").checked?1:0);
+    gl.uniform1f(gl.getUniformLocation(progFace,"uCull"),
+                 document.getElementById("cbCull").checked?1:0);
     bindAttr(progFace,"aPos",bPos,3);
     bindAttr(progFace,"aNormal",bNrm,3);
     bindAttr(progFace,"aColor",bCol,3);
