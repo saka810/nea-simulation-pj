@@ -209,7 +209,7 @@ def _power_levels(source_power_db, band_number):
 
 def band_levels(times, energies, distances=None, atmosphere=None,
                 frequencies=None, source_power_db=None, source_distance=None,
-                early_limit=None, verbose=True, reflection_count=None):
+                early_limit=None, verbose=True, reflection_count=None, *, already_received=False):
     """帯域別の音圧レベルを求める。
 
     引数:
@@ -241,7 +241,8 @@ def band_levels(times, energies, distances=None, atmosphere=None,
         distances = times * atmosphere.sound_velocity
     distances = np.atleast_1d(np.asarray(distances, dtype=float))
 
-    received = received_energy(times, energies, distances, atmosphere, frequencies)
+    received = (energies if already_received else
+                received_energy(times, energies, distances, atmosphere, frequencies))
     power = _power_levels(source_power_db, len(frequencies))
     constant = level_constant(atmosphere)
 

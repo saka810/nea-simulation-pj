@@ -102,7 +102,7 @@ def inside_sphere(sphere_radius, sound_ray, soundray_comesfrom, receiver_point,
 
 
 def inside_sphere_batch(sphere_radius, directions, origins, receiver_point,
-                        min_distance, method=DEFAULT_METHOD):
+                        min_distance, method=DEFAULT_METHOD, *, geometry=False):
     """`inside_sphere` を音線の束についてまとめて判定する（F-1 高速化）。
 
     引数:
@@ -132,4 +132,15 @@ def inside_sphere_batch(sphere_radius, directions, origins, receiver_point,
     # ★線分上の最近点。`min_distance` は壁に当たらなければ inf なので clip の上限に使える
     nearest = np.clip(inner_product, 0.0, min_distance)
     closest = origins + directions * nearest[:, None]
-    return np.linalg.norm(closest - receiver, axis=1) <= sphere_radius
+    inside = np.linalg.norm(closest - receiver, axis=1) <= sphere_radius
+    if geometry:
+        projection = inner_product[inside]
+        perpendicular = vector[inside] - directions[inside] * projection[:, None]
+        half_chord = np.sqrt(np.maximum(
+            sphere_radius ** 2 - np.einsum("ij,ij->i", perpendicular, perpendicular), 0))
+        entry = np.maximum(projection - half_chord, 0)
+        exit_at = np.minimum(projection + half_chord, min_distance[inside])
+        chord = np.zeros(len(inside))
+        chord[inside] = np.maximum(exit_at - entry, 0)
+        return inside, nearest, chord
+    return inside

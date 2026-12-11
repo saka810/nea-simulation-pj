@@ -72,7 +72,9 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             source_surface_tolerance=0.0, source_direction=None,
             closed_expected=None,
             progress=None, reflection_model="impedance", previous_raylog=None, emitter=None,
-            direct_only=False, timing=None, openings=None, opening_faces=None):
+            direct_only=False, timing=None, openings=None, opening_faces=None,
+            calc_method="image", traced_hits=None, ray_paths_filename=None,
+            ray_bin_ms=5.0, ray_context=None, statistical_estimate=None):
     """
     閉じた室でも、一面だけの壁のような**開いた形状**でも計算できる
     （当たる壁がなくなった音線はそこで打ち切られる）。
@@ -216,6 +218,8 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                （計算しなかったものは None）
     """
     timing = timing or StageTimes()
+    from project import validate_calc_method
+    validate_calc_method(calc_method)
     if not direct_only and nref == 0:
         print("[procedure] 警告: nref=0 は直接音のみで計算します。direct_only を指定してください")
         direct_only = True
@@ -224,6 +228,12 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         statistical_result = None
         statistical = clarity = reuse_paths = False
         reverberation_filename = decay_filename = paths_filename = None
+    use_ray = calc_method != "image"
+    save_hits = ray_paths_filename is not None
+    if use_ray and ray_context is None:
+        ray_context = {}
+    if use_ray and (direct_only or openings is not None or opening_faces is not None):
+        raise ValueError("音線法は直接音のみ・開口の計算と併用できません。計算方法を虚像法にしてください")
     pool = timing.pool if not direct_only else None
     def report(stage, fraction=None):
         if progress is not None:
@@ -334,7 +344,10 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     if statistical_result is not None:
         statistical = False
     if statistical:
-        if volume is not None:
+        if statistical_estimate is not None:
+            # 自動音線数を決めるために求めた理論値を、初回の室の出力にも使う。
+            statistical_result = statistical_estimate
+        elif volume is not None:
             print(f"[統計残響] 容積は指定値 {volume:.2f} m3 を使います"
                   f"（DXF からの自動算出はしません）")
             statistical_result = timing.call("指標", rv.statistical_reverberation,
@@ -366,17 +379,36 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
 
     reused = None
     mark = None
-    if paths_filename is not None or reuse_paths:
-        faces_for_mark = mm.collision_arrays(mesh, two_sided=two_sided)
+    faces_for_mark = None
+    if paths_filename is not None or ray_paths_filename is not None or reuse_paths or use_ray:
+        if pool is not None:
+            faces_for_mark = pool.faces
+        elif use_ray and "faces" in ray_context:
+            faces_for_mark = ray_context["faces"]
+        else:
+            faces_for_mark = mm.collision_arrays(mesh, two_sided=two_sided)
+            if use_ray:
+                ray_context["faces"] = faces_for_mark
         mark = pc.fingerprint(mesh, faces_for_mark, soundsource_point,
                               receiver_point, soundray_number, nref,
                               sphere_radius, two_sided,
                               sound_velocity * max_time if limit_length else None, source_placement)
-    if reuse_paths and paths_filename is not None and traced_history is None:
-        reused = pc.reuse(paths_filename, mesh, mark, len(frequencies),
-                          sound_velocity, model=reflection_model)
+    saved_hits = None
+    if reuse_paths and traced_history is None:
+        if use_ray and save_hits:
+            saved_hits = pc.load_ray_hits(ray_paths_filename, mark, legacy=paths_filename)
+        if calc_method != "ray" and paths_filename and (not use_ray or saved_hits is not None):
+            reused = pc.reuse(paths_filename, mesh, mark, len(frequencies),
+                              sound_velocity, model=reflection_model)
+        if save_hits and not use_ray and reused is None:
+            saved_hits = pc.load_ray_hits(ray_paths_filename, mark, verbose=False)
 
-    if reused is not None and raylog_filename:
+    if saved_hits is not None and raylog_filename:
+        folder = os.path.dirname(raylog_filename)
+        saved_log = os.path.join(folder, saved_hits[2]) if saved_hits[2] else None
+        if saved_log and os.path.isfile(saved_log):
+            reweight_log(saved_log, raylog_filename, mesh, reflection_model, sound_velocity, ray_weight)
+    elif reused is not None and raylog_filename:
         # 経路と同じ追跡で記録した軌跡を選ぶ。従来の経路には名前が無いので旧名も探す。
         source = (os.path.join(os.path.dirname(raylog_filename), reused.raylog_name)
                   if reused.raylog_name else previous_raylog or raylog_filename)
@@ -386,8 +418,25 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             print(f"[経路] 記録元の音線軌跡が見つからないため追跡します: {source}")
             reused = None
 
+    def ray_directions():
+        if use_ray and ray_context is not None and "directions" in ray_context:
+            return ray_context["directions"]
+        directions = timing.call("音線生成", sr.soundray_generator, soundray_number)
+        if source_placement.on_surface:
+            import source_placement as spl
+            directions = spl.hemisphere(directions, source_placement.normal)
+        if use_ray and ray_context is not None:
+            ray_context["directions"] = directions
+        return directions
+
+    reflection_history = traced_history
+    hits = traced_hits
     if direct_only:
         reflection_history = [[]]  # 反射面のない経路だけを遮蔽判定へ渡す
+    elif saved_hits is not None:
+        timing.cache_hits += 1
+        report("保存した受音履歴から再開")
+        reflection_history, hits, _ = saved_hits
     elif reused is not None:
         timing.cache_hits += 1
         report("保存した経路から再開")
@@ -396,13 +445,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     elif traced_history is None:
         # 音線ベクトルを作成
         report("音線を生成中")
-        soundray_list = timing.call("音線生成", sr.soundray_generator, soundray_number)
-        # ★面の上に置いた音源なら**半球に折り返す**（2026-08-24）。
-        #   音源の位置も面の上へ置き直してある（`Placement.point`）
-        if source_placement is not None and source_placement.on_surface:
-            import source_placement as spl
-            soundray_list = spl.hemisphere(soundray_list, source_placement.normal)
-            soundsource_point = source_placement.point
+        soundray_list = ray_directions()
 
         # 可視化用の軌跡レコーダ（本線の計算には影響しない副チャンネル）
         recorder = None
@@ -416,14 +459,19 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         # 元コード524行目に対応
         report("音線追跡", 0.0)
         trace_stats = {}
-        reflection_history = timing.call("追跡", lr.loop, soundsource_point, receiver_point, soundray_list,
+        traced = timing.call("追跡", lr.loop, soundsource_point, receiver_point, soundray_list,
                                      nref, mesh, sphere_radius, recorder=recorder,
                                      two_sided=two_sided,
                                      progress=lambda f: report("音線追跡", f),
                                      max_length=(sound_velocity * max_time
                                                  if limit_length else None),
                                      stats=trace_stats,
-                                     workers=pool.workers if pool else 1, pool=pool)
+                                     workers=pool.workers if pool else 1, pool=pool,
+                                     receive_hits=use_ray or save_hits)
+        if use_ray or save_hits:
+            reflection_history, hits = traced
+        else:
+            reflection_history = traced
         lr.report_stats(trace_stats, nref, limit_length)
 
         if recorder is not None:
@@ -435,7 +483,37 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         report("音線追跡（済み・受音点間で共有）", 1.0)
         reflection_history = traced_history
 
-    if reused is None:
+    ray_result = None
+    if hits is not None and save_hits and saved_hits is None:
+        pc.save_ray_hits(ray_paths_filename, reflection_history, hits, mark, raylog_filename)
+    if use_ray:
+        import ray_method
+
+        if hits is None:
+            raise ValueError("音線法に必要な受音距離・球内通過距離がありません")
+        report("音線法のエコーグラム・指標・インパルス応答")
+        if "source" not in ray_context:
+            ray_context["source"] = ray_method.Source(
+                mesh, faces_for_mark, source_placement, emitter, soundray_number,
+                frequencies, band_width, atmosphere, reflection_model, sampling_frequency,
+                directions=ray_directions() if emitter.pattern is not None else None)
+        ray_result = timing.call(
+            "音線法後段", ray_method.calculate, ray_context["source"], receiver_point,
+            reflection_history, hits, sphere_radius, max_time, ray_bin_ms, source_power_db,
+            rv.measures_with_any(rt_any_start_db, rt_any_end_db), decay_fit or rv.DEFAULT_DECAY_FIT)
+
+    if calc_method == "ray":
+        timing.pairs += 1
+        return {"reflection_model": reflection_model, "model": model, "pulses": None,
+                "impulse": ray_result["impulse"], "reverberation": ray_result["reverberation"],
+                "statistical": statistical_result, "clarity": ray_result["clarity"],
+                "level": ray_result["level"], "sti": None, "ray_method": ray_result,
+                "frequencies": frequencies, "atmosphere": atmosphere,
+                "soundsource_point": source_placement.original,
+                "receiver_point": np.asarray(receiver_point, dtype=float)}
+    if reused is not None:
+        pulses = reused
+    else:
         # 重複経路の削除
         # 元コード721行目に対応
         if not direct_only:
@@ -613,6 +691,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     timing.record("指標", metric_start)
     timing.pairs += 1
     return {"reflection_model": reflection_model, "model": model, "pulses": pulses, "impulse": impulse,
+            "ray_method": ray_result,
             "reverberation": reverberation, "statistical": statistical_result,
             "clarity": clarity_result, "level": level_result, "sti": sti_result,
             "frequencies": frequencies,

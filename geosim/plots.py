@@ -1015,7 +1015,7 @@ def mode_buildup(path, time, energy, distance=None, frequencies=None,
 # まとめて書き出す
 # ------------------------------------------------------------------------------
 
-def save_all(project, results, verbose=True):
+def save_all(project, results, verbose=True, *, prefix=""):
     """計算結果 dict から図を一式書き出す。書けたファイルのリストを返す。
 
     `results` は `procedure.process()` の戻り値と同じ形。
@@ -1024,7 +1024,7 @@ def save_all(project, results, verbose=True):
     written = []
 
     def emit(name, func, *args, **kwargs):
-        path = project.figure_path(name)
+        path = project.figure_path(prefix + name)
         try:
             func(path, *args, **kwargs)
         except Exception as e:

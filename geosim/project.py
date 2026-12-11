@@ -96,6 +96,15 @@ RESULT_FILES = {
     "raylog": "raylog.npz",
     # 経路の幾何（反射面の並びと入射角）。**吸音材を変えた再計算に使う**（F-9）
     "paths": PATHS_FILE,
+    "ray_paths": "音線法_経路.npz",
+    "ray_method_echo": "音線法_エコーグラム.csv",
+    "ray_method_ir": "ir_音線法.csv",
+    "ray_method_wav": "ir_音線法.wav",
+    "ray_method_rt": "rt_音線法.csv",
+    "ray_method_decay": "decay_音線法.csv",
+    "ray_method_clarity": "clarity_音線法.csv",
+    "ray_method_spl": "spl_音線法.csv",
+    "ray_method_book": "音線法_結果.xlsx",
     # 開いた辺（自由端 / T字接合）の一覧。★形だけで決まるので条件にも受音点にも依らない
     "grid_view": "客席音圧分布.json",
     "grid_levels": "受音点格子音圧.csv",
@@ -132,11 +141,27 @@ SOURCE_SHARED_RESULTS = {"grid_view", "source_attributes", "room", "points", "op
 #   経路の幾何 … 吸音に依らない（それを使い回すのがこの仕組みの目的）
 #   音線軌跡は節点エネルギーを含むので条件別に保存する。
 # 測定点の一覧は吸音材に依らない（配置だけ）ので条件名を付けない
-ROOM_SCOPED_RESULTS = {"paths", "points", "open_edges"}
+ROOM_SCOPED_RESULTS = {"paths", "ray_paths", "points", "open_edges"}
 
 # `clear_results()` で**消さない**結果。作り直すのが高くつき、
 # かつ中身が古いかどうかを自分で判定できるもの（経路は指紋を突き合わせる）
-KEEP_ON_CLEAR = {"paths"}
+KEEP_ON_CLEAR = {"paths", "ray_paths"}
+
+CALC_METHODS = {"image": "虚像法（バックトレース）", "ray": "音線法", "both": "両方"}
+RAYS_QUALITIES = {"standard": "標準", "fast": "速い", "strict": "厳密"}
+
+
+def validate_calc_method(method):
+    if method not in tuple(CALC_METHODS):
+        raise ValueError(f"計算方法 calc_method={method!r} は使えません。image / ray / both を指定してください")
+    return method
+
+
+def validate_rays_quality(quality):
+    if quality not in tuple(RAYS_QUALITIES):
+        raise ValueError(f"音線数の基準 rays_quality={quality!r} は使えません。"
+                         "standard / fast / strict を指定してください")
+    return quality
 
 # 昔の名前。**読むときだけ**探す（作り直す前のプロジェクトを開けるように）。
 # `clear_results()` はこちらも消す（古い条件のファイルが残って混ざらないように）
@@ -197,11 +222,13 @@ DEFAULTS = {
     "two_sided": False,
     "rays": 200000,
     # ★音線数の決め方（2026-10-21。豊田氏の修正版の改善 3。`ray_count.py`）。
-    #   `auto` … 応答の長さ（max_time）の時刻で受音球に `rays_hits` 本届く本数にする
+    #   `auto` … 方式別の推奨本数。虚像法は `rays_quality` で基準を選ぶ
     #   `manual` … `rays` の本数で回す（計算時間優先）。足りなければ「精度が怪しい」と知らせる
     #   ★昔の project.json（この項目が無い）は `manual` として読む（本数を勝手に変えない）
     "rays_mode": "auto",
-    "rays_hits": 3.0,
+    "rays_quality": "standard",
+    "calc_method": "image",
+    "rays_hits": 3.0,              # 旧設定の読込みと手動指定時の従来の推奨表示用
     "nref": 120,
     "cpu_mode": "half",
     "cpu_count": 1,
@@ -329,6 +356,8 @@ class Project:
             values = dict(values, nref_mode="manual")
         for key, default in DEFAULTS.items():
             setattr(self, key, values.get(key, default))
+        validate_calc_method(self.calc_method)
+        validate_rays_quality(self.rays_quality)
         # ★`name` は**空のままにしておく**（既定はフォルダ名ではない）。
         #   空なら DXF のファイル名を対象室の名前として使う（2026-08-21 ユーザー要望。
         #   「DXF のファイル名は物件名や部屋名、条件表のファイル名は条件名にする」）
@@ -1318,7 +1347,7 @@ def has_results(project):
         for index in ((None, 1) if saved_receiver is None else (saved_receiver,)):
             project.receiver_index = index
             if any(os.path.exists(project.existing_result_path(key))
-                   for key in ("rt", "pulses")):
+                   for key in ("rt", "pulses", "ray_method_rt")):
                 return True
         return False
 

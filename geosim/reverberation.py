@@ -594,7 +594,7 @@ def _decay_floor_db(decay_db, reference_db=FLOOR_REFERENCE_DB,
 def decay_curves(time, ir, frequencies=None, db_max=DB_MAX, db_min=DB_MIN,
                  band_width=ab.BAND_WIDTH_OCTAVE,
                  method="butter", order=FILTER_ORDER, numtaps=FIR_NUMTAPS,
-                 fit=DEFAULT_DECAY_FIT, verbose=True):
+                 fit=DEFAULT_DECAY_FIT, verbose=True, *, band_energy=None):
     """オクターブバンドごとの減衰曲線と残響時間を求める。元コード 99〜135 行。
 
     引数:
@@ -626,7 +626,7 @@ def decay_curves(time, ir, frequencies=None, db_max=DB_MAX, db_min=DB_MIN,
     dt = float(time[1] - time[0])
     sampling_frequency = 1.0 / dt
 
-    decay = np.empty((len(frequencies), len(ir)))
+    decay = np.empty((len(frequencies), len(time)))
     rt = np.empty(len(frequencies))
     curvature = np.empty(len(frequencies))
     nonlinearity = np.empty(len(frequencies))
@@ -635,10 +635,12 @@ def decay_curves(time, ir, frequencies=None, db_max=DB_MAX, db_min=DB_MIN,
     fits = [None] * len(frequencies)
 
     for i, fc in enumerate(frequencies):
-        band = octave_bandpass(ir, fc, sampling_frequency, method=method,
-                               band_width=band_width,
-                               order=order, numtaps=numtaps)
-        dc = schroeder_integral(band)
+        if band_energy is None:
+            band = octave_bandpass(ir, fc, sampling_frequency, method=method,
+                                   band_width=band_width, order=order, numtaps=numtaps)
+            dc = schroeder_integral(band)
+        else:
+            dc = np.cumsum(band_energy[::-1, i])[::-1]
         if dc[0] <= 0.0:
             decay[i] = -np.inf
             rt[i] = curvature[i] = np.nan
@@ -680,7 +682,7 @@ def decay_curves(time, ir, frequencies=None, db_max=DB_MAX, db_min=DB_MIN,
         _print_quality_note(frequencies, curvature, nonlinearity, floor_db, db_min)
 
     return {"frequencies": frequencies,
-            "time": dt * np.arange(len(ir)),
+            "time": dt * np.arange(len(time)),
             "decay": decay,
             "reverberation_time": rt,
             "curvature": curvature,
@@ -732,7 +734,7 @@ def _print_quality_note(frequencies, curvature, nonlinearity, floor_db, db_min):
 def decay_measures(time, ir, frequencies=None, measures=None, method="butter",
                    band_width=ab.BAND_WIDTH_OCTAVE,
                    order=FILTER_ORDER, numtaps=FIR_NUMTAPS,
-                   fit=DEFAULT_DECAY_FIT, verbose=True):
+                   fit=DEFAULT_DECAY_FIT, verbose=True, *, band_energy=None):
     """**EDT / T20 / T30 をまとめて求める。**
 
     減衰曲線は 1 回だけ作り、評価区間を変えて読み取るので `decay_curves` を
@@ -756,7 +758,7 @@ def decay_measures(time, ir, frequencies=None, measures=None, method="butter",
         measures = DECAY_MEASURES
     base = decay_curves(time, ir, frequencies=frequencies, method=method,
                         order=order, numtaps=numtaps, verbose=False,
-                        band_width=band_width, fit=fit)
+                        band_width=band_width, fit=fit, band_energy=band_energy)
     dt = float(base["time"][1] - base["time"][0])
 
     values, nonlinearity, fits = {}, {}, {}
@@ -810,7 +812,7 @@ def _onset_index(energy, threshold_db=ONSET_THRESHOLD_DB):
 
 def clarity_measures(time, ir, frequencies=None, method="butter",
                      band_width=ab.BAND_WIDTH_OCTAVE,
-                     order=FILTER_ORDER, numtaps=FIR_NUMTAPS, verbose=True):
+                     order=FILTER_ORDER, numtaps=FIR_NUMTAPS, verbose=True, *, band_energy=None):
     """**明瞭度系の指標**（C50 / C80 / D50 / Ts）をバンド別に求める（TODO G-4）。
 
     残響指標（EDT / T20 / T30）が「どれだけ長く響くか」を見るのに対し、
@@ -858,9 +860,12 @@ def clarity_measures(time, ir, frequencies=None, method="butter",
     result = {name: np.full(len(frequencies), np.nan)
               for name in ("C50", "C80", "D50", "Ts")}
     for i, fc in enumerate(frequencies):
-        band = octave_bandpass(ir, fc, fs, method=method, order=order,
-                               numtaps=numtaps, band_width=band_width)
-        energy = band ** 2
+        if band_energy is None:
+            band = octave_bandpass(ir, fc, fs, method=method, order=order,
+                                   numtaps=numtaps, band_width=band_width)
+            energy = band ** 2
+        else:
+            energy = band_energy[:, i]
         total = energy.sum()
         if total <= 0.0:
             continue

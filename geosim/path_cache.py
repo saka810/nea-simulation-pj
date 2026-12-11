@@ -271,3 +271,58 @@ def reuse(filename, mesh, mark, band_number, sound_velocity, verbose=True, model
     if verbose:
         print(f"[経路] 吸音率を当てて作り直しました: {pulses.summary()}")
     return pulses
+
+
+def save_ray_hits(filename, histories, hits, mark, raylog=None):
+    """全受音履歴と平行配列を、虚像法の経路と同じ指紋で保存する。"""
+    from tempfile import NamedTemporaryFile
+
+    offsets = np.cumsum([0, *map(len, histories)], dtype=np.int64)
+    walls = np.fromiter((wall for path in histories for wall in path),
+                        dtype=np.int32, count=offsets[-1])
+    payload = {f"fp_{key}": np.asarray(mark[key]) for key in FINGERPRINT_KEYS}
+    folder = os.path.dirname(os.path.abspath(filename))
+    os.makedirs(folder, exist_ok=True)
+    with NamedTemporaryFile(dir=folder, suffix=".npz", delete=False) as stream:
+        temporary = stream.name
+    try:
+        np.savez_compressed(temporary, offsets=offsets, walls=walls, distance=hits.distance,
+                            chord=hits.chord, ray_id=hits.ray_id,
+                            raylog=os.path.basename(raylog) if raylog else "", **payload)
+        os.replace(temporary, filename)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+
+
+def load_ray_hits(filename, mark, *, legacy=None, verbose=True, check_only=False):
+    """距離・弦長が揃い、指紋が合うときだけ経路を使う。"""
+    from loop_reflectionmesh import ReceiveHits
+
+    if not os.path.isfile(filename):
+        if verbose and legacy and os.path.isfile(legacy):
+            print("[音線法] 保存した経路に受音距離・球内通過距離が無いので追跡し直します")
+        return None
+    try:
+        with np.load(filename, allow_pickle=False) as data:
+            if not {"distance", "chord", "ray_id", "offsets", "walls"} <= set(data.files):
+                raise ValueError("受音距離・球内通過距離または反射履歴がありません")
+            reason = compare({key: data[f"fp_{key}"].tolist() for key in FINGERPRINT_KEYS}, mark)
+            if reason:
+                raise ValueError(reason)
+            if check_only:
+                return True
+            hits = ReceiveHits(data["distance"], data["chord"], data["ray_id"])
+            offsets, walls = data["offsets"], data["walls"]
+            if (len(offsets) != len(hits.distance) + 1 or offsets[0] != 0 or
+                    offsets[-1] != len(walls) or np.any(np.diff(offsets) < 0) or
+                    hits.chord.shape != hits.distance.shape or hits.ray_id.shape != hits.distance.shape or
+                    not np.all(np.isfinite(hits.distance)) or not np.all(np.isfinite(hits.chord)) or
+                    np.any(hits.distance < 0) or np.any(hits.chord < 0) or
+                    np.any((hits.ray_id < 0) | (hits.ray_id >= mark["rays"]))):
+                raise ValueError("受音履歴と距離の配列が一致しません")
+            histories = [walls[start:stop].tolist() for start, stop in zip(offsets[:-1], offsets[1:])]
+            return histories, hits, os.path.basename(str(data.get("raylog", "")))
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        print(f"[音線法] 経路キャッシュを使えないので追跡し直します（{error}）")
+        return None

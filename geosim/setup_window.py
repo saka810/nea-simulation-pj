@@ -55,8 +55,6 @@ NORMAL_CHOICES = [("自動（閉じていれば内向き、開いていれば CA
 # ★**区分ごとに分けてある**（2026-08-21 ユーザー要望）
 GEOMETRY_FIELDS = [
     ("rays", "音線数（指定のとき）", int, "「指定」のときだけ使う。少ないと後半を見落とす"),
-    ("rays_hits", "届いてほしい本数（自動のとき）", float,
-     "応答の長さの時刻で受音球に届く本数。既定 3（見落とし 5%）"),
     ("nref", "最大反射回数（指定のとき）", int,
      "「指定」のときだけ使う。足りないと残響の後半が欠けて短く出る"),
     ("nref_margin", "反射回数の余裕（自動のとき）", float,
@@ -80,8 +78,11 @@ DECAY_FIELDS = [
 # ★音線数の決め方（2026-10-21。豊田氏の修正版の改善 3。`ray_count.py`）。
 #   ユーザー指示「計算時間優先で、任意で本数を決めたい場合もあります。
 #   その場合、足りない時は、精度怪しい、という表示を出すようにしてください」
-RAYS_MODE_CHOICES = [("自動（応答の長さから決める）", "auto"),
-                     ("指定（計算時間優先。足りなければ「精度が怪しい」と出す）", "manual")]
+RAYS_MODE_CHOICES = [("自動（計算方法ごとの推奨本数）", "auto"),
+                     ("指定（推奨より少なければ注意を表示）", "manual")]
+RAYS_QUALITY_CHOICES = [(pj.RAYS_QUALITIES[key] + ("（既定）" if key == "standard" else ""), key)
+                        for key in ("fast", "standard", "strict")]
+CALC_METHOD_CHOICES = [(label, key) for key, label in pj.CALC_METHODS.items()]
 # ★反射回数の上限の決め方（2026-10-30。豊田氏の修正版 10-23 版の改善 7）。
 #   固定の 120 回だと小さい室では応答の長さまで届かなかった（JR 研修室で 1.5 s）
 NREF_MODE_CHOICES = [("自動（試し追跡で応答の長さまでの反射回数を数える）", "auto"),
@@ -171,6 +172,7 @@ class SetupWindow:
         self.project = project or pj.Project.load(folder or os.getcwd())
         self.action = None
         self.root = None
+        self._ray_note_job = None
         # ★ファイルダイアログの初期フォルダ（`Desktop/Claude/CLAUDE.md` の全アプリ共通の約束。
         #   2026-09-30 ユーザー指示）。前回のプロジェクトのフォルダを読み、
         #   開いているプロジェクトがあればその中身で覚え直す
@@ -227,6 +229,10 @@ class SetupWindow:
         self._build_numbers(outer)
         self._build_options(outer)
         self._build_buttons(buttons)
+        for key in ("folder", "dxf", "condition_csv", "condition_sheet", "rays_mode", "rays_quality",
+                    "rays", "max_time", "radius", "calc_method", "volume", "band_number",
+                    "orient_normals", "closed_model", "temperature", "humidity", "pressure"):
+            self.vars[key].trace_add("write", self._schedule_ray_note)
         self._load_into_widgets()
 
         self.root.mainloop()
@@ -306,7 +312,12 @@ class SetupWindow:
         室の情報（容積）、音源の情報（PWL・騒音）、大気（1 行で済ませる）を分ける。
         """
         frame = self._section(parent, "計算条件（幾何音響）")
-        for row, (key, label, _type, hint) in enumerate(GEOMETRY_FIELDS):
+        ttk.Label(frame, text="計算方法").grid(row=0, column=0, sticky="w", pady=3)
+        self.vars["calc_method"] = method = tk.StringVar()
+        ttk.Combobox(frame, textvariable=method, state="readonly", width=52,
+                     values=list(pj.CALC_METHODS.values())).grid(
+                         row=0, column=1, columnspan=2, sticky="w", padx=8)
+        for row, (key, label, _type, hint) in enumerate(GEOMETRY_FIELDS, 1):
             cell = self._number_row(frame, row, key, label, hint)
             if key == "rays":
                 # 音線がどう飛ぶかは**室形状と関係ない**ので、ここで先に見られる
@@ -319,13 +330,20 @@ class SetupWindow:
                            command=self._estimate_max_time).pack(side="left",
                                                                  padx=(0, 8))
         # ★音線数の決め方と、その見込み（期待値・見落とし・精度の注意）
-        row = len(GEOMETRY_FIELDS)
+        row = len(GEOMETRY_FIELDS) + 1
         ttk.Label(frame, text="音線数の決め方").grid(row=row, column=0, sticky="w", pady=3)
         var = tk.StringVar()
         self.vars["rays_mode"] = var
-        ttk.Combobox(frame, textvariable=var, state="readonly", width=52,
-                     values=[text for text, _ in RAYS_MODE_CHOICES]).grid(
-                         row=row, column=1, columnspan=2, sticky="w", padx=8)
+        line = ttk.Frame(frame)
+        line.grid(row=row, column=1, columnspan=2, sticky="w", padx=8)
+        ttk.Combobox(line, textvariable=var, state="readonly", width=34,
+                     values=[text for text, _ in RAYS_MODE_CHOICES]).pack(side="left")
+        ttk.Label(line, text="基準").pack(side="left", padx=(12, 4))
+        self.vars["rays_quality"] = tk.StringVar()
+        self.rays_quality_combo = ttk.Combobox(
+            line, textvariable=self.vars["rays_quality"], state="readonly", width=12,
+            values=[text for text, _ in RAYS_QUALITY_CHOICES])
+        self.rays_quality_combo.pack(side="left")
         self.ray_note = tk.Label(frame, text="", justify="left", anchor="w",
                                  wraplength=760)
         self.ray_note.grid(row=row + 1, column=0, columnspan=3, sticky="w", pady=(4, 0))
@@ -336,8 +354,6 @@ class SetupWindow:
         ttk.Combobox(frame, textvariable=nref_var, state="readonly", width=52,
                      values=[text for text, _ in NREF_MODE_CHOICES]).grid(
                          row=row + 2, column=1, columnspan=2, sticky="w", padx=8)
-        for key in ("rays_mode", "rays", "rays_hits", "max_time", "radius"):
-            self.vars[key].trace_add("write", lambda *_: self._update_ray_note())
         cores = parallel.logical_cores()
         ttk.Label(frame, text=f"使うコア数（この PC は論理 {cores} コア）").grid(
             row=row + 3, column=0, sticky="w", pady=3)
@@ -550,6 +566,8 @@ class SetupWindow:
         self._set_combo("decay_fit", DECAY_FIT_CHOICES,
                         getattr(p, "decay_fit", "least_squares"))
         self._set_combo("rays_mode", RAYS_MODE_CHOICES, getattr(p, "rays_mode", "manual"))
+        self._set_combo("rays_quality", RAYS_QUALITY_CHOICES, p.rays_quality)
+        self._set_combo("calc_method", CALC_METHOD_CHOICES, p.calc_method)
         self._set_combo("nref_mode", NREF_MODE_CHOICES, getattr(p, "nref_mode", "manual"))
         if isinstance(p.cpu_mode, str) and p.cpu_mode in parallel.CPU_LABELS:
             self._set_combo("cpu_mode", CPU_MODE_CHOICES, p.cpu_mode)
@@ -562,7 +580,7 @@ class SetupWindow:
                         getattr(p, "impulse_method", "fast"))
         self.vars["direct_only"].set(p.direct_only)
         self.vars["statistical"].set(bool(p.statistical))
-        self._update_ray_note()
+        self._schedule_ray_note()
         self._show_status()
 
     def _set_combo(self, key, choices, value):
@@ -620,6 +638,8 @@ class SetupWindow:
                                                       CLOSED_CHOICES)
         self.project.decay_fit = self._combo_value("decay_fit", DECAY_FIT_CHOICES)
         self.project.rays_mode = self._combo_value("rays_mode", RAYS_MODE_CHOICES)
+        self.project.rays_quality = self._combo_value("rays_quality", RAYS_QUALITY_CHOICES)
+        self.project.calc_method = self._combo_value("calc_method", CALC_METHOD_CHOICES)
         self.project.nref_mode = self._combo_value("nref_mode", NREF_MODE_CHOICES)
         cpu_mode = self.vars["cpu_mode"].get()
         modes = dict(CPU_MODE_CHOICES)
@@ -735,45 +755,50 @@ class SetupWindow:
             messagebox.showerror("測定点の並びを開けませんでした",
                                  f"{type(e).__name__}: {e}")
 
+    def _schedule_ray_note(self, *_args):
+        # 条件シートやフォルダの切替で複数の欄が変わるときは、更新後に一度だけ読む。
+        if self._ray_note_job is None:
+            self._ray_note_job = self.root.after_idle(self._update_ray_note)
+
     def _update_ray_note(self):
         """音線数の見込みを欄の下に出す。★足りなければ赤で「精度が怪しい」。"""
-        if not hasattr(self, "ray_note"):
-            return
-        import ray_count as rc
-
-        def number(key, default=None):
-            text = self.vars[key].get().strip() if key in self.vars else ""
-            try:
-                return float(text) if text else default
-            except ValueError:
-                return None
+        self._ray_note_job = None
+        from copy import copy
+        import opening_flux
+        from run_project import _model_for, _ray_plan_for
 
         mode = self._combo_value("rays_mode", RAYS_MODE_CHOICES)
-        time, radius = number("max_time"), number("radius")
-        hits = number("rays_hits", rc.DEFAULT_HITS)
-        rays = number("rays")
-        velocity = 343.0
+        method = self._combo_value("calc_method", CALC_METHOD_CHOICES)
+        self.rays_quality_combo.configure(state="readonly" if mode == "auto" and method != "ray" else "disabled")
         try:
-            from atmosphere import Atmosphere
-            velocity = Atmosphere(temperature=number("temperature", 20.0) or 20.0,
-                                  humidity=number("humidity", 40.0) or 40.0,
-                                  pressure=number("pressure", 101.325) or 101.325
-                                  ).sound_velocity
-        except Exception:
-            pass                      # 見込みの表示なので 343 m/s で足りる
-        try:
-            if not time or not radius or (mode == "manual" and not rays) or not hits:
-                raise ValueError
-            count = (rc.rays_for(time, radius, hits, velocity) if mode == "auto"
-                     else int(rays))
-            plan = rc.Plan(mode, count, time, radius, hits, velocity)
-        except (ValueError, TypeError):
-            self.ray_note.configure(text="（応答の長さ・受音球の半径・本数を入れると見込みを出します）",
-                                    fg="#666")
+            folder = os.path.abspath(self.vars["folder"].get().strip())
+            preview = copy(self.project) if folder == self.project.folder else pj.Project.load(folder)
+            for key in ("dxf", "condition_csv", "condition_sheet"):
+                setattr(preview, key, self.vars[key].get().strip())
+            preview.rays_mode, preview.calc_method = mode, method
+            preview.rays_quality = self._combo_value("rays_quality", RAYS_QUALITY_CHOICES)
+            for key, choices in (("band_number", BAND_CHOICES), ("orient_normals", NORMAL_CHOICES),
+                                 ("closed_model", CLOSED_CHOICES)):
+                setattr(preview, key, self._combo_value(key, choices))
+            for key in ("max_time", "radius", "volume", "temperature", "humidity", "pressure"):
+                value = self.vars[key].get().strip()
+                setattr(preview, key, float(value) if value else pj.DEFAULTS[key])
+            if mode == "manual":
+                preview.rays = int(float(self.vars["rays"].get() or pj.DEFAULTS["rays"]))
+            needs_statistics = mode == "auto" and method != "ray" and preview.rays_quality != "strict"
+            needs_volume = method != "image" and preview.volume is None
+            model = (_model_for(preview) if (needs_statistics or needs_volume)
+                     and preview.dxf_path and os.path.isfile(preview.dxf_path) else None)
+            has_opening = needs_statistics and opening_flux.read(preview) is not None
+            plan, _ = _ray_plan_for(preview, model, has_opening=has_opening)
+        except Exception as error:
+            self.ray_note.configure(text=f"音線数の見込みを出せません。{error}", fg="#666")
             return
         text = plan.summary()
-        if plan.doubtful:
-            self.ray_note.configure(text=f"{text}\n{plan.warning()}", fg="#b3261e")
+        if (basis := plan.basis_summary()):
+            text = f"{basis}\n{text}"
+        if (warning := plan.warning()):
+            self.ray_note.configure(text=f"{text}\n{warning}", fg="#b3261e")
         elif mode == "auto" and plan.rays > 5_000_000:
             self.ray_note.configure(
                 text=f"{text}\n★本数が多いので時間がかかります。急ぐときは「指定」で減らせます"

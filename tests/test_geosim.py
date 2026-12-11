@@ -3489,10 +3489,9 @@ def test_conditions_batch():
     for condition in ("現状", "吸音追加案"):
         check(f"『{condition}』の結果が別の名前で並ぶ",
               f"テスト室_{condition}_まとめ_残響時間.csv" in names, str(names)[:120])
-    check("★経路のキャッシュは 1 つだけ（条件をまたいで共有）",
-          sum(1 for n in os.listdir(os.path.join(results, "rec1"))
-              if n.endswith("経路.npz")) == 1,
-          str(sorted(os.listdir(os.path.join(results, "rec1")))))
+    caches = sorted(n for n in os.listdir(os.path.join(results, "rec1")) if n.endswith("経路.npz"))
+    check("★虚像法と全受音履歴のキャッシュは各 1 つ（条件をまたいで共有）",
+          caches == ["テスト室_経路.npz", "テスト室_音線法_経路.npz"], str(caches))
 
     # ---- 条件で結果が変わっていること（吸音を足したら残響が短い）----
     def average(condition, filename, item, skip):
@@ -7410,6 +7409,89 @@ def test_ray_count():
     old = pj.Project.load(folder)
     check("★昔の project.json は指定の本数のまま", old.rays_mode == "manual" and old.rays == 1000000)
 
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    import math
+    import run_project as rp
+
+    with open(os.path.join(folder, pj.PROJECT_FILE), "w", encoding="utf-8") as f:
+        json.dump({"rays_mode": "auto", "max_time": 2.0, "radius": 1.0}, f)
+    auto = pj.Project.load(folder)
+    check("基準キーがない旧自動設定は標準", auto.rays_quality == "standard")
+    statistics = {"eyring_knudsen": [0.6, 1.2, 0.9]}
+    t35 = 35 / 60 * 1.2
+    for quality, time, hits in (("fast", t35, 1.5), ("standard", t35, 3), ("strict", 2.0, 3)):
+        auto.rays_quality = quality
+        plan = rc.plan(auto, 343.0, statistical=statistics)
+        expected = math.ceil(4 * hits * (343.0 * time) ** 2)
+        check(f"{quality} の基準時刻と本数は式どおり",
+              plan.rays == expected and plan.basis.time == time and plan.basis.hits == hits)
+    for quality in ("fast", "standard"):
+        auto.rays_quality = quality
+        capped = rc.plan(auto, 343.0, statistical={"eyring_knudsen": [4.0]})
+        check(f"{quality} で −35 dB の時刻が応答長を超えたら厳密と同じ",
+              capped.rays == plan.rays and capped.basis.time == 2.0)
+    invalid_rt = rc.plan(auto, 343.0, statistical={"eyring_knudsen": [0.6, np.nan]})
+    check("統計残響時間が出ない帯域があれば厳密に切り替える",
+          invalid_rt.rays == plan.rays and "帯域" in invalid_rt.basis_summary())
+
+    auto.calc_method = "both"
+    both = rc.plan(auto, 343.0, 2400, statistical={"eyring_knudsen": [0.1]})
+    check("両方では品質を反映した虚像法と音線法の指標用の大きい方",
+          both.rays == both.recommendations["音線法 指標用"] > both.recommendations["虚像法"])
+    both_image = rc.plan(auto, 343.0, 2400, statistical={"eyring_knudsen": [0.4]})
+    check("両方で虚像法が指標用を上回る場合も大きい方を採用",
+          both_image.rays == both_image.recommendations["虚像法"] > both_image.recommendations["音線法 指標用"])
+    check("標準の自動設定は応答末尾の命中率が低くても手動指定の警告を出さない",
+          both.hits < 1 and both.warning() is None)
+    auto.calc_method = "image"
+
+    for invalid in ("unknown", None):
+        with open(os.path.join(folder, pj.PROJECT_FILE), "w", encoding="utf-8") as f:
+            json.dump({"rays_quality": invalid}, f)
+        try:
+            pj.Project.load(folder)
+        except ValueError as error:
+            check("不正な品質を値と設定名付きで拒否", "rays_quality" in str(error) and repr(invalid) in str(error))
+        else:
+            check("不正な品質を値と設定名付きで拒否", False)
+
+    with TemporaryDirectory() as box_folder:
+        box = pj.Project(box_folder, dxf=TEST_DXF, max_time=0.14, radius=0.28,
+                         nref=100, cpu_mode="manual", cpu_count=1)
+        room = rp._model_for(box)
+        with redirect_stdout(StringIO()) as log:
+            fallback = rp._freeze_ray_count(box, room, verbose=False)
+        check("吸音率の未設定は厳密と同じ本数にして実行冒頭に理由を表示",
+              fallback.rays == fallback.strict_rays and "厳密に切替" in log.getvalue()
+              and "吸音率が未設定" in log.getvalue())
+        room_csv = Path(box_folder, "材料.csv")
+        room_csv.write_text("# kind: random\n" + "\n".join(
+            f"{name}," + ",".join(["0.45"] * box.band_number) for name in sorted(set(room.face_layers))),
+                            encoding="utf-8")
+        box.absorption_csv = room_csv.name
+        model = rp._model_for(box)
+        with patch.object(model, "volume", None):
+            no_volume, _ = rp._ray_plan_for(box, model)
+        check("閉じたモデルでも室容積がなければ厳密に切り替える",
+              no_volume.rays == no_volume.strict_rays and "容積" in no_volume.basis_summary())
+        with redirect_stdout(StringIO()) as log:
+            result = rp.run(box, verbose=False, make_figures=False)
+        info = Path(box.path(pj.RESULT_DIR), box.prefixed(rp.RUN_INFO_FILE)).read_text(encoding="utf-8-sig")
+        check("通常実行で標準の時刻と本数をログと計算情報に記録",
+              "標準（−35 dB の時刻" in log.getvalue() and "厳密なら" in log.getvalue()
+              and "音線数の基準時刻 [s]" in info and "厳密の推奨音線数（虚像法）" in info)
+        check("音線数の決定に使った統計残響時間も室の結果として出力",
+              result["statistical"] is not None and os.path.isfile(box.result_path("room")))
+        opened = pj.Project(box_folder, dxf=os.path.join(os.path.dirname(TEST_DXF), "test2.dxf"),
+                            volume=6.0)
+        open_plan, _ = rp._ray_plan_for(opened, rp._model_for(opened))
+        check("開いたモデルは容積を指定しても厳密に切り替える",
+              open_plan.rays == open_plan.strict_rays and "開いています" in open_plan.basis_summary())
+
     # 伝搬距離で打ち切っても、応答の長さ以内の経路は同じ
     model, source, receiver = load_test_room(6)
     rays = sr.soundray_generator(3000)
@@ -7877,8 +7959,11 @@ def test_grid_and_direct():
         with redirect_stdout(log), patch.object(lr, "loop", wraps=lr.loop) as trace:
             rp.run(project, make_figures=False)
         measured = info()
-        check("6受音点で追跡1回・7段階の時間を記録", trace.call_count == 1 and
-              all(float(measured[stage + " [s]"]) > 0 for stage in STAGES) and
+        check("6受音点で追跡1回・虚像法の段階別時間を記録", trace.call_count == 1 and
+              all(float(measured[stage + " [s]"]) > 0 for stage in STAGES
+                  if not stage.startswith("音線法")) and
+              all(float(measured[stage + " [s]"]) == 0 for stage in STAGES
+                  if stage.startswith("音線法")) and
               float(measured["追跡1音線×1反射 [s]"]) > 0)
         log.seek(0)
         log.truncate()
@@ -9711,13 +9796,14 @@ def test_parallel_calculation():
         stats = {"length": 1}
         fractions = []
         workers = pool.workers if pool else 1
-        paths = lr.loop(source, receivers, rays, 8, mesh, 0.3, recorder=recorder,
-                        workers=workers, pool=pool, stats=stats, progress=fractions.append, **settings)
+        paths, hits = lr.loop(source, receivers, rays, 8, mesh, 0.3, recorder=recorder,
+                              workers=workers, pool=pool, stats=stats, progress=fractions.append,
+                              receive_hits=True, **settings)
         sample = lr.sample_reflections(source, rays, mesh, 17.0, cap=12, workers=workers,
                                        pool=pool, two_sided=True)
         pulses = ln.loop(source, receivers[0], ld.delete(paths[0]), mesh, verbose=False,
                          workers=workers, pool=pool, two_sided=True)
-        return paths, stats, recorder.trajectories, sample, pulses, fractions
+        return paths, stats, recorder.trajectories, sample, pulses, fractions, hits
 
     serial = calculate()
     label = "2 プロセス"
@@ -9751,6 +9837,188 @@ def test_parallel_calculation():
                                      for key, value in vars(serial[4]).items()))
     check("塊の終了で進捗が進み最後は 100%", split[5] and split[5][-1] == 1
           and all(a < b for a, b in zip(split[5], split[5][1:])))
+    check(f"{label}で受音距離・弦長・音線番号が直列と完全一致",
+          all(len(paths) == len(a.distance) and
+              all(np.array_equal(getattr(a, key), getattr(b, key))
+                  for key in ("distance", "chord", "ray_id"))
+              for paths, a, b in zip(serial[0], serial[6], split[6])))
+
+
+def test_shared_ray_method():
+    print("\n[84] 鏡面音線法・方式別の推奨音線数")
+    import math
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    from scipy.io import wavfile
+    import absorption as ab
+    import auralize
+    import mesh_method as mm
+    import procedure
+    import project as pj
+    import ray_count as rc
+    import ray_method as rm
+    import run_project as rp
+    import source_placement as placement
+    from atmosphere import Atmosphere
+    from source_attributes import SourceAttributes
+
+    with TemporaryDirectory() as folder:
+        check("新規プロジェクトの計算方法は虚像法", pj.Project(folder).calc_method == "image")
+        Path(folder, "project.json").write_text('{"rays": 3000}', encoding="utf-8")
+        old = pj.Project.load(folder)
+        check("旧 project.json は虚像法・従来の指定本数", old.calc_method == "image" and
+              old.rays_mode == "manual" and old.rays == 3000)
+        try:
+            pj.Project(folder, calc_method="unknown")
+        except ValueError as error:
+            check("不正な計算方法は理由付きで停止", "計算方法" in str(error))
+        else:
+            check("不正な計算方法は理由付きで停止", False)
+
+    volume, radius, duration, velocity = 1200, 0.3, 0.5, 343
+    expected_image = math.ceil(4 * 3 * (velocity * duration) ** 2 / radius ** 2)
+    cross = math.pi * radius ** 2 * velocity
+    expected_metric = math.ceil(30 * volume / (cross * 0.010))
+    expected_listen = math.ceil(10 * volume / (cross * 0.001))
+    for method, required, auto in (
+            ("image", {"虚像法": expected_image}, expected_image),
+            ("ray", {"音線法 指標用": expected_metric, "音線法 可聴化用": expected_listen}, expected_metric),
+            ("both", {"虚像法": expected_image, "音線法 指標用": expected_metric,
+                      "音線法 可聴化用": expected_listen}, max(expected_image, expected_metric))):
+        check(f"{method} の方式別推奨式と使う本数",
+              rc.recommended_rays(method, volume, radius, duration,
+                                  sound_velocity=velocity) == (required, auto))
+
+    source = np.array([0.35, 0.65, 0.46])
+    receiver = np.array([1.4, 1.8, 0.5])
+    frequencies = ab.frequency_bands(3, "1/1", 2000)
+    flat = {str(i): np.full(3, 0.45) for i in range(1, 4)}
+    with TemporaryDirectory() as folder, redirect_stdout(StringIO()):
+        result = procedure.process(source, receiver, TEST_DXF, 0.28, 100, 30_000,
+                                   absorption_table=flat, band_number=3, band_start=2000,
+                                   reflection_model="random", calc_method="both", max_time=0.14,
+                                   impulse_filename=os.path.join(folder, "ir.csv"),
+                                   reverberation_filename=os.path.join(folder, "rt.csv"),
+                                   level_method="energy", ray_bin_ms=1)
+    ray = result["ray_method"]
+    image_t30 = result["reverberation"]["measures"]["T30"]
+    ray_t30 = ray["reverberation"]["measures"]["T30"]
+    theory = result["statistical"]["eyring_knudsen"]
+    image_level, ray_level = result["level"]["levels"], ray["level"]["levels"]
+    print("  帯域 [Hz] / 虚像法 T30 / 音線法 T30 / Eyring-Knudsen / 虚像法 Lp / 音線法 Lp")
+    for values in zip(frequencies, image_t30, ray_t30, theory, image_level, ray_level):
+        band, image_rt, ray_rt, theory_rt, image_lp, ray_lp = values
+        print(f"  {band:5.0f} / {image_rt:.4f} / {ray_rt:.4f} / {theory_rt:.4f}"
+              f" / {image_lp:.3f} / {ray_lp:.3f}")
+    near_wall = np.array([1.95, 0.8, 0.5])
+    histories, geometry = lr.loop([0.5, 0.8, 0.5], near_wall, [[1, 0, 0]], 1,
+                                  result["model"].mesh, 0.2, receive_hits=True)
+    check("壁をまたぐ受音球は各線分で弦を切り、直接音と一次反射の順に保存",
+          list(map(len, histories)) == [0, 1] and
+          np.allclose(geometry.distance, [1.45, 1.55]) and np.allclose(geometry.chord, [0.25, 0.25]))
+    # 箱の幾何音響が妥当な 2–8 kHz。実測の方式差は T30 最大約 13.4%、Lp は約 0.012 dB。
+    check("箱モデルの T30 が虚像法の 16% 以内", np.allclose(ray_t30, image_t30, rtol=0.16))
+    check("箱モデルのエネルギー和の Lp が虚像法の 0.1 dB 以内",
+          np.allclose(ray_level, image_level, rtol=0, atol=0.1))
+    check("箱モデルの直接音は虚像法と一致", np.allclose(ray["level"]["direct"], result["level"]["direct"]))
+    # 箱には反射の間隔が長い軸に近い経路が残る。T30 は拡散近似より長く、
+    # 最長軸 3 m を往復する経路の理論値より短い（空気吸収を省いた上限）。
+    axial = -6 * math.log(10) * 3 / (result["atmosphere"].sound_velocity * math.log(1 - 0.45))
+    check("両方式の T30 は拡散音場と最長軸の減衰時間の範囲",
+          np.all((theory < ray_t30) & (ray_t30 < axial) &
+                 (theory < image_t30) & (image_t30 < axial)))
+
+    class LosslessAir(Atmosphere):
+        def absorption_coefficient(self, frequency):
+            return np.zeros_like(frequency)
+
+    air = LosslessAir()
+    model = result["model"]
+    for face in model.mesh:
+        face.absorption_coefficient = np.zeros(3)
+    radius, duration = 0.20, 0.14
+    directions = sr.soundray_generator(12_000)
+    paths, hits = lr.loop(source, receiver, directions, 100, model.mesh, radius,
+                         receive_hits=True, max_length=air.sound_velocity * duration)
+    ray_source = rm.Source(model.mesh, mm.collision_arrays(model.mesh),
+                           placement.detect(source, model.mesh), SourceAttributes("src1"),
+                           len(directions), frequencies, "1/1", air, "random", 44100)
+    distances, intensity, reflections, _ = ray_source.received(receiver, paths, hits, radius, duration)
+    reflected_times = distances[reflections > 0] / air.sound_velocity
+    edges = np.arange(4, 14) * 0.01
+    hit_counts = np.histogram(reflected_times, edges)[0]
+    fluence = np.histogram(reflected_times, edges, weights=intensity[reflections > 0, 0])[0]
+    expected_hits = len(directions) * np.pi * radius ** 2 * air.sound_velocity * 0.01 / 6
+    expected_fluence = air.sound_velocity * 0.01 / 6
+    # 拡散後の 10 ms 区間で約 860 本。格子状の鏡面反射による変動も含め 15% を許容する。
+    check("剛壁・空気吸収なしで定常部の命中数が断面積の式に合う",
+          np.allclose(hit_counts, expected_hits, rtol=0.15), str(hit_counts))
+    check("剛壁・空気吸収なしで定常部のエネルギーが弦長の式に合う",
+          np.allclose(fluence, expected_fluence, rtol=0.15), str(fluence))
+    time = distances / air.sound_velocity
+    pressure_squared = ray_source.impedance * intensity
+    waves = rm.reconstruct(time, pressure_squared, reflections, ray_source.filter_bank, 44100, 6174)
+    echo = rm.calculate(ray_source, receiver, paths, hits, radius, duration, 1, None,
+                        None, "least_squares")["echo"]
+    check("再構築した帯域別応答の二乗和がエコーグラムの総和と一致",
+          np.allclose((waves ** 2).sum(axis=1), echo.sum(axis=0), rtol=1e-12))
+
+    with TemporaryDirectory() as folder:
+        p = pj.Project(folder, dxf=TEST_DXF, source=source.tolist(), receiver=receiver.tolist(),
+                       rays=300, nref=24, radius=0.28, band_number=3, band_start=2000,
+                       max_time=0.045, level_method="energy", raylog_max_rays=12,
+                       cpu_mode="manual", cpu_count=1)
+        with redirect_stdout(StringIO()):
+            rp.run(p, verbose=False, make_figures=False)
+        sub = rp._sub_project(p, 0)
+        raw = Path(sub.result_path("ray_paths"))
+        check("新しい虚像法の計算でも受音履歴を保存", raw.is_file())
+        raw.unlink()
+        p.calc_method = "ray"
+        log = StringIO()
+        with (redirect_stdout(log), patch.object(lr, "loop", wraps=lr.loop) as trace,
+              patch.object(ln, "loop", side_effect=AssertionError("音線法でバックトレース")),
+              patch.object(ld, "delete", side_effect=AssertionError("音線法で重複削除"))):
+            ray_only = rp.run(p, verbose=False, make_figures=False)
+            check("距離なしの旧キャッシュは理由を知らせて追跡を 1 回実行",
+                  trace.call_count == 1 and "距離が無いので追跡し直します" in log.getvalue())
+            rp.run(p, verbose=False, make_figures=False)
+            check("受音距離付きのキャッシュは次の実行で再利用", trace.call_count == 1)
+        check("音線法のみは虚像法パルス列が無い", ray_only["pulses"] is None)
+        check("音線法の CSV と Excel を通常の受音点フォルダに保存",
+              all(Path(sub.existing_result_path(f"ray_method_{key}")).is_file()
+                  for key in ("rt", "clarity", "spl", "echo", "decay", "book", "ir", "wav")))
+        catalog = auralize.Catalog(folder)
+        identifier = catalog.results[0]["id"]
+        fs, wave = wavfile.read(sub.existing_result_path("ray_method_wav"))
+        browser_fs, browser_wave = catalog._load(identifier)
+        check("可聴化一覧が音線法を区別し、CSV と WAV の波形が一致",
+              len(catalog.results) == 1 and "音線法" in catalog.results[0]["condition"]
+              and fs == browser_fs and np.allclose(wave, browser_wave, rtol=1e-7, atol=1e-10))
+
+        # DXF の既存の音源・受音点に 1 点ずつ加える。2 音源×2 受音点を通常の入口で回す。
+        lines = Path(TEST_DXF).read_bytes().splitlines()
+        at = next(i for i, line in enumerate(lines) if line.strip() == b"POINT") - 1
+        lines[at:at] = (b"0 POINT 8 src 10 400 20 850 30 450 "
+                        b"0 POINT 8 rec 10 1350 20 2100 30 450").split()
+        dxf = Path(folder, "箱.dxf")
+        dxf.write_bytes(b"\n".join(lines) + b"\n")
+        p.dxf, p.source, p.receiver = str(dxf), None, None
+        p.calc_method, p.source_combination = "both", "個別のみ"
+        with redirect_stdout(StringIO()), patch.object(lr, "loop", wraps=lr.loop) as trace:
+            rp.run(p, verbose=False, make_figures=False)
+            calls = trace.call_count
+            rp.run(p, verbose=False, make_figures=False)
+            reused_calls = trace.call_count
+        check("両方・2 音源×2 受音点で追跡を音源ごとに 1 回共有し、再計算は経路を再利用",
+              calls == reused_calls == 2)
+        root = Path(p.path(pj.RESULT_DIR))
+        check("両方式の応答が srcM/recN に共存する",
+              all(len(list((root / f"src{s}" / f"rec{r}").glob("*ir*.csv"))) == 2
+                  for s in (1, 2) for r in (1, 2)))
 
 
 def test_single_point_setting():
@@ -9883,7 +10151,7 @@ def main():
                test_ray_echogram, test_sectioned_material_values, test_cli_progress, test_review_regressions,
                test_material_frequencies, test_seat_distribution, test_octave_nominal_bands,
                test_ray_recording_selection, test_parallel_calculation,
-               test_single_point_setting):
+               test_single_point_setting, test_shared_ray_method):
         fn()
 
     failed = [name for name, ok in _results if not ok]

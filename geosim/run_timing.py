@@ -8,7 +8,8 @@ from time import perf_counter
 
 from project import MIX_PREFIX, RESULT_DIR
 
-STAGES = ("DXF読込", "音線生成", "追跡", "重複削除", "バックトレース", "インパルス応答", "指標")
+STAGES = ("DXF読込", "音線生成", "追跡", "重複削除", "バックトレース", "インパルス応答", "指標",
+          "音線法後段", "音線法出力")
 
 
 class StageTimes:
@@ -56,7 +57,8 @@ class StageTimes:
             state = "実測" if self.calls[stage] else "未実行"
             if stage == "DXF読込" and not self.calls[stage]:
                 state = "モデル再利用"
-            if stage in STAGES[1:5] and self.cache_hits:
+            cacheable = STAGES[1:3] if project.calc_method == "ray" else STAGES[1:5]
+            if stage in cacheable and self.cache_hits:
                 state = "一部再利用" if self.calls[stage] else "再利用"
             rows.extend([(stage + " [s]", self.seconds[stage]),
                          (stage + " の状態", state),
@@ -192,7 +194,10 @@ def estimate(project, sources, pairs, info_file, *, sample=None, workers=1, rece
     trace = serial / (workers * efficiency)
     rest = None
     try:
-        if not int(previous["経路再利用の組数"]):
+        from project import CALC_METHODS
+        method = getattr(project, "calc_method", "image")
+        if (previous.get("計算方法", CALC_METHODS["image"]) == CALC_METHODS[method]
+                and not int(previous["経路再利用の組数"])):
             elapsed = float(previous["実測合計 [s]"])
             if "本計算前の準備 [s]" in previous:
                 after_trace = elapsed - float(previous["本計算前の準備 [s]"]) - float(previous["追跡 [s]"])

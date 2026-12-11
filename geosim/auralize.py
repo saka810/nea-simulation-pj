@@ -59,6 +59,7 @@ PAGE = os.path.join(HERE, "auralize.html")
 DRY_DIR = "ドライソース"
 AUDIO_EXTENSIONS = (".wav", ".mp3", ".flac", ".ogg", ".m4a")
 IR_SUFFIX = "ir.csv"
+RAY_IR_SUFFIX = pj.RESULT_FILES["ray_method_ir"]
 # 残響時間を代表させる帯域（中音域の平均）
 MID_BANDS = (500.0, 1000.0)
 # 画面から便りが途絶えてサーバを止めるまでの秒数（`--stay` で止めない）。
@@ -215,13 +216,18 @@ class Catalog:
             receiver = next((p for p in parts if is_receiver_folder(p)), "")
             source = next((p for p in parts if p != receiver), "")
             for name in files:
-                if not name.endswith(IR_SUFFIX):
+                suffix = next((end for end in (IR_SUFFIX, RAY_IR_SUFFIX)
+                               if name == end or name.endswith("_" + end)), None)
+                if suffix is None:
                     continue
-                stem = name[:-len(IR_SUFFIX)].rstrip("_")
+                stem = name[:-len(suffix)].rstrip("_")
+                condition = self._condition(stem)
+                if suffix == RAY_IR_SUFFIX:
+                    condition = (condition + "（音線法）") if condition else "音線法"
                 path = os.path.join(directory, name)
                 found.append({
                     "id": os.path.relpath(path, self.folder).replace("\\", "/"),
-                    "condition": self._condition(stem),
+                    "condition": condition,
                     "source": source,
                     "receiver": receiver,
                     "path": path,
@@ -296,7 +302,10 @@ class Catalog:
                 item = self.by_id.get(identifier)
             if item is None:
                 return identifier, None
-            rt_path = item["path"][:-len(IR_SUFFIX)] + "rt.csv"
+            path = item["path"]
+            suffix, rt = ((RAY_IR_SUFFIX, pj.RESULT_FILES["ray_method_rt"])
+                          if path.endswith(RAY_IR_SUFFIX) else (IR_SUFFIX, pj.RESULT_FILES["rt"]))
+            rt_path = path[:-len(suffix)] + rt
             frequencies, rows = table.read_frequency_table(rt_path)
             value = {key: mid_value(frequencies, rows.get(row))
                      for key, row in (("t20", "T20_s"), ("t30", "T30_s"),

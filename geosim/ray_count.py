@@ -1,4 +1,4 @@
-"""音線の本数を「計算したい時間の長さ」から決める（2026-10-21）。
+"""計算方法と虚像法の品質基準から推奨音線数を決める。
 
 豊田氏の修正版 backtrace_rev.f90（2026-10-19）の改善 3 に合わせたもの。
 
@@ -8,7 +8,7 @@
     k(t) = N r² / (4 (c t)²)
 
 1 本も届かなければその虚音源は見つからない。その確率は e^{-k}。
-そこで「応答の長さ t の時刻で k 本は届いてほしい」から本数を決める（同 式(9)）：
+そこで基準時刻 t に期待する命中数 k から本数を決める（同 式(9)）：
 
     N = 4 k (c t)² / r²
 
@@ -20,15 +20,23 @@
 応答の長さの時刻で期待値が 1 本を切ったら**精度が怪しい**と知らせ、
 期待値が 1 本になる時刻（それより後は見落としが多い）を必ず添える。
 """
+from dataclasses import dataclass
 import math
 
-AUTO = "auto"           # 応答の長さから決める
+AUTO = "auto"           # 計算方法ごとの推奨本数を使う
 MANUAL = "manual"       # 本数を指定する
 MODES = (AUTO, MANUAL)
 
-DEFAULT_HITS = 3.0      # 応答の長さの時刻で届いてほしい本数（修正版の既定）
+T30_END_DECAY_DB = 35.0  # T30 の回帰区間の下端（−35 dB）
+DEFAULT_HITS = 3.0      # 標準・厳密の期待値。1 − e^−3 ≈ 95% の経路を拾う
+FAST_HITS = 1.5         # 速い設定の期待値。1 − e^−1.5 ≈ 78% の経路を拾う
 # ★これを切ったら「精度が怪しい」。期待値 1 本＝見落とす確率 e^{-1} ≈ 37%
 DOUBTFUL_HITS = 1.0
+
+# 拡散音場での命中数の相対変動 1/√K を dB に換算すると約 4.34/√K。
+# 指標用は 10 ms で 30 本（約 0.8 dB）、可聴化用は 1 ms で 10 本を確保する。
+METRIC_BIN_SECONDS, METRIC_HITS = 0.010, 30
+AURALIZATION_BIN_SECONDS, AURALIZATION_HITS = 0.001, 10
 
 # ★★**反射回数の上限も応答の長さから決める**（2026-10-30。豊田氏の修正版 10-23 版の改善 7）。
 #   それまでは `nref` を定数（既定 120）で与えていたので、**小さい室では応答の長さまで
@@ -75,38 +83,127 @@ def miss_probability(hits):
     return math.exp(-hits)
 
 
+@dataclass(frozen=True)
+class ImageBasis:
+    """虚像法の自動音線数に使う時刻と命中数。"""
+
+    quality: str
+    time: float
+    hits: float = DEFAULT_HITS
+    fallback_reason: str = ""
+
+
+def image_basis(quality, max_time, statistical=None, unavailable_reason=""):
+    """最長帯域の統計残響時間から、虚像法の基準を選ぶ。"""
+    if quality == "strict":
+        return ImageBasis("strict", max_time)
+    times = () if statistical is None else statistical["eyring_knudsen"]
+    if unavailable_reason or not len(times) or not all(math.isfinite(t) and t > 0 for t in times):
+        reason = unavailable_reason or ("統計残響時間がありません" if statistical is None else
+                                        "有限で正の統計残響時間が出ない帯域があります")
+        return ImageBasis("strict", max_time, fallback_reason=reason)
+    time = (T30_END_DECAY_DB / 60.0) * max(times)
+    if time > max_time:
+        return ImageBasis("strict", max_time, fallback_reason="−35 dB の時刻が応答の長さを超えます")
+    return ImageBasis(quality, time, FAST_HITS if quality == "fast" else DEFAULT_HITS)
+
+
+def recommended_rays(method, volume, radius, max_time, hits=DEFAULT_HITS, sound_velocity=343.0,
+                     *, basis=None):
+    """選択した方式の推奨本数と自動設定値を返す。"""
+    from project import validate_calc_method
+
+    validate_calc_method(method)
+    if not all(math.isfinite(value) and value > 0 for value in (radius, max_time, sound_velocity)):
+        raise ValueError("受音球の半径・応答の長さ・音速は正の値にしてください")
+    result = {}
+    if method != "ray":
+        time, target = (basis.time, basis.hits) if basis is not None else (max_time, hits)
+        result["虚像法"] = rays_for(time, radius, target, sound_velocity)
+    if method != "image":
+        if volume is None or not math.isfinite(volume) or volume <= 0:
+            raise ValueError("音線法の推奨本数には正の室容積が必要です。モデルを読むか室容積を指定してください")
+        rate = math.pi * radius ** 2 * sound_velocity / volume
+        result["音線法 指標用"] = math.ceil(METRIC_HITS / (rate * METRIC_BIN_SECONDS))
+        result["音線法 可聴化用"] = math.ceil(AURALIZATION_HITS / (rate * AURALIZATION_BIN_SECONDS))
+    automatic = max(value for label, value in result.items() if label != "音線法 可聴化用")
+    return result, automatic
+
+
 class Plan:
     """使う音線の本数と、その見込み（期待値・見落とし・注意）。"""
 
-    def __init__(self, mode, rays, time, radius, hits_wanted, sound_velocity):
+    def __init__(self, mode, rays, time, radius, sound_velocity,
+                 method="image", recommendations=None, automatic=None, volume_missing=False,
+                 quality="standard", basis=None):
         self.mode = mode
         self.rays = int(rays)
         self.time = float(time)
         self.radius = float(radius)
-        self.hits_wanted = float(hits_wanted)
         self.sound_velocity = float(sound_velocity)
         self.hits = expected_hits(self.rays, self.time, self.radius, self.sound_velocity)
         self.one_hit_time = time_for_hits(self.rays, self.radius, 1.0, self.sound_velocity)
         self.miss = miss_probability(self.hits)
+        self.method = method
+        self.recommendations = recommendations or {}
+        self.automatic = automatic
+        self.volume_missing = volume_missing
+        self.quality = quality
+        self.basis = basis
 
     @property
     def doubtful(self):
-        """★精度が怪しいか（応答の長さの時刻で期待値が 1 本を切る）。"""
-        return self.hits < DOUBTFUL_HITS
+        """手動指定では応答の末尾で期待値が 1 本を切ったら注意する。"""
+        return self.mode == MANUAL and self.method != "ray" and self.hits < DOUBTFUL_HITS
 
     @property
     def mode_label(self):
-        return "自動（応答の長さから）" if self.mode == AUTO else "指定"
+        if self.mode != AUTO:
+            return "指定"
+        return "自動（方式別の推奨）"
+
+    @property
+    def strict_rays(self):
+        return rays_for(self.time, self.radius, DEFAULT_HITS, self.sound_velocity)
+
+    def basis_summary(self):
+        """虚像法の基準と、厳密を選んだ場合の虚像法の本数を示す。"""
+        if self.basis is None:
+            return None
+        from project import RAYS_QUALITIES
+
+        basis = self.basis
+        point = "応答の末尾" if basis.quality == "strict" else "−35 dB の時刻"
+        percent = (1.0 - miss_probability(basis.hits)) * 100
+        text = (f"音線数の基準：{RAYS_QUALITIES[basis.quality]}（{point} "
+                f"{basis.time:.4g} 秒で {percent:.0f}%）→ {self.recommendations['虚像法']:,} 本。"
+                f"厳密なら {self.strict_rays:,} 本")
+        if basis.fallback_reason:
+            text += f"（{RAYS_QUALITIES[self.quality]}から厳密に切替。{basis.fallback_reason}）"
+        return text
 
     def summary(self):
         """1 行で：本数・期待値・見落とし。"""
-        return (f"音線 {self.rays:,} 本（{self.mode_label}）／応答の長さ {self.time:g} s の時刻で"
+        text = f"音線 {self.rays:,} 本（{self.mode_label}）"
+        if self.recommendations:
+            text += "／推奨 " + "・".join(f"{label} {count:,} 本"
+                                            for label, count in self.recommendations.items())
+        if self.volume_missing:
+            text += "／室容積が不明のため音線法の推奨本数は算出できません"
+        if self.method == "ray":
+            return text
+        return (f"{text}／応答の長さ {self.time:g} s の時刻で"
                 f"届く本数の期待値 {self.hits:.2f} 本（見落とす確率 {self.miss * 100:.0f}%）／"
                 f"期待値が 1 本になる時刻 {self.one_hit_time:.2f} s")
 
     def warning(self):
         """精度が怪しいときの知らせ。怪しくなければ None。"""
         if not self.doubtful:
+            if self.mode == MANUAL and self.automatic is not None and self.rays < self.automatic:
+                return f"★指定した音線 {self.rays:,} 本は推奨 {self.automatic:,} 本を下回ります"
+            listen = self.recommendations.get("音線法 可聴化用")
+            if self.mode == MANUAL and listen is not None and self.rays < listen:
+                return f"★指定した音線 {self.rays:,} 本は可聴化用の推奨 {listen:,} 本を下回ります"
             return None
         need = rays_for(self.time, self.radius, DOUBTFUL_HITS, self.sound_velocity)
         return (f"★精度が怪しい：音線 {self.rays:,} 本では、{self.one_hit_time:.2f} s より後の"
@@ -123,14 +220,27 @@ class Plan:
                 ("応答の長さの時刻で届く本数の期待値", round(self.hits, 3)),
                 ("その時刻で見落とす確率 [%]", round(self.miss * 100, 1)),
                 ("届く本数の期待値が 1 本になる時刻 [s]", round(self.one_hit_time, 3))]
-        if self.mode == AUTO:
-            rows.insert(2, ("応答の長さの時刻で届いてほしい本数", self.hits_wanted))
-        if self.doubtful:
-            rows.append(("精度の注意", self.warning()))
+        if self.method == "ray":
+            rows = rows[:2]
+        if self.basis is not None:
+            from project import RAYS_QUALITIES
+
+            rows.extend([("音線数の設定基準（虚像法）", RAYS_QUALITIES[self.quality]),
+                         ("音線数の基準（虚像法）", RAYS_QUALITIES[self.basis.quality]),
+                         ("音線数の基準時刻 [s]", self.basis.time),
+                         ("基準時刻で届いてほしい本数", self.basis.hits),
+                         ("厳密の推奨音線数（虚像法）", self.strict_rays)])
+            if self.basis.fallback_reason:
+                rows.append(("厳密に切り替えた理由", self.basis.fallback_reason))
+        rows.extend((f"推奨音線数（{label}）", count) for label, count in self.recommendations.items())
+        if self.volume_missing:
+            rows.append(("音線法の推奨音線数", "室容積が不明のため算出不可"))
+        if (warning := self.warning()):
+            rows.append(("精度の注意", warning))
         return rows
 
 
-def plan(project, sound_velocity=None):
+def plan(project, sound_velocity=None, volume=None, *, statistical=None, unavailable_reason=""):
     """プロジェクトの設定から使う本数を決める。→ `Plan`"""
     if sound_velocity is None:
         from atmosphere import Atmosphere
@@ -140,10 +250,23 @@ def plan(project, sound_velocity=None):
     mode = getattr(project, "rays_mode", MANUAL) or MANUAL
     if mode not in MODES:
         raise ValueError(f"音線数の決め方が分かりません: {mode!r}（{' / '.join(MODES)}）")
-    hits_wanted = float(getattr(project, "rays_hits", None) or DEFAULT_HITS)
+    from project import validate_rays_quality
+
+    quality = validate_rays_quality(getattr(project, "rays_quality", "standard"))
     time, radius = float(project.max_time), float(project.radius)
-    if mode == AUTO:
-        rays = rays_for(time, radius, hits_wanted, sound_velocity)
+    method = getattr(project, "calc_method", "image")
+    basis = (image_basis(quality, time, statistical, unavailable_reason)
+             if mode == AUTO and method != "ray" else None)
+    hits_wanted = (float(getattr(project, "rays_hits", None) or DEFAULT_HITS)
+                   if mode == MANUAL and method != "ray" else DEFAULT_HITS)
+    volume_missing = (mode == MANUAL and method != "image" and
+                      (volume is None or not math.isfinite(volume) or volume <= 0))
+    if volume_missing and method == "ray":
+        recommendations, automatic = {}, None
     else:
-        rays = int(project.rays)
-    return Plan(mode, rays, time, radius, hits_wanted, sound_velocity)
+        recommendations, automatic = recommended_rays(
+            "image" if volume_missing else method, volume, radius, time, hits_wanted, sound_velocity,
+            basis=basis)
+    rays = automatic if mode == AUTO else int(project.rays)
+    return Plan(mode, rays, time, radius, sound_velocity,
+                method, recommendations, automatic, volume_missing, quality, basis)

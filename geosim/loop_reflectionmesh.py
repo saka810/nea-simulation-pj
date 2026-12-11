@@ -52,7 +52,7 @@ import receiver_sphere as rs
 # ------------------------------------------------------------------------------
 def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_radius,
          recorder=None, ray_chunk=20000, two_sided=False, progress=None,
-         max_length=None, stats=None, workers=1, pool=None):
+         max_length=None, stats=None, workers=1, pool=None, *, receive_hits=False):
     """音線追跡。
 
     引数:
@@ -97,6 +97,8 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
         list[list[int]] 受音した経路ごとの反射面 ID 履歴（元コード traceff 相当）
         反射した順に面 ID が並ぶ。**反射回数 = len(history)**。
         直接音（無反射）で受音した経路は空リストになる。
+        receive_hits=True のときは (履歴, ReceiveHits) を返す。
+        距離・弦長・音線番号は履歴と同じ順で、複数点の入れ子も同じ形になる。
 
         【番兵 -1 について】2026-08-14 に廃止（TODO A-9）。
         元コードは `tractmp(0) = -1`、`tractmp(k+1) = jtmp` と 1 つずらして詰めており、
@@ -124,6 +126,7 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
     ray_ids = np.tile(np.arange(n_direction), len(sources))
 
     results = [[[] for _ in receivers] for _ in sources]
+    hits = [[[] for _ in receivers] for _ in sources] if receive_hits else None
 
     # 音線を塊に分けて処理する。1 塊のなかは配列演算なので Python のループが回らない
     step = max(1, int(ray_chunk))
@@ -134,7 +137,7 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
         workers = 1
     if workers > 1 and total > 1:
         args = (origins, receivers, directions, ray_ids, ray_source, nref, mesh,
-                sphere_radius, results, recorder, max_length, stats, step, progress)
+                sphere_radius, results, recorder, max_length, stats, step, progress, hits)
         if pool is None:
             with parallel.RunPool(workers, mesh, faces=faces) as local:
                 _trace_parallel(local, *args)
@@ -147,13 +150,32 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
                          directions[start:stop], ray_ids[start:stop],
                          ray_source[start:stop],
                          nref, mesh, faces, sphere_radius, results, recorder,
-                         max_length=max_length, stats=stats)
+                         max_length=max_length, stats=stats, hits=hits)
             if progress is not None:
                 progress(stop / total)
 
-    if one_source:
-        return results[0][0] if one_receiver else results[0]
-    return [r[0] for r in results] if one_receiver else results
+    def shape(rows):
+        if one_source:
+            return rows[0][0] if one_receiver else rows[0]
+        return [r[0] for r in rows] if one_receiver else rows
+
+    if hits is not None:
+        hits = [[ReceiveHits.from_rows(rows) for rows in source] for source in hits]
+        return shape(results), shape(hits)
+    return shape(results)
+
+
+class ReceiveHits:
+    """反射履歴と同じ順の、到達距離・球内通過距離・出射音線番号。"""
+
+    def __init__(self, distance, chord, ray_id):
+        self.distance = np.asarray(distance, dtype=float)
+        self.chord = np.asarray(chord, dtype=float)
+        self.ray_id = np.asarray(ray_id, dtype=np.int64)
+
+    @classmethod
+    def from_rows(cls, rows):
+        return cls(*zip(*rows)) if rows else cls([], [], [])
 
 
 class _RecorderEvents:
@@ -181,8 +203,9 @@ class _RecorderEvents:
 
 
 def _trace_job(faces, _absorption, group, origins, receivers, directions, ray_ids,
-               sources, n_sources, nref, radius, max_length, selected):
+               sources, n_sources, nref, radius, max_length, selected, receive_hits):
     results = [[[] for _ in receivers] for _ in range(n_sources)]
+    hits = [[[] for _ in receivers] for _ in range(n_sources)] if receive_hits else None
     stats = {}
     recorder = None if selected is None else _RecorderEvents(selected)
     # ★ワーカーの中でさらに小さく刻む（`parallel.ray_piece`）。交差判定の一時配列を
@@ -195,24 +218,30 @@ def _trace_job(faces, _absorption, group, origins, receivers, directions, ray_id
             recorder.selected = selected[part]
         _trace_chunk(origins[part], receivers, directions[part], ray_ids[part], sources[part],
                      nref, None, faces, radius, results, recorder,
-                     max_length=max_length, stats=stats)
-    return group, results, stats, () if recorder is None else recorder.events
+                     max_length=max_length, stats=stats, hits=hits)
+    return group, results, hits, stats, () if recorder is None else recorder.events
 
 
 def _trace_parallel(pool, origins, receivers, directions, ray_ids, sources, nref, mesh,
-                    radius, results, recorder, max_length, stats, step, progress):
+                    radius, results, recorder, max_length, stats, step, progress, hits):
     total = len(directions)
     tasks = ((stop - start, (group, origins[start:stop], receivers, directions[start:stop],
                             ray_ids[start:stop], sources[start:stop], len(results),
                             nref, radius, max_length,
-                            None if recorder is None else recorder.recording_mask(ray_ids[start:stop])))
+                            None if recorder is None else recorder.recording_mask(ray_ids[start:stop]),
+                            hits is not None))
              for group, start, stop in parallel.chunks(total, step, pool.workers))
     for _, parts in groupby(pool.map(_trace_job, tasks, total, progress), key=lambda part: part[0]):
         combined = [[[] for _ in receivers] for _ in results]
-        for _, histories, counts, events in parts:
+        combined_hits = [[[] for _ in receivers] for _ in results] if hits is not None else None
+        for _, histories, received, counts, events in parts:
             for dest, rows in zip(combined, histories):
                 for paths, additions in zip(dest, rows):
                     paths.extend(additions)
+            if combined_hits is not None:
+                for dest, rows in zip(combined_hits, received):
+                    for dest_hits, additions in zip(dest, rows):
+                        dest_hits.extend(additions)
             if stats is not None:
                 for key, value in counts.items():
                     stats[key] = stats.get(key, 0) + value
@@ -220,12 +249,18 @@ def _trace_parallel(pool, origins, receivers, directions, ray_ids, sources, nref
                 if name == "add_reflection":
                     args += (mesh[args[1]],)
                 getattr(recorder, name)(*args, **kwargs)
-        for dest, rows in zip(results, combined):
-            for paths, additions in zip(dest, rows):
+        for source, (dest, rows) in enumerate(zip(results, combined)):
+            for receiver, (paths, additions) in enumerate(zip(dest, rows)):
                 # 元の塊の中では反射回数順。同じ回数の中では元の音線番号順。
                 # （安定な並べ替えなので、刻んだ順＝音線番号順は保たれる）
-                additions.sort(key=len)
-                paths.extend(additions)
+                if hits is None:
+                    additions.sort(key=len)
+                    paths.extend(additions)
+                else:
+                    order = sorted(range(len(additions)), key=lambda index: len(additions[index]))
+                    paths.extend(additions[index] for index in order)
+                    received = combined_hits[source][receiver]
+                    hits[source][receiver].extend(received[index] for index in order)
 
 
 def sample_reflections(soundsource_point, soundray_list, mesh, max_length,
@@ -376,7 +411,7 @@ def report_stats(stats, nref, limited=True):
 
 def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
                  nref, mesh, faces, sphere_radius, results, recorder,
-                 max_length=None, stats=None, probe=None):
+                 max_length=None, stats=None, probe=None, hits=None):
     """音線の塊 1 つぶんを追跡する。処理の順序は元コードと同じ。
 
     `receivers` は (R,3)、`ray_origins` は音線ごとの出発点 (A,3)、
@@ -443,18 +478,26 @@ def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
         if probe is not None:
             receive_start = perf_counter()
         for r, receiver in enumerate(receivers):
-            inside = rs.inside_sphere_batch(sphere_radius, direction_alive, origin_alive,
-                                            receiver, min_distance)
+            received = rs.inside_sphere_batch(sphere_radius, direction_alive, origin_alive,
+                                               receiver, min_distance, geometry=hits is not None)
+            if hits is not None:
+                inside, along, chord = received
+            else:
+                inside = received
             if max_length is not None:
                 # ★応答の長さの外で受音したものは数えない（修正版 424 行と同じ条件）
-                along = np.einsum("ij,ij->i", direction_alive, receiver[None, :] - origin_alive)
-                along = np.clip(along, 0.0, min_distance)
+                if hits is None:
+                    along = np.einsum("ij,ij->i", direction_alive, receiver[None, :] - origin_alive)
+                    along = np.clip(along, 0.0, min_distance)
                 inside &= travelled[alive] + along - sphere_radius <= max_length
             for local in np.nonzero(inside)[0]:
                 ray = alive[local]
                 # 受音経路として保存（元コード 666〜669行 traceff への書き込み）
                 results[int(ray_source[ray])][r].append(
                     history[ray, :depth[ray]].tolist())
+                if hits is not None:
+                    hits[int(ray_source[ray])][r].append(
+                        (travelled[ray] + along[local], chord[local], ray_ids[ray]))
                 if recorded[ray]:
                     recorder.mark_receive(k, ray_index=int(ray_ids[ray]))
         if probe is not None:
@@ -465,10 +508,11 @@ def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
         termination[alive[~collision]] = "no_hit"
         counts["escaped"] += int(np.count_nonzero(~collision))
 
+        if max_length is not None or hits is not None:
+            travelled[alive[collision]] += min_distance[collision]
         if max_length is not None:
             # ★次の区間の始点が応答の長さに当たる距離を超えたら追跡をやめる
             #   （修正版 438 行。その先で受音しても応答の外なので使わない）
-            travelled[alive[collision]] += min_distance[collision]
             over = np.zeros(len(alive), dtype=bool)
             over[collision] = travelled[alive[collision]] - sphere_radius > max_length
             termination[alive[over]] = "length"

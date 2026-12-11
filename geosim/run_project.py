@@ -127,12 +127,46 @@ def _stem_is_named(project):
     return bool(stem) and stem not in pj.DEFAULT_CONDITION_STEMS
 
 
-def _freeze_ray_count(project, verbose=True):
+def _ray_plan_for(project, model, *, has_opening=False):
+    """本計算と設定画面で同じ吸音率・大気条件から音線数を決める。"""
+    import ray_count as rc
+
+    air = Atmosphere(temperature=project.temperature, humidity=project.humidity,
+                     pressure=project.pressure)
+    volume = project.volume
+    if volume is None and model is not None and model.volume is not None:
+        volume = abs(model.volume)
+    statistics, reason = None, ""
+    if project.rays_mode == rc.AUTO and project.calc_method != "ray" and project.rays_quality != "strict":
+        if model is None:
+            reason = "モデルがありません"
+        elif has_opening or _closed_expected(project) is False or model.free_edges:
+            reason = "モデルが開いています"
+        elif volume is None or not np.isfinite(volume) or volume <= 0:
+            reason = model.volume_note or "正の室容積がありません"
+        elif not model.mesh:
+            reason = "吸音面がありません"
+        elif any(face.material not in model.layer_materials for face in model.mesh):
+            # DXF 読込時の代用値 0.1 から本数を減らさない。
+            reason = "吸音率が未設定の面があります"
+        else:
+            import absorption as ab
+            import reverberation as rv
+
+            frequencies = ab.frequency_bands(project.band_number, project.band_width, project.band_start)
+            statistics = rv.statistical_reverberation(
+                model.mesh, volume, frequencies=frequencies, atmosphere=air,
+                convert_to_random=ct.reflection_model(project) == "impedance", verbose=False)
+    return rc.plan(project, air.sound_velocity, volume, statistical=statistics,
+                   unavailable_reason=reason), statistics
+
+
+def _freeze_ray_count(project, model, verbose=True, *, has_opening=False):
     """**この実行で使う音線の本数を、計算を始める前に確定させる**（2026-10-21）。
 
-    `rays_mode` が `auto` なら応答の長さから本数を決め（`ray_count.plan`）、
+    `rays_mode` が `auto` なら方式別の推奨から本数を決め（`ray_count.plan`）、
     `project.rays` に焼き付ける。`manual` なら指定の本数のまま。
-    ★どちらでも、応答の長さの時刻で届く本数の期待値が 1 本を切れば
+    ★手動指定で、応答の長さの時刻で届く本数の期待値が 1 本を切れば
       「**精度が怪しい**」と知らせる（2026-10-21 ユーザー指示）。
 
     ★`save()` のあとに呼ぶ（自動で決めた本数を設定として残さない）。
@@ -140,8 +174,12 @@ def _freeze_ray_count(project, verbose=True):
     """
     import ray_count as rc
 
-    plan = rc.plan(project)
+    plan, project._ray_statistics = _ray_plan_for(project, model, has_opening=has_opening)
     project.rays = plan.rays
+    if (basis := plan.basis_summary()):
+        print(f"[run] {basis}")
+        if project.rays_hits not in (None, rc.DEFAULT_HITS):
+            print("[run] 自動音線数は rays_quality の基準を使います。旧設定の rays_hits は手動指定時の推奨表示に使います")
     if verbose:
         print(f"[run] {plan.summary()}")
         warning = plan.warning()
@@ -255,6 +293,8 @@ def run(project, verbose=True, make_figures=True, progress=None,
 
 
 def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, resources):
+    pj.validate_calc_method(project.calc_method)
+    pj.validate_rays_quality(project.rays_quality)
     cores = parallel.logical_cores()
     workers = parallel.resolve(project.cpu_mode, project.cpu_count, cores)
     # ★音源・受音点の形を**保存や計算の前に**確かめる（2 点以上を書いた設定を
@@ -264,6 +304,17 @@ def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, r
     project.ensure_dirs()
     grid_enabled = receiver_grid.enabled(project)
     opening_spec = opening_flux.read(project)
+    if project.calc_method != "image" and (
+            grid_enabled or opening_spec is not None or project.direct_only
+            or (project.nref_mode == "manual" and project.nref == 0)):
+        raise ValueError("音線法は受音点格子・開口・直接音のみと併用できません。計算方法を虚像法にしてください")
+    if project.calc_method != "image" and (
+            not np.isfinite(project.ray_echogram_bin_ms) or project.ray_echogram_bin_ms <= 0):
+        raise ValueError("音線法のエコーグラムの時間刻みは正の値にしてください")
+    if verbose:
+        print(f"[run] 計算方法 {pj.CALC_METHODS[project.calc_method]}")
+    if project.calc_method != "image" and os.path.isfile(project.path("散乱係数.csv")):
+        print("[音線法] 散乱係数.csv は別追跡の音線エコーグラム用です。今回の音線法は鏡面反射で計算します")
     for name, default in pj.DEFAULTS.items():
         value = getattr(project, name)
         if type(default) is bool and type(value) is not bool:
@@ -282,6 +333,7 @@ def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, r
     timing = project._timing = StageTimes()
     project._workbooks = []
     project._receiver_counts = {}
+    project._keep_ray_hits = not grid_enabled and opening_spec is None
     if grid_enabled:
         project.receiver = None  # この実行の受音点は格子。元の設定は親が保持する。
     _warn_stale_points(project, verbose=verbose)
@@ -290,12 +342,14 @@ def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, r
         project.direct_only = True
     if project.direct_only and project.ray_echogram:
         print("[run] 直接音のみのため、反射を評価する音線エコーグラムは出力しません")
-    if not project.direct_only:
-        _freeze_ray_count(project, verbose=verbose)
-
+    project._keep_ray_hits &= not project.direct_only
     dxf = project.dxf_path
     if not dxf or not os.path.exists(dxf):
         raise FileNotFoundError(f"DXF が見つかりません: {project.dxf!r}")
+    model = _model_for(project)
+    if not project.direct_only:
+        project._ray_plan = _freeze_ray_count(project, model, verbose=verbose,
+                                              has_opening=opening_spec is not None)
     if opening_spec is not None:
         model = _model_for(project)
         project._openings = opening_flux.prepare(model, opening_spec, _assignment_for(project))
@@ -331,7 +385,6 @@ def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, r
         echo.validate(project.rays if project.ray_echogram_rays is None else project.ray_echogram_rays,
                       project.ray_echogram_seed, project.radius, project.max_time, project.ray_echogram_bin_ms)
     timing.cpu_label = parallel.CPU_LABELS[project.cpu_mode]
-    model = _model_for(project)
     sources = _sources(project, model)
     if not sources:
         raise ValueError("音源を指定するか DXF に src 点を置いてください")
@@ -517,11 +570,12 @@ def _run_sources(project, sources, verbose=True, make_figures=True,
     import source_attributes as sa
     sa.write_snapshot(project.result_path("source_attributes"), project._source_attributes)
     mixed_dirs = []
-    try:
-        mixed_dirs = sx.write_all(project, verbose=verbose)
-    except Exception as error:      # 合成が作れなくても音源ごとの結果は残る
-        print(f"[run] 合成（音源のまとめ方）を作れませんでした: "
-              f"{type(error).__name__}: {error}")
+    if project.calc_method != "ray":
+        try:
+            mixed_dirs = sx.write_all(project, verbose=verbose)
+        except Exception as error:      # 合成が作れなくても音源ごとの結果は残る
+            print(f"[run] 合成（音源のまとめ方）を作れませんでした: "
+                  f"{type(error).__name__}: {error}")
     shelves = [f"src{i + 1}" for i in range(len(sources))]
     shelves.extend(dict.fromkeys(os.path.basename(os.path.dirname(path)) for path in mixed_dirs))
     return {**results[0], "sources": sources, "source_results": results, "shelves": shelves}
@@ -537,7 +591,9 @@ def _sub_source(project, order, point):
     sub._workbooks = getattr(project, "_workbooks", None)
     sub._receiver_counts = getattr(project, "_receiver_counts", None)
     sub._reflection_model = getattr(project, "_reflection_model", None)
+    sub._ray_statistics = getattr(project, "_ray_statistics", None)
     sub._scattering = getattr(project, "_scattering", None)
+    sub._keep_ray_hits = getattr(project, "_keep_ray_hits", False)
     sub.source = np.asarray(point, dtype=float).tolist()
     sub._emitter = getattr(project, "_source_attributes", {}).get(f"src{order + 1}")
     sub.source_index = order + 1
@@ -569,7 +625,8 @@ def _run_source(project, verbose=True, make_figures=True, progress=None,
             bin_ms=project.ray_echogram_bin_ms, seed=project.ray_echogram_seed,
             reflection_model=project._reflection_model, two_sided=project.two_sided)
         for k, item in enumerate(pairs):
-            measures = (item["reverberation"] or {}).get("measures", {})
+            measures = ((item["reverberation"] or {}).get("measures", {})
+                        if project.calc_method != "ray" else {})
             echo.write(_sub_project(project, k), frequencies, fluence[k], hits[k],
                        effective[k], reference, measures)
         project._timing.echogram_rays += count
@@ -580,6 +637,8 @@ def _run_source(project, verbose=True, make_figures=True, progress=None,
 def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths, write_points):
     """**音源 1 点ぶん**の計算（受音点は全部）。従来の `run()` の中身。"""
     receivers = _receivers(project)
+    if project.calc_method != "image":
+        project._ray_context = {}
     openings = getattr(project, "_openings", None)
     if openings is not None:
         project.ensure_dirs()
@@ -644,11 +703,13 @@ def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths,
     if openings is not None:
         for patch in openings.patches:
             trace_points.extend(patch.points)
-    traced, recorder = None, None
+    traced, hit_data, recorder = None, None, None
     if not project.direct_only:
         if verbose:
             print(f"[run] 受音判定 {len(trace_points)} 点ぶんの音線追跡を1回で行います")
         traced, recorder = _trace_once(project, trace_points, verbose=verbose, progress=progress)
+        if traced is not None and getattr(project, "_keep_ray_hits", False):
+            traced, hit_data = traced
 
     results, shared_statistical = [], getattr(project, "_statistical", None)
     for k, point in enumerate(receivers):
@@ -664,6 +725,7 @@ def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths,
                                 make_figures=make_figures,
                                 head_azimuth=project.head_azimuth_for(k),
                                 traced_history=None if traced is None else traced[k],
+                                traced_hits=None if hit_data is None else hit_data[k],
                                 reuse_paths=False,
                                 statistical_result=shared_statistical,
                                 progress=_prefixed(progress,
@@ -721,6 +783,7 @@ def _opening_results(project, model, source, traced, offset, progress):
             traced_history=None if traced is None else traced[offset + index],
             direct_only=project.direct_only, impulse_method=project.impulse_method, max_time=project.max_time,
             statistical=first and project.statistical, statistical_result=statistics, volume=project.volume,
+            statistical_estimate=getattr(project, "_ray_statistics", None),
             room_filename=project.result_path("room") if first else None,
             clarity=False, reuse_paths=False, timing=project._timing)
         if first:
@@ -748,7 +811,7 @@ def _paths_ready(project, receivers, verbose=True):
     try:
         for index in range(len(receivers)):
             sub = _sub_project(project, index)
-            if not os.path.exists(sub.paths_cache()):
+            if project.calc_method == "image" and not os.path.exists(sub.paths_cache()):
                 if verbose:
                     print(f"[run] 受音点 {index + 1} の経路が無いので"
                           f"音線追跡から回します")
@@ -772,6 +835,11 @@ def _paths_ready(project, receivers, verbose=True):
             mark = pc.fingerprint(mesh, faces, source, point, project.rays,
                                   project.nref, project.radius, project.two_sided,
                                   air.sound_velocity * project.max_time, placement)
+            if project.calc_method != "image":
+                if pc.load_ray_hits(sub.existing_result_path("ray_paths"), mark,
+                                    legacy=sub.paths_cache(), verbose=verbose, check_only=True) is None:
+                    return False
+                continue
             # ★測定点を全部渡す。位置が合わないとき「並びが入れ替わっただけ」
             #   かどうかを見て対処法を添えてもらう（2026-09-20。不具合報告 ⑯）
             known = {"source": list(model.source_points or []),
@@ -880,8 +948,8 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
 
     > 複数条件やる場合、一括で回せると嬉しいです。
 
-    経路（反射面の並びと入射角）は吸音に依らないので、**1 つ目の条件で
-    音線追跡まで済ませれば、2 つ目以降はエネルギーの掛け算だけ**で終わる（F-9）。
+    経路（反射面の並びと入射角）は吸音に依らない。自動音線数などの追跡条件が
+    同じなら、2 つ目以降は経路を使い回してエネルギーを掛け直す（F-9）。
     実測（研修室・受音点 5 点）で 1 条件目 10 分 → 2 条件目以降 数十秒。
 
     引数:
@@ -944,6 +1012,9 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
     # ★★**音源は書き戻さない**（2026-09-20。不具合報告 ⑲）。書き戻すと次の実行で
     #   `_sources()` がそれを DXF より優先し、CAD で音源を動かしても効かなくなる
     project.save()
+    if project.calc_method == "ray":
+        print("[run] 音線法の一括結果は条件ごとの CSV・Excel に出力しました")
+        return {"conditions": done, "results": results, "comparison": None, "comparisons": {}}
 
     # 条件を横に並べた比較表。**全条件が終わってから**でないと作れない。
     # ★★**音源ごとの棚も回す**（2026-09-20）。音源が 2 点以上あると結果は
@@ -1082,12 +1153,16 @@ def write_run_info(project, elapsed=None, conditions=None, verbose=True, reflect
         rows.append(("回した条件の数", conditions))
     # ★音線数の決め方と見込み（期待値・見落とし・精度の注意）も残す（2026-10-21）
     try:
-        import ray_count as rc
         if not project.direct_only:
-            rows += rc.plan(project).rows()
+            plan = getattr(project, "_ray_plan", None)
+            if plan is None:
+                model = _model_for(project) if project.dxf_path and os.path.isfile(project.dxf_path) else None
+                plan, _ = _ray_plan_for(project, model, has_opening=opening_flux.read(project) is not None)
+            rows += plan.rows()
     except Exception as error:      # 見込みが出せなくても本数だけは残す
         print(f"[run] 音線数の見込みを出せませんでした: {type(error).__name__}: {error}")
         rows.append(("音線数", project.rays))
+    rows.append(("計算方法", pj.CALC_METHODS[project.calc_method]))
     nref_auto = getattr(project, "nref_mode", "manual") == "auto"
     rows += [("最大反射回数", 0 if project.direct_only else project.nref),
              ("最大反射回数の決め方",
@@ -1203,6 +1278,8 @@ def _write_summaries(project, verbose=True):
     残響時間には理論値（統計残響式）も同じ表に入れる。
     まとめだけ作り直したいときは `python summary.py <プロジェクト>`。
     """
+    if project.calc_method == "ray":
+        return
     try:
         import summary as sm
         sm.write_all(project, verbose=verbose)
@@ -1252,6 +1329,8 @@ def _trace_once(project, receivers, verbose=True, progress=None):
             import source_placement as spl
             rays = spl.hemisphere(rays, placement.normal)
             source = placement.point
+        if project.calc_method != "image":
+            project._ray_context["directions"] = rays
         emitter = getattr(project, "_emitter", None)
         frequencies = ab.frequency_bands(project.band_number, project.band_width, project.band_start)
         recorder = RayRecorder(total_rays=project.rays,
@@ -1278,7 +1357,8 @@ def _trace_once(project, receivers, verbose=True, progress=None):
                             progress=(lambda f: progress("音線追跡（共有）", f))
                             if progress else None,
                             max_length=velocity * project.max_time, stats=trace_stats,
-                            workers=timing.workers, pool=timing.pool)
+                            workers=timing.workers, pool=timing.pool,
+                            receive_hits=getattr(project, "_keep_ray_hits", False))
         lr.report_stats(trace_stats, project.nref)
         print("音線軌跡:", recorder.summary())
         # ★軌跡の保存は**呼び出し側が `_run_one` のあとで**行う。
@@ -1287,6 +1367,8 @@ def _trace_once(project, receivers, verbose=True, progress=None):
     except parallel.ParallelError:
         raise
     except Exception as error:      # 何かあっても従来どおり受音点ごとに追跡できる
+        if project.calc_method != "image":
+            raise
         print(f"[run] 音線追跡の共有に失敗したので受音点ごとに追跡します: "
               f"{type(error).__name__}: {error}")
         return None, None
@@ -1373,9 +1455,12 @@ def _sub_project(project, index):
     sub._workbooks = getattr(project, "_workbooks", None)
     sub._receiver_counts = getattr(project, "_receiver_counts", None)
     sub._reflection_model = getattr(project, "_reflection_model", None)
+    sub._ray_statistics = getattr(project, "_ray_statistics", None)
     sub._emitter = getattr(project, "_emitter", None)
     sub._openings = getattr(project, "_openings", None)
     sub._placement = getattr(project, "_placement", None)
+    sub._ray_context = getattr(project, "_ray_context", None)
+    sub._keep_ray_hits = getattr(project, "_keep_ray_hits", False)
     sub.head_azimuth = project.head_azimuth_for(index)
     sub.receiver_index = index + 1
     # ★音源の棚（`結果/srcM/`）は引き継ぐ（不具合報告 ⑨）。
@@ -1389,7 +1474,7 @@ def _sub_project(project, index):
 
 
 def _run_one(project, receiver, verbose=True, make_figures=True,
-             head_azimuth=None, traced_history=None,
+             head_azimuth=None, traced_history=None, traced_hits=None,
              reuse_paths=True, statistical_result=None, progress=None):
     project.ensure_dirs()
     # 前回の結果を消してから回す。条件を変えたときに古いファイルが残っていると、
@@ -1448,6 +1533,12 @@ def _run_one(project, receiver, verbose=True, make_figures=True,
         flip_faces=flip_faces,
         face_materials=face_materials,
         traced_history=traced_history,
+        traced_hits=traced_hits,
+        calc_method=project.calc_method,
+        ray_context=getattr(project, "_ray_context", None),
+        ray_paths_filename=project.existing_result_path("ray_paths")
+        if getattr(project, "_keep_ray_hits", False) else None,
+        ray_bin_ms=project.ray_echogram_bin_ms,
         atmosphere=Atmosphere(temperature=project.temperature,
                               humidity=project.humidity,
                               pressure=project.pressure),
@@ -1472,6 +1563,7 @@ def _run_one(project, receiver, verbose=True, make_figures=True,
         reuse_paths=reuse_paths,
         # 統計残響式は受音点に依らない。2 点目以降は 1 点目の結果を使う
         statistical_result=statistical_result,
+        statistical_estimate=getattr(project, "_ray_statistics", None),
         source_power_db=project.source_power_db,
         noise_level_db=project.noise_level_db,
         statistical=project.statistical,
@@ -1479,6 +1571,12 @@ def _run_one(project, receiver, verbose=True, make_figures=True,
         impulse_method=getattr(project, "impulse_method", "fast"),
         progress=progress,
     )
+    ray_result = results.get("ray_method")
+    if ray_result is not None:
+        import ray_method
+
+        timing = getattr(project, "_timing", None) or StageTimes()
+        timing.call("音線法出力", ray_method.write, project, ray_result, results["frequencies"])
 
     # 実際に使った条件を材料条件表に書き戻す（受音点ごとに繰り返さない）
     if project.receiver_index in (None, 1) and results.get("model") is not None:
@@ -1487,7 +1585,11 @@ def _run_one(project, receiver, verbose=True, make_figures=True,
     if make_figures:
         if progress is not None:
             progress("図を書き出し中", None)
-        written = plots.save_all(project, results, verbose=verbose)
+        written = (plots.save_all(project, results, verbose=verbose)
+                   if project.calc_method != "ray" else [])
+        if ray_result is not None:
+            written += plots.save_all(project, {**ray_result, "frequencies": results["frequencies"]},
+                                      verbose=verbose, prefix="音線法_")
         if verbose:
             print(f"[run] 図を {len(written)} 枚書き出しました → {project.figure_dir()}")
 
@@ -1890,9 +1992,17 @@ def main():
     p.add_argument("--cpu-mode", choices=tuple(parallel.CPU_LABELS),
                    help="使うコア数の決め方（既定: 全コアの半分）")
     p.add_argument("--cpu-count", type=int, help="使うコア数を整数で指定する")
+    p.add_argument("--calc-method", choices=tuple(pj.CALC_METHODS),
+                   help="計算方法（image: 虚像法、ray: 音線法、both: 両方）")
+    p.add_argument("--rays-quality", choices=tuple(pj.RAYS_QUALITIES),
+                   help="虚像法の自動音線数の基準（standard: 標準、fast: 速い、strict: 厳密）")
     a = p.parse_args()
 
     project = pj.Project.load(a.folder)
+    if a.calc_method is not None:
+        project.calc_method = a.calc_method
+    if a.rays_quality is not None:
+        project.rays_quality = a.rays_quality
     if a.cpu_count is not None:
         project.cpu_count = a.cpu_count
         project.cpu_mode = "manual"
