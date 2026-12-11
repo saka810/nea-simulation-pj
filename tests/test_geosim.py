@@ -9753,6 +9753,60 @@ def test_parallel_calculation():
           and all(a < b for a, b in zip(split[5], split[5][1:])))
 
 
+def test_single_point_setting():
+    print("\n[83] project.json の音源・受音点は 1 点（2 点以上は理由を告げて止める）")
+    import json
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    import project as pj
+    import run_project as rp
+
+    check("None はそのまま（DXF の点を使う）", pj.single_point(None, "receiver") is None)
+    for value in ([1.0, 2.0, 3.0], [[1.0, 2.0, 3.0]], (1, 2, 3), np.array([1.0, 2.0, 3.0])):
+        point = pj.single_point(value, "receiver")
+        check(f"1 点 {value!r} を (3,) で返す",
+              point.shape == (3,) and point.tolist() == [1.0, 2.0, 3.0])
+    for key, value, word in (("receiver", [[1, 2, 3], [4, 5, 6]], "rec レイヤ"),
+                             ("receiver", [1, 2, 3, 4, 5, 6], "6 個"),
+                             ("source", [[1, 2, 3], [4, 5, 6]], "src レイヤ"),
+                             ("source", [1.0, 2.0], "2 個"),
+                             ("receiver", [1.0, float("nan"), 3.0], "数値でない"),
+                             ("receiver", "abc", "1 点")):
+        try:
+            pj.single_point(value, key)
+        except ValueError as error:
+            check(f"{key} = {value!r} を理由つきで拒否", word in str(error), str(error)[:60])
+        else:
+            check(f"{key} = {value!r} を理由つきで拒否", False)
+
+    with TemporaryDirectory() as folder:
+        Path(folder, "project.json").write_text(json.dumps(
+            {"dxf": "x.dxf", "receiver": [[1, 2, 3], [4, 5, 6]]}), encoding="utf-8")
+        project = pj.Project.load(folder)
+        before = Path(folder, "project.json").read_text(encoding="utf-8")
+        try:
+            project.save()
+        except ValueError:
+            saved = False
+        else:
+            saved = True
+        check("2 点書いた設定は保存で止まり、ファイルを潰さない",
+              not saved and Path(folder, "project.json").read_text(encoding="utf-8") == before)
+        try:
+            rp.run(project, verbose=False, make_figures=False, save_settings=False)
+        except ValueError as error:
+            check("計算の頭で止まる（保存しない設定でも）", "rec レイヤ" in str(error))
+        except Exception as error:
+            check("計算の頭で止まる（保存しない設定でも）", False, f"{type(error).__name__}: {error}")
+        else:
+            check("計算の頭で止まる（保存しない設定でも）", False)
+        project.receiver = [1.0, 2.0, 3.0]
+        project.save()
+        check("1 点なら保存でき、3 個の数字で残る",
+              json.loads(Path(folder, "project.json").read_text(encoding="utf-8"))["receiver"]
+              == [1.0, 2.0, 3.0])
+
+
 def benchmark_parallel():
     """この PC の並列効率を求める。同一の追跡結果と 1 コア比も確認する。"""
     from time import perf_counter
@@ -9828,7 +9882,8 @@ def main():
                test_source_attributes, test_grid_and_direct, test_opening_flux, test_wedge_absorber, test_wedge_room,
                test_ray_echogram, test_sectioned_material_values, test_cli_progress, test_review_regressions,
                test_material_frequencies, test_seat_distribution, test_octave_nominal_bands,
-               test_ray_recording_selection, test_parallel_calculation):
+               test_ray_recording_selection, test_parallel_calculation,
+               test_single_point_setting):
         fn()
 
     failed = [name for name, ok in _results if not ok]

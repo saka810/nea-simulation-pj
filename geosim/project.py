@@ -278,6 +278,34 @@ DEFAULTS = {
 }
 
 
+_POINT_LABELS = {"source": ("音源", "src"), "receiver": ("受音点", "rec")}
+
+
+def single_point(value, key):
+    """`project.json` の `source`／`receiver` を **1 点 (3,)** として確かめて返す。
+
+    ★ここに書けるのは 1 点だけ（複数の点は DXF の src／rec レイヤに置く約束）。
+      2 点以上を書くと、保存のときに 6 個の数字へ黙って潰れ、計算の途中で
+      配列の形が合わないエラーになっていた（2026-12-11。大規模アリーナの試算で発覚）。
+      形が違えば**理由を告げて止める**。None はそのまま返す（DXF の点を使う）。
+    """
+    if value is None:
+        return None
+    label, layer = _POINT_LABELS[key]
+    hint = (f"project.json の {key}（{label}）は 1 点 [x, y, z] で指定してください。"
+            f"複数の{label}は DXF の {layer} レイヤに点を置きます")
+    try:
+        point = np.asarray(value, dtype=float)
+    except (TypeError, ValueError):
+        raise ValueError(f"{hint}（指定値 {value!r}）") from None
+    if point.size != 3 or point.ndim > 2:
+        raise ValueError(f"{hint}（数値が {point.size} 個あります。指定値 {value!r}）")
+    point = point.reshape(3)
+    if not np.all(np.isfinite(point)):
+        raise ValueError(f"{hint}（数値でない値があります。指定値 {value!r}）")
+    return point
+
+
 # `_fallback_sheet` が「まだ調べていない」ことを表す印（None は「無い」の意味に使う）
 _UNSET = object()
 
@@ -756,9 +784,9 @@ class Project:
         if self.condition_csv:
             data["condition_csv"] = self._relative(self.resolve(self.condition_csv))
         for key in ("source", "receiver"):
-            value = data[key]
-            if value is not None:
-                data[key] = [float(v) for v in np.asarray(value).ravel()]
+            point = single_point(data[key], key)
+            if point is not None:
+                data[key] = [float(v) for v in point]
         # 受音点ごとの向きはリストで持つ（1 点しかなければ数値のままでよい）
         if data["head_azimuth"] is not None and not np.isscalar(data["head_azimuth"]):
             data["head_azimuth"] = [float(v) for v in data["head_azimuth"]]
@@ -766,8 +794,11 @@ class Project:
 
     def save(self):
         self.ensure_dirs()
+        # ★**中身を作り終えてからファイルを開く**（2026-12-11）。先に開くとその時点で
+        #   ファイルが空になり、`to_dict()` が形の不備で止まると project.json を失う
+        text = json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
         with open(self.path(PROJECT_FILE), "w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
+            f.write(text)
         return self.path(PROJECT_FILE)
 
     @classmethod

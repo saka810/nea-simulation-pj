@@ -257,6 +257,10 @@ def run(project, verbose=True, make_figures=True, progress=None,
 def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, resources):
     cores = parallel.logical_cores()
     workers = parallel.resolve(project.cpu_mode, project.cpu_count, cores)
+    # ★音源・受音点の形を**保存や計算の前に**確かめる（2 点以上を書いた設定を
+    #   黙って潰さない。`save_settings=False` でもここで止まる）
+    for key in ("source", "receiver"):
+        pj.single_point(getattr(project, key), key)
     project.ensure_dirs()
     grid_enabled = receiver_grid.enabled(project)
     opening_spec = opening_flux.read(project)
