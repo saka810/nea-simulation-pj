@@ -76,8 +76,9 @@ FOLDERS = {
 
 # 平均のとり方。**音圧レベルだけエネルギー平均**（dB をそのまま平均してはいけない）。
 # 残響時間・明瞭度・STI は算術平均（ISO 3382-1 / IEC 60268-16 の扱い）
-ENERGY_AVERAGE_FILES = {"spl"}
+ENERGY_AVERAGE_FILES = {"spl", "ray_method_spl"}
 AVERAGE_KEYS = ("rt", "clarity", "spl", "sti")
+RAY_RESULT_KEYS = tuple(key for key in pj.RESULT_FILES if key.startswith("ray_method_"))
 
 
 def modes_for(value):
@@ -289,7 +290,7 @@ def write_superposed(project, tags, mode, verbose=True):
         sub.ensure_dirs()
         # ★昔の名前が残ると結果フォルダに並んで、どちらが新しいか分からなくなる。
         #   音源に依らないもの（`結果/` 直下）は消さない（`clear_results` が守る）
-        sub.clear_results(verbose=False)
+        sub.clear_results(verbose=False, keep=RAY_RESULT_KEYS if project.calc_method == "both" else ())
         pulses = merge_pulses(lists, aligned=aligned, delays=delays)
         if pulses is None or not len(pulses):
             continue
@@ -431,7 +432,7 @@ def write_average(project, tags, verbose=True):
     for index in range(1, receiver_count(project, tags[0]) + 1):
         sub = tagged(project, tag=folder_tag, receiver_index=index)
         sub.ensure_dirs()
-        sub.clear_results(verbose=False)
+        sub.clear_results(verbose=False, keep=RAY_RESULT_KEYS if project.calc_method == "both" else ())
         made = 0
         for key in AVERAGE_KEYS:
             paths = []
@@ -464,10 +465,194 @@ def write_average(project, tags, verbose=True):
 
 
 # ------------------------------------------------------------------------------
+# ③ 鏡面音線法の結果を合わせる
+# ------------------------------------------------------------------------------
+
+def _ray_results_at(project, source_results, index):
+    """指定した受音点の結果を確認し、不足や不一致のある音源を示す。"""
+    reference = None
+    results = []
+    for number, source in enumerate(source_results, 1):
+        pairs = source.get("results", [source])
+        one = pairs[index - 1].get("ray_method") if index <= len(pairs) else None
+        if one is None:
+            raise ValueError(f"src{number} の音線法結果がありません")
+        if reference is None:
+            reference = one
+        for key, label in (("bin_ms", "エコーグラムの時間刻み"), ("fs", "波形のサンプリング周波数"),
+                           ("max_time", "応答の長さ"), ("frequencies", "周波数帯域"),
+                           ("ir_method", "波形の合成方式")):
+            if not np.array_equal(one[key], reference[key]):
+                raise ValueError(f"src{number} の{label}が src1 と一致しません")
+        if one["echo"].shape != reference["echo"].shape or len(one["counts"]) != len(one["echo"]):
+            raise ValueError(f"src{number} のエコーグラムの配列の大きさが一致しません")
+        samples = max(2, round(one["max_time"] * one["fs"]))
+        samples += int(np.ceil(one["delay_ms"] * one["fs"] / 1000))
+        if len(one["impulse"][1]) != samples:
+            raise ValueError(f"src{number} の波形の長さが電気遅延を含む応答の長さと一致しません")
+        if one["max_time"] != project.max_time:
+            raise ValueError(f"src{number} の応答の長さが今回の設定と一致しません")
+        results.append(one)
+    return results
+
+
+def _echo_overlap(bin_edges, shift):
+    """ずらした元の区間と、移動先の最大 2 区間との重なりを返す。"""
+    bins = len(bin_edges) - 1
+    if abs(shift) >= bin_edges[-1]:
+        return
+    first = int(np.floor(shift))
+    starts = bin_edges[:-1] + shift
+    ends = bin_edges[1:] + shift
+    widths = np.diff(bin_edges)
+    for offset in (first, first + 1):
+        source = np.arange(max(0, -offset), min(bins, bins - offset))
+        target = source + offset
+        # 区間内のエネルギーを一様とし、重なった長さの割合で配る。
+        # 通常の端数 f なら 1-f と f。末尾の短い区間も実際の幅で計算する。
+        overlap = (np.minimum(ends[source], bin_edges[target + 1])
+                   - np.maximum(starts[source], bin_edges[target]))
+        yield source, target, np.clip(overlap / widths[source], 0, 1)
+
+
+def superpose_ray(project, results, aligned=False):
+    """音線法の受音エネルギーと、合成・電気遅延適用済みの波形を重ねる。"""
+    import ray_method as rm
+    import sound_level as sl
+
+    first = results[0]
+    if len(results) == 1 and not aligned and not first["delay_ms"]:
+        return first, np.zeros(1)
+    frequencies, fs, bin_ms = first["frequencies"], first["fs"], first["bin_ms"]
+    echo = np.zeros_like(first["echo"])
+    pressure_direct = np.zeros_like(echo)
+    counts = np.zeros(len(echo))
+    bin_edges = np.r_[np.arange(len(echo)), first["max_time"] * 1000 / bin_ms]
+    # 波形は単独音源と同じく電気遅延ぶん末尾が延びる。
+    wave = np.zeros(max(len(one["impulse"][1]) for one in results))
+    discarded = []
+    for one in results:
+        arrival = one["first_arrival"] if aligned else 0.0
+        delay = one["delay_ms"] / bin_ms
+        shift = delay - np.floor(arrival * 1000 / bin_ms)
+        kept = np.zeros(len(echo))
+        for source, target, fraction in _echo_overlap(bin_edges, shift):
+            echo[target] += one["echo"][source] * fraction[:, None]
+            counts[target] += one["counts"][source] * fraction
+            kept[source] += fraction
+            direct_bin = one["direct_bin"]
+            if direct_bin is not None and len(source) and source[0] <= direct_bin <= source[-1]:
+                pos = direct_bin - source[0]
+                pressure_direct[target[pos]] += one["direct_energy"] * fraction[pos]
+        # 浮動小数点の丸めでは警告せず、応答の外に実際に出たエネルギーを記録する。
+        lost = np.maximum(1 - kept, 0)
+        lost[lost < 1e-12] = 0
+        discarded.append(float(lost @ one["echo"].sum(axis=1)))
+
+        # 個別の波形には既に電気遅延が入っている。必要なら伝搬時間だけを引く。
+        samples = one["impulse"][1][round(arrival * fs):]
+        wave[:len(samples)] += samples
+
+    rt, clarity = rm.echo_measures(
+        echo, bin_ms, frequencies,
+        rv.measures_with_any(project.rt_any_start_db, project.rt_any_end_db),
+        project.decay_fit or rv.DEFAULT_DECAY_FIT)
+    air = _atmosphere(project)
+    impedance = air.density * air.sound_velocity
+    time = np.arange(len(echo)) * (bin_ms / 1000)
+    # 直接音と反射音を同じ時間区間に置き、単独音源と同じ関数で SPL を求める。
+    # 受音エネルギーには放射重み・距離減衰・空気吸収が入っている。
+    active = (counts > 0) | np.any(echo > 0, axis=1)
+    if not active.any():
+        active[0] = True
+    direct = pressure_direct[active]
+    reflected = np.maximum(echo[active] - direct, 0)
+    distance = min(one["level"]["source_distance"] for one in results)
+    level = sl.band_levels(
+        np.tile(time[active], 2), np.vstack((direct, reflected)) / impedance,
+        atmosphere=air, frequencies=frequencies, source_power_db=project.source_power_db,
+        source_distance=distance, reflection_count=np.repeat([0, 1], direct.shape[0]),
+        already_received=True, verbose=False)
+    return {**first, "echo": echo, "counts": counts, "reverberation": rt, "clarity": clarity,
+            "level": level, "impulse": (np.arange(len(wave)) / fs, wave)}, np.asarray(discarded)
+
+
+def _write_ray_average(sub, tags, index):
+    import ray_method as rm
+
+    averaged = {}
+    for key in ("rt", "clarity", "spl"):
+        result_key = "ray_method_" + key
+        tables = []
+        for tag in tags:
+            path = tagged(sub, tag=tag, receiver_index=index).existing_result_path(result_key)
+            if not os.path.isfile(path):
+                raise ValueError(f"{tag} の音線法の {key} 表がありません")
+            tables.append(_read_csv(path))
+        label_count = 2 if key == "spl" else 1
+        layout = lambda rows: (rows[0], [(row[:label_count], len(row)) for row in rows[1:]])
+        if any(not rows or layout(rows) != layout(tables[0]) for rows in tables):
+            raise ValueError(f"音線法の {key} 表の帯域または項目が音源間で一致しません")
+        averaged[key] = _average_rows(tables, energy=_energy_columns(result_key, tables[0]))
+    for key, rows in averaged.items():
+        _write_csv(sub.result_path("ray_method_" + key), rows)
+    rm.write_workbook(sub, averaged)
+
+
+def _write_ray_views(project, tags, modes, source_results, verbose):
+    from time import perf_counter
+    import ray_method as rm
+
+    start = perf_counter()
+    if len(source_results) != len(tags):
+        raise ValueError(f"音線法の音源別結果がそろっていません（{len(source_results)} / {len(tags)} 点）")
+    written = []
+    timing = getattr(project, "_timing", None)
+    for index in range(1, receiver_count(project, tags[0]) + 1):
+        targets = {mode: tagged(project, tag=FOLDERS[mode], receiver_index=index)
+                   for mode in modes}
+        # 両方を選んだ場合に、同じ棚の虚像法ファイルを消さない。
+        for sub in targets.values():
+            for key in RAY_RESULT_KEYS:
+                for path in sub.result_candidates(key):
+                    if os.path.isfile(path):
+                        os.remove(path)
+        try:
+            results = _ray_results_at(project, source_results, index)
+        except ValueError as error:
+            print(f"[音線法の合成] rec{index} を飛ばします（{error}）")
+            continue
+        for mode, sub in targets.items():
+            try:
+                sub.ensure_dirs()
+                if mode == MIX_AVERAGE:
+                    _write_ray_average(sub, tags, index)
+                else:
+                    result, discarded = superpose_ray(project, results, aligned=mode == MIX_SUM_ALIGNED)
+                    if discarded.any():
+                        losses = "、".join(f"{tag}: {value:.6g} Pa²"
+                                           for tag, value in zip(tags, discarded) if value > 0)
+                        print(f"[音線法の合成] {mode} / rec{index}: "
+                              f"応答の範囲外のエネルギーを切り落としました（{losses}）")
+                    rm.write(sub, result, result["frequencies"], warn_comsol=False)
+            except (OSError, ValueError) as error:
+                print(f"[音線法の合成] {mode} / rec{index} を作れませんでした（{error}）")
+                continue
+            written.append(sub.result_dir())
+            if verbose:
+                print(f"[音線法の合成] {mode} / rec{index} を書き出しました")
+    seconds = perf_counter() - start
+    if timing is not None:
+        timing.ray_mix = (len(tags), len(written), seconds)
+    print(f"[音線法の合成] 音源 {len(tags)} 点、{len(written)} 件を書き出し、{seconds:.2f} 秒")
+    return written
+
+
+# ------------------------------------------------------------------------------
 # まとめ
 # ------------------------------------------------------------------------------
 
-def write_all(project, verbose=True):
+def write_all(project, verbose=True, *, source_results=None):
     """設定（`source_combination`）に従って合成を作る。→ 書いたフォルダのリスト
 
     音源ごとの棚が 2 つ以上そろっていないときは何もしない。
@@ -490,7 +675,7 @@ def write_all(project, verbose=True):
         return []
 
     written = []
-    for mode in modes:
+    for mode in modes if project.calc_method != "ray" else ():
         if verbose:
             print(f"\n[合成] ── {FOLDERS[mode]}（音源 {len(tags)} 点）")
         try:
@@ -505,7 +690,12 @@ def write_all(project, verbose=True):
         written.extend(folders)
         if folders or project.direct_only:
             _summaries(project, FOLDERS[mode], verbose=verbose)
-    return written
+    if project.calc_method != "image":
+        if source_results is None:
+            print("[音線法の合成] 音源別の計算中データが必要です。本計算と一緒に作成してください")
+        else:
+            written.extend(_write_ray_views(project, tags, modes, source_results, verbose))
+    return list(dict.fromkeys(written))
 
 
 def _summaries(project, tag, verbose=True):

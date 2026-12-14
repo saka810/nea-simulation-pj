@@ -10035,6 +10035,57 @@ def test_shared_ray_method():
         check("両方式の応答が srcM/recN に共存する",
               all(len(list((root / f"src{s}" / f"rec{r}").glob("*ir*.csv"))) == 2
                   for s in (1, 2) for r in (1, 2)))
+        import source_mix as sx
+        from run_timing import saved_info
+        from openpyxl import load_workbook
+        from source_attributes import create_template
+
+        p.source_combination = sx.MIX_ALL
+        path = create_template(folder, ["src1", "src2"])
+        attributes = load_workbook(path)
+        attributes.active["B3"] = 6
+        attributes.active["C3"] = 6.25
+        attributes.save(path)
+        attributes.close()
+        for method in ("image", "both", "ray"):
+            p.calc_method = method
+            log = StringIO()
+            with redirect_stdout(log):
+                combined = rp.run(p, verbose=False, make_figures=False)
+            if method == "image":
+                image_csv = {path: path.read_bytes() for tag in sx.FOLDERS.values()
+                             for path in (root / tag).rglob("*.csv")}
+                check("虚像法のみの見方には従来の CSV があり音線法のファイルがない",
+                      bool(image_csv) and all("音線法" not in path.name for path in image_csv))
+                continue
+            if method == "both":
+                check("両方の実行でも虚像法の見方の全 CSV がバイト単位で一致",
+                      all(path.read_bytes() == data for path, data in image_csv.items()))
+            check(f"{method} で 3 通りの音線法の見方を各受音点に出力",
+                  all(any((root / tag / f"rec{index}").glob("*音線法_結果.xlsx"))
+                      for tag in sx.FOLDERS.values() for index in (1, 2))
+                  and set(sx.FOLDERS.values()) <= set(combined["shelves"]))
+            info = saved_info(p)
+            check(f"{method} の音線法の合成の音源数・出力件数・秒数を記録",
+                  info.get("音線法の合成 音源数") == "2" and
+                  info.get("音線法の合成 出力件数") == "6" and
+                  float(info.get("音線法の合成 [s]", 0)) > 0 and "音源 2 点" in log.getvalue())
+            per_source = [one["results"][0]["ray_method"] for one in combined["source_results"]]
+            waves = [one["impulse"][1] for one in per_source]
+            expected_wave = waves[1].copy()
+            expected_wave[:len(waves[0])] += waves[0]
+            shelf = sx.tagged(p, tag=sx.FOLDERS[sx.MIX_SUM], receiver_index=1)
+            check(f"{method} で音源.xlsx の遅延を読み、処理済み波形の和を WAV に保存",
+                  per_source[1]["delay_ms"] == 6.25 and
+                  np.array_equal(wavfile.read(shelf.result_path("ray_method_wav"))[1],
+                                 expected_wave.astype(np.float32)))
+            if method == "both":
+                wave_path = Path(shelf.result_path("ray_method_wav"))
+                wave_bytes = wave_path.read_bytes()
+                with redirect_stdout(StringIO()):
+                    sx.write_all(p, verbose=False)
+                check("保存済みの虚像法の見方を作り直しても合成音線法の WAV を保持",
+                      wave_path.is_file() and wave_path.read_bytes() == wave_bytes)
 
 
 def test_single_point_setting():
@@ -10344,6 +10395,128 @@ def test_ray_ir_dense_after_direct():
               deviation <= limit, f"6 条件の最大 {deviation:.3f} dB")
 
 
+def test_ray_source_mix():
+    print("\n[88] 音線法の音源合算・平均・電気遅延")
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+
+    import impulse
+    import project as pj
+    import ray_method as rm
+    import reverberation as rv
+    import source_mix as sx
+    from openpyxl import load_workbook
+    from source_attributes import SourceAttributes, write_snapshot
+
+    with TemporaryDirectory() as folder:
+        p = pj.Project(folder, calc_method="ray", max_time=.502, source_power_db=[85, 91],
+                       rt_any_start_db=-8, rt_any_end_db=-28)
+        air = sx._atmosphere(p)
+        fs, bin_ms = 8000, 5
+        times = .021 + np.arange(90) * .005
+        received = np.exp(-times[:, None] * [18, 22])
+        distance = times * air.sound_velocity
+        reflections = np.r_[0, np.ones(len(times) - 1, dtype=int)]
+        frequencies = np.array([500, 1000])
+        source = SimpleNamespace(
+            received=lambda *args: (distance, received, reflections, distance[0]),
+            fs=fs, frequencies=frequencies,
+            edges=np.column_stack(ab.band_edges(frequencies, "1/1")),
+            atmosphere=air, impedance=air.density * air.sound_velocity,
+            emitter=SourceAttributes("src1"), ir_method="envelope")
+        one = rm.calculate(source, [1, 0, 0], None, None, .1, p.max_time, bin_ms,
+                           p.source_power_db, rv.measures_with_any(-8, -28),
+                           rv.DEFAULT_DECAY_FIT, seed=(1,))
+        source.emitter.delay_ms = 6.25
+        two = rm.calculate(source, [1, 0, 0], None, None, .1, p.max_time, bin_ms,
+                           p.source_power_db, rv.measures_with_any(-8, -28),
+                           rv.DEFAULT_DECAY_FIT, seed=(1,))
+        single, lost = sx.superpose_ray(p, [one])
+        check("1 音源・遅延なしの合成は音源別の全結果と一致", single is one and not lost.any())
+        doubled, lost = sx.superpose_ray(p, [one, one])
+        check("同じ音源を 2 台鳴らすと帯域別音圧レベルが +3.01 dB",
+              np.allclose(doubled["level"]["levels"] - one["level"]["levels"], 10 * np.log10(2)))
+        check("帯域別 PWL の参照値を二重に掛けず直接音と反射音もエネルギー和になる",
+              np.array_equal(doubled["level"]["source_power"], p.source_power_db) and
+              all(np.allclose(doubled["level"][key] - one["level"][key], 10 * np.log10(2))
+                  for key in ("direct", "reflected")))
+        check("同じ 2 音源のエコーグラムは帯域別に和と一致", np.array_equal(doubled["echo"], 2 * one["echo"]))
+        check("同じ 2 音源の EDT・T20・T30・RTany が単独と一致",
+              all(np.allclose(values, doubled["reverberation"]["measures"][key], equal_nan=True)
+                  for key, values in one["reverberation"]["measures"].items()))
+        check("同じ 2 音源の C50・C80・D50・Ts が単独と一致",
+              all(np.allclose(one["clarity"][key], doubled["clarity"][key], equal_nan=True)
+                  for key in ("C50", "C80", "D50", "Ts")))
+        delayed, lost = sx.superpose_ray(p, [two])
+        expected = np.zeros_like(one["echo"])
+        expected[1:] = .75 * one["echo"][:-1]
+        expected[2:] += .25 * one["echo"][:-2]
+        check("1.25 区間の電気遅延は隣接区間に 75%・25% を配る",
+              np.allclose(delayed["echo"], expected) and not lost.any())
+        check("応答内で端数遅延を加えても帯域別の総エネルギーを保つ",
+              np.allclose(delayed["echo"].sum(axis=0), one["echo"].sum(axis=0)))
+        mixed, _ = sx.superpose_ray(p, [one, two])
+        check("遅延ありとなしの音源のエコーグラムが帯域ごとに一致",
+              np.allclose(mixed["echo"], one["echo"] + expected))
+        expected_wave = impulse.delay_waveform(one["impulse"][1], 6.25 * fs / 1000).copy()
+        expected_wave[:len(one["impulse"][1])] += one["impulse"][1]
+        check("波形は音源別に電気遅延を一度だけ掛けた和", np.array_equal(mixed["impulse"][1], expected_wave))
+        aligned, _ = sx.superpose_ray(p, [one, two], aligned=True)
+        check("時間差なしで伝搬時間をそろえても、音源の電気遅延を残す",
+              np.allclose(aligned["echo"][:-4], mixed["echo"][4:]) and
+              np.array_equal(aligned["impulse"][1][:-168], expected_wave[168:]))
+        tail = np.zeros_like(one["echo"])
+        tail[-1] = [2, 3]
+        late = {**one, "echo": tail, "delay_ms": 1.0, "direct_bin": None}
+        clipped, lost = sx.superpose_ray(p, [late])
+        check("末尾が 2 ms の区間は 1 ms の遅延で半分を切り落とす",
+              np.allclose(clipped["echo"][-1], [1, 1.5]) and np.allclose(lost, [2.5]))
+
+        tags = ["src1", "src2"]
+        snapshots = {tag: SourceAttributes(tag, delay_ms=result["delay_ms"])
+                     for tag, result in zip(tags, [one, two])}
+        for tag, result in zip(tags, [one, two]):
+            sub = sx.tagged(p, tag=tag, receiver_index=1)
+            sub.ensure_dirs()
+            # 平均は個別の指標を使い、2 音源のレベル差を 10 dB にする。
+            out = {**result, "level": {**result["level"], "levels":
+                   result["level"]["levels"] + (10 if tag == "src2" else 0)}}
+            rm.write(sub, out, frequencies)
+        write_snapshot(p.result_path("source_attributes"), snapshots)
+        avg = sx.tagged(p, tag=sx.FOLDERS[sx.MIX_AVERAGE], receiver_index=1)
+        sup = sx.tagged(p, tag=sx.FOLDERS[sx.MIX_SUM], receiver_index=1)
+        p.source_combination = sx.MIX_AVERAGE
+        with redirect_stdout(StringIO()):
+            sx.write_all(p, verbose=False, source_results=[{"ray_method": one}, {"ray_method": two}])
+        rows = sx._read_csv(avg.result_path("ray_method_spl"))
+        with open(avg.result_path("ray_method_book"), "rb") as stream:
+            book = load_workbook(stream, read_only=True)
+            check("音線法の平均は指標の CSV と数値セルの Excel を出す",
+                  book.sheetnames == ["残響時間", "明瞭度", "音圧レベル"] and
+                  isinstance(book["音圧レベル"]["D2"].value, float))
+            book.close()
+        check("音線法の平均で音圧レベルをエネルギー平均する",
+              np.allclose(np.array(rows[1][3:], dtype=float),
+                          one["level"]["levels"] + 10 * np.log10(5.5), atol=.001))
+        check("音線法の平均で波形・エコーグラムは出さない",
+              all(not Path(avg.result_path("ray_method_" + key)).exists() for key in ("wav", "echo")))
+
+        p.source_combination = sx.MIX_SUM
+        for invalid, reason in (({}, "音線法結果がありません"),
+                                ({"ray_method": {**two, "bin_ms": 10}}, "時間刻み"),
+                                ({"ray_method": {**two, "frequencies": [500, 2000]}}, "周波数帯域"),
+                                ({"ray_method": {**two, "max_time": .5}}, "応答の長さ")):
+            log = StringIO()
+            with redirect_stdout(log):
+                written = sx.write_all(p, verbose=False, source_results=[{"ray_method": one}, invalid])
+            check(f"不完全な音線法結果を理由付きで飛ばす（{reason}）",
+                  not written and "src2" in log.getvalue() and reason in log.getvalue()
+                  and not Path(sup.result_path("ray_method_spl")).exists())
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -10382,7 +10555,7 @@ def main():
                test_material_frequencies, test_seat_distribution, test_octave_nominal_bands,
                test_ray_recording_selection, test_parallel_calculation,
                test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope,
-               test_ray_ir_low_frequency, test_ray_ir_dense_after_direct):
+               test_ray_ir_low_frequency, test_ray_ir_dense_after_direct, test_ray_source_mix):
         fn()
 
     failed = [name for name, ok in _results if not ok]

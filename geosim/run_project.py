@@ -571,12 +571,11 @@ def _run_sources(project, sources, verbose=True, make_figures=True,
     import source_attributes as sa
     sa.write_snapshot(project.result_path("source_attributes"), project._source_attributes)
     mixed_dirs = []
-    if project.calc_method != "ray":
-        try:
-            mixed_dirs = sx.write_all(project, verbose=verbose)
-        except Exception as error:      # 合成が作れなくても音源ごとの結果は残る
-            print(f"[run] 合成（音源のまとめ方）を作れませんでした: "
-                  f"{type(error).__name__}: {error}")
+    try:
+        mixed_dirs = sx.write_all(project, verbose=verbose, source_results=results)
+    except Exception as error:      # 合成が作れなくても音源ごとの結果は残る
+        print(f"[run] 合成（音源のまとめ方）を作れませんでした: "
+              f"{type(error).__name__}: {error}")
     shelves = [f"src{i + 1}" for i in range(len(sources))]
     shelves.extend(dict.fromkeys(os.path.basename(os.path.dirname(path)) for path in mixed_dirs))
     return {**results[0], "sources": sources, "source_results": results, "shelves": shelves}

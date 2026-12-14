@@ -324,13 +324,7 @@ def calculate(source, receiver, histories, hits, radius, max_time, bin_ms,
     echo = np.zeros((bins, len(source.frequencies)))
     np.add.at(echo, index, pressure_squared)
     counts = np.bincount(index, minlength=bins)
-    # 回帰・時刻起点の処理に 2 点必要。CSV には実際の区間だけを残す。
-    energy = echo if bins > 1 else np.pad(echo, ((0, 1), (0, 0)))
-    time = np.arange(len(energy)) * dt
-    rt = rv.decay_measures(time, None, frequencies=source.frequencies,
-                           measures=measures, fit=fit, band_energy=energy, verbose=False)
-    clarity = rv.clarity_measures(time, None, frequencies=source.frequencies,
-                                 band_energy=energy, verbose=False)
+    rt, clarity = echo_measures(echo, bin_ms, source.frequencies, measures, fit)
     level = sl.band_levels(times if len(times) else [source_distance / source.atmosphere.sound_velocity],
                            received if len(times) else np.zeros((1, len(source.frequencies))),
                            distance if len(times) else [source_distance], source.atmosphere,
@@ -355,16 +349,49 @@ def calculate(source, receiver, histories, hits, radius, max_time, bin_ms,
     wave = np.sqrt(4 * np.pi / source.impedance * 2 * widths / fs) @ bands
     if source.emitter.delay_ms:
         wave = impulse.delay_waveform(wave, source.emitter.delay_ms * fs / 1000)
+    direct = np.flatnonzero(reflections == 0)
     return {"echo": echo, "counts": counts, "reverberation": rt, "clarity": clarity, "level": level,
             "impulse": (np.arange(len(wave)) / fs, wave), "bin_ms": bin_ms, "fs": fs,
-            "ir_method": source.ir_method}
+            "ir_method": source.ir_method, "max_time": max_time, "frequencies": source.frequencies,
+            "first_arrival": float(times.min()) if len(times) else 0.0,
+            "delay_ms": source.emitter.delay_ms,
+            "direct_bin": int(index[direct[0]]) if len(direct) else None,
+            "direct_energy": pressure_squared[direct].sum(axis=0)}
 
 
-def write(project, result, frequencies):
-    """機械用 CSV と可聴化用 WAV を書き、指標と時系列を Excel にまとめる。"""
+def echo_measures(echo, bin_ms, frequencies, measures, fit):
+    """指標計算で共用する。回帰・時刻起点の処理に最低 2 点必要。"""
+    energy = echo if len(echo) > 1 else np.pad(echo, ((0, 1), (0, 0)))
+    time = np.arange(len(energy)) * (bin_ms / 1000)
+    rt = rv.decay_measures(time, None, frequencies=frequencies,
+                           measures=measures, fit=fit, band_energy=energy, verbose=False)
+    clarity = rv.clarity_measures(time, None, frequencies=frequencies,
+                                 band_energy=energy, verbose=False)
+    return rt, clarity
+
+
+RAY_TABLES = (("rt", "残響時間"), ("clarity", "明瞭度"), ("spl", "音圧レベル"),
+              ("echo", "エコーグラム"), ("decay", "減衰曲線"))
+
+
+def write_workbook(project, keys):
+    """音線法の CSV を対応する Excel のシートにまとめる。"""
     from openpyxl import Workbook
     from workbook import _as_number
 
+    book = Workbook(write_only=True)
+    for key, title in RAY_TABLES:
+        if key not in keys:
+            continue
+        sheet = book.create_sheet(title)
+        with open(project.result_path("ray_method_" + key), encoding="utf-8-sig", newline="") as stream:
+            for row in csv.reader(stream):
+                sheet.append([_as_number(cell) for cell in row])
+    book.save(project.result_path("ray_method_book"))
+
+
+def write(project, result, frequencies, *, warn_comsol=True):
+    """機械用 CSV と可聴化用 WAV を書き、指標と時系列を Excel にまとめる。"""
     path = lambda name: project.result_path("ray_method_" + name)
     dt = result["bin_ms"]
     with open(path("echo"), "w", encoding="utf-8-sig", newline="") as stream:
@@ -379,18 +406,11 @@ def write(project, result, frequencies):
     rv.write_clarity_measures(path("clarity"), result["clarity"])
     sl.write_levels(path("spl"), result["level"])
     time, wave = result["impulse"]
-    if result["ir_method"] == "comsol":
+    if warn_comsol and result["ir_method"] == "comsol":
         print("[音線法] ★可聴化用の波形（ir_音線法）は試作段階です。応答の後半がエコーグラムと合わない"
               "ことがあるので、響きの長さの判断には使わないでください（指標には影響しません）")
     impulse.write_impulse_response(path("ir"), time, wave)
     # 浮動小数点 WAV に書き、条件ごとのピーク調整やクリップを避ける。
     wavfile.write(path("wav"), int(result["fs"]), wave.astype(np.float32))
 
-    book = Workbook(write_only=True)
-    for key, title in (("rt", "残響時間"), ("clarity", "明瞭度"), ("spl", "音圧レベル"),
-                       ("echo", "エコーグラム"), ("decay", "減衰曲線")):
-        sheet = book.create_sheet(title)
-        with open(path(key), encoding="utf-8-sig", newline="") as stream:
-            for row in csv.reader(stream):
-                sheet.append([_as_number(cell) for cell in row])
-    book.save(path("book"))
+    write_workbook(project, dict(RAY_TABLES))
