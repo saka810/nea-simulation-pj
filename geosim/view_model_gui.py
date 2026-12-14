@@ -1401,6 +1401,7 @@ WINDOW_TITLES = {
     "directions": ("NEA GeoSim — 音線の飛び方",   "NEA GeoSim - ray directions"),
     "model":      ("NEA GeoSim — モデルビューア", "NEA GeoSim - model viewer"),
     "images":     ("NEA GeoSim — 虚音源",         "NEA GeoSim - image sources"),
+    "builder":    ("NEA GeoSim — 面の編集",       "NEA GeoSim - face builder"),
 }
 
 

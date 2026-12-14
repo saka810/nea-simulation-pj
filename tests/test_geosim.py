@@ -10994,6 +10994,111 @@ def test_ray_conditions():
               "src1 / 条件B を飛ばします（rec2 の spl_音線法.csv" in log.getvalue())
 
 
+def test_face_builder():
+    print("\n[93] 面の編集（頂点から面を張る・面を消す）")
+    import tempfile
+    import face_builder as fb
+
+    model = rd.read_model(TEST_DXF, orient_normals="auto", verbose=False)
+    faces = fb.FaceSet.from_model(model, TEST_DXF)
+    check("読み込んだ箱は 12 枚・自由端なし",
+          len(faces) == 12 and not faces.edge_report()["free"])
+
+    top = [j for j in range(len(faces)) if np.allclose(faces.triangles[j][:, 2], 1.0)]
+    corners = np.unique(np.concatenate([faces.triangles[j] for j in top]), axis=0)
+    centre = corners.mean(axis=0)
+    ring = corners[np.argsort(np.arctan2(corners[:, 1] - centre[1],
+                                         corners[:, 0] - centre[0]))]
+    check("面グループで広げると天井の 2 枚になる", faces.expand(top[:1]) == set(top))
+    vertex, distance = faces.snap(ring[0] + [0.01, -0.02, 0.0], limit=0.1)
+    check("近くの頂点に吸い付く", vertex is not None and np.allclose(vertex, ring[0])
+          and abs(distance - np.hypot(0.01, 0.02)) < 1e-9)
+    check("範囲の外では吸い付かない", faces.snap(centre, limit=0.1)[0] is None)
+
+    faces.remove(top)
+    check("天井を消すと 10 枚・自由端 4 本",
+          len(faces) == 10 and len(faces.edge_report()["free"]) == 4)
+
+    def refused(points, word):
+        try:
+            faces.add_polygon(points, "x")
+        except ValueError as error:
+            return word in str(error)
+        return False
+
+    check("2 点では張らない", refused(ring[:2], "3 つ"))
+    check("同じ点を 2 回拾ったら張らない",
+          refused([ring[0], ring[1], ring[2], ring[1]], "同じ場所"))
+    check("交差した外周は張らない",
+          refused([ring[0], ring[2], ring[1], ring[3]], "交差"))
+    check("平面に乗らない 4 点は張らない",
+          refused([ring[0], ring[1], ring[2], ring[3] + [0.0, 0.0, 0.5]], "平面"))
+    check("一直線の 3 点は張らない",
+          refused([ring[0], (ring[0] + ring[1]) / 2, ring[1]], "一直線"))
+    check("断ったあとは何も増えていない", len(faces) == 10 and faces.count_added == 0)
+
+    layer = model.face_layers[0]
+    created = faces.add_polygon(ring, layer)
+    check("4 点で張ると三角形 2 枚が足され、閉じる",
+          len(created) == 2 and len(faces) == 12 and not faces.edge_report()["free"])
+    check("張った面の法線は音源の側（室内）を向く",
+          np.allclose(faces.normals()[created], [0.0, 0.0, -1.0]))
+    undone = faces.undo()
+    created = faces.add_polygon(ring[::-1], layer)
+    check("逆回りに拾っても同じ向きになる",
+          undone is not None
+          and np.allclose(faces.normals()[created], [0.0, 0.0, -1.0]))
+    check("同じ場所に二重には張らない", refused(ring, "すでに面"))
+    faces.flip(created)
+    check("反転すると法線が逆を向く",
+          np.allclose(faces.normals()[created], [0.0, 0.0, 1.0]))
+    faces.undo()
+    faces.undo()
+    faces.undo()
+    check("元に戻すを繰り返すと最初の 12 枚に戻る",
+          len(faces) == 12 and not faces.dirty and faces.count_added == 0
+          and faces.count_removed == 0
+          and all(np.allclose(a, b) for a, b in
+                  zip(faces.triangles, fb.FaceSet.from_model(model).triangles)))
+
+    faces.remove(top)
+    faces.add_polygon(ring, layer)
+    with tempfile.TemporaryDirectory() as folder:
+        source = os.path.join(folder, "箱.dxf")
+        with open(TEST_DXF, "rb") as src, open(source, "wb") as dst:
+            dst.write(src.read())
+        before = open(source, "rb").read()
+        path = fb.next_save_path(source)
+        check("保存先は元と同じフォルダの別名（_編集_01）",
+              os.path.basename(path) == "箱_編集_01.dxf")
+        faces.save(path)
+        check("元の DXF は書き換えない", open(source, "rb").read() == before)
+        try:
+            faces.save(path)
+            overwrote = True
+        except FileExistsError:
+            overwrote = False
+        check("すでにあるファイルには書かない", not overwrote)
+        check("編集した版をさらに編集しても名前が伸びない",
+              os.path.basename(fb.next_save_path(path)) == "箱_編集_02.dxf")
+        again = rd.read_model(path, orient_normals="cad", verbose=False)
+        check("保存した DXF を読み直すと 12 枚・閉・容積 6 m3",
+              len(again.mesh) == 12 and again.is_closed
+              and abs(again.volume - 6.0) < 1e-9)
+        check("音源・受音点が引き継がれる",
+              np.allclose(again.source_points, model.source_points)
+              and np.allclose(again.receiver_points, model.receiver_points))
+        check("法線は CAD の巻き順のままで内向き（反転 0 枚）",
+              not rd.read_model(path, orient_normals="auto",
+                                verbose=False).flipped_faces)
+        open(os.path.join(folder, "normals.json"), "w").close()
+        check("面番号で持つ指定が同じフォルダにあれば知らせる",
+              fb.stale_face_files(source) == ["normals.json"])
+    check("m で書けない単位は m に直して書く（$INSUNITS が引けない）",
+          fb.insunits_for(0.001) == 4 and fb.insunits_for(1.0) == 6
+          and fb.insunits_for(0.123) is None)
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -11033,7 +11138,8 @@ def main():
                test_ray_recording_selection, test_parallel_calculation,
                test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope,
                test_ray_ir_low_frequency, test_ray_ir_dense_after_direct, test_ray_source_mix,
-               test_ray_sti, test_ray_direct, test_ray_grid, test_ray_conditions):
+               test_ray_sti, test_ray_direct, test_ray_grid, test_ray_conditions,
+               test_face_builder):
         fn()
 
     failed = [name for name, ok in _results if not ok]
