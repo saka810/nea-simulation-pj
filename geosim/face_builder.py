@@ -67,7 +67,7 @@ from view_model import LAYER_PALETTE
 
 TEXT_COLOR = "#d6dae2"
 SELECTED_COLOR = "#ffd166"      # 選んでいる面（face_editor と同じ色）
-ADDED_COLOR = "#7ee787"         # この画面で張った面
+ADDED_COLOR = "#ffffff"         # この画面で張った面の**枠**（面の色はレイヤの色のまま）
 PICK_COLOR = "#ff4fd8"          # 拾った点と、その外周の下書き
 FREE_EDGE_COLOR = "#e5484d"     # 自由端（面の抜け）
 TEE_EDGE_COLOR = "#f6903d"      # T 字接合
@@ -304,6 +304,13 @@ class FaceSet:
 
         target = self.toward if toward is None else np.asarray(toward, dtype=float)
         direction = _unit(normal)
+        if target is None:
+            # 音源の無い図面：まず**隣の面の巻き順**に合わせ、隣が無ければ囲まれ具合で決める
+            vote = self._neighbour_vote(ring)
+            if vote < 0:
+                direction = -direction
+            elif vote == 0:
+                target = self._inside_hint(ring, direction)
         if target is not None:
             centre = np.mean(ring, axis=0)
             if float(np.dot(direction, target - centre)) < 0.0:
@@ -324,6 +331,56 @@ class FaceSet:
         self.count_added += len(oriented)
         self._touch()
         return list(range(first, first + len(oriented)))
+
+    def _neighbour_vote(self, ring):
+        """隣の面の巻き順から、拾った順のままでよいか。→ +1 そのまま / -1 逆 / 0 分からない
+
+        向きの揃った面どうしは、**共有する辺を互いに逆向きにたどる**。
+        いまある面が外周の辺を「拾った順と同じ向き」にたどっていれば、新しい面は逆にする。
+        穴をふさぐときは周りの面が必ず隣にあるので、これがいちばん確か
+        （穴のそばでは「囲まれ具合」は表も裏もほぼ同じになり、当てにならない）。
+        """
+        def key(point):
+            return tuple(np.round(np.asarray(point, dtype=float), 6))
+
+        wanted = {}
+        for a in range(len(ring)):
+            wanted[(key(ring[a]), key(ring[(a + 1) % len(ring)]))] = True
+        same = opposite = 0
+        for triangle in self.triangles:
+            k = [key(p) for p in triangle]
+            for a in range(3):
+                edge = (k[a], k[(a + 1) % 3])
+                if edge in wanted:
+                    same += 1
+                elif (edge[1], edge[0]) in wanted:
+                    opposite += 1
+        if same == opposite:
+            return 0
+        return 1 if opposite > same else -1
+
+    def _inside_hint(self, ring, direction):
+        """音源が無い図面で、新しい面の「室内側」を当てる。→ 室内側の点 | None
+
+        面の重心から両側へ少し離れた 2 点のうち、**いまある面に囲まれている側**
+        （`read_dxffile.encloses_point`。全方向へレイを飛ばして当たる割合）を室内とみなす。
+        差が付かなければ None（拾った順のまま。`i` で直せる）。
+        """
+        if not self.triangles:
+            return None
+        centre = np.mean(ring, axis=0)
+        points = np.concatenate(self.triangles)
+        step = 0.02 * float(np.linalg.norm(points.max(axis=0) - points.min(axis=0)))
+        try:
+            plus = rd.encloses_point(self.triangles, centre + direction * step)
+            minus = rd.encloses_point(self.triangles, centre - direction * step)
+        except Exception as error:      # 判定できなくても張ること自体は続ける
+            print(f"[face_builder] 室内側を判定できませんでした"
+                  f"（{type(error).__name__}: {error}）。拾った順の向きにします")
+            return None
+        if abs(plus - minus) < 0.05:
+            return None
+        return centre + direction * step * (1.0 if plus > minus else -1.0)
 
     def remove(self, faces):
         """面を消す。→ 消した枚数"""
@@ -416,6 +473,29 @@ def stale_face_files(dxf_path):
 
 # ---- 画面 -------------------------------------------------------------------
 
+def layer_colour_map(names, layer_colors=None):
+    """レイヤ名 → 色。**確認用の HTML（`view_model.build_payload`）と同じ決め方**。
+
+    名前順に `LAYER_PALETTE` を配り、`layer_colors`（{レイヤ名: "#RRGGBB"}）に
+    あるレイヤはその色にする。★レイヤ名が「指定の名前＋`_`＋何か」
+    （例：材料名のあとに階・方位を付けた `RC_1F_西`）なら、いちばん長く一致する
+    指定の色を使う（材料別の図面と階方位別の図面で同じ色になるように）。
+    """
+    names = sorted(names)
+    colours = {name: LAYER_PALETTE[k % len(LAYER_PALETTE)]
+               for k, name in enumerate(names)}
+    given = {str(key): "#" + str(value).lstrip("#")
+             for key, value in (layer_colors or {}).items()}
+    for name in names:
+        if name in given:
+            colours[name] = given[name]
+            continue
+        heads = [key for key in given if name.startswith(key + "_")]
+        if heads:
+            colours[name] = given[max(heads, key=len)]
+    return colours
+
+
 def _hex_to_rgb(code):
     code = code.lstrip("#")
     return np.array([int(code[i:i + 2], 16) for i in (0, 2, 4)], dtype=np.uint8)
@@ -431,7 +511,7 @@ class FaceBuilder:
     """`FaceSet` を画面に出して、クリックで面を張る・枠で選んで消す。"""
 
     def __init__(self, faces, dxf_path=None, title="面の編集",
-                 source_points=(), receiver_points=()):
+                 source_points=(), receiver_points=(), layer_colors=None):
         self.faces = faces
         self.dxf_path = dxf_path
         self.title = title
@@ -441,8 +521,9 @@ class FaceBuilder:
         self.layer_names = sorted(set(faces.layers))
         if not self.layer_names:
             raise ValueError("面が 1 枚もありません。面の編集は開けません")
-        self.layer_colour = {name: LAYER_PALETTE[k % len(LAYER_PALETTE)]
-                             for k, name in enumerate(self.layer_names)}
+        # ★色は**確認用の HTML（`view_model.py`）と同じ決め方**（2026-12-14 ユーザー要望
+        #   「表示の仕方も今までの html と同じ配色で」）：名前順に配り、指定があれば上書き
+        self.layer_colour = layer_colour_map(self.layer_names, layer_colors)
         self.build_layer = 0            # 張る面のレイヤ（`layer_names` の番号）
         self.picked = []                # 拾った点
         self.selection = set()
@@ -517,8 +598,7 @@ class FaceBuilder:
     def _colours(self):
         colours = np.zeros((len(self.faces), 3), dtype=np.uint8)
         for j, layer in enumerate(self.faces.layers):
-            colours[j] = _hex_to_rgb(ADDED_COLOR if self.faces.added[j]
-                                     else self.layer_colour.get(layer, "#8b929e"))
+            colours[j] = _hex_to_rgb(self.layer_colour.get(layer, "#8b929e"))
         if self.selection:
             colours[sorted(self.selection)] = _hex_to_rgb(SELECTED_COLOR)
         return colours
@@ -584,6 +664,7 @@ class FaceBuilder:
                       render_lines_as_tubes=True)
         self._overlay("tee", _line_mesh(report["tee"]) if report["tee"] else None,
                       color=TEE_EDGE_COLOR, line_width=2, lighting=False)
+        self._draw_added()
         self._draw_picks()
         self._draw_selection()
         self._draw_normals()
@@ -620,6 +701,21 @@ class FaceBuilder:
                       _line_mesh([(a, b) for a, b in segments]) if len(segments) else None,
                       color=SELECTED_COLOR, line_width=4, lighting=False,
                       render_lines_as_tubes=True)
+
+    def _draw_added(self):
+        """この画面で張った面を白い枠で囲む（面の色はレイヤの色のままにする）。"""
+        chosen = np.array([j for j, flag in enumerate(self.faces.added) if flag],
+                          dtype=np.int64)
+        if not len(chosen):
+            self._overlay("added", None)
+            return
+        triangles = np.array([self.faces.triangles[j] for j in chosen])
+        segments = rd.patch_outline_segments(
+            triangles, self.faces.normals()[chosen],
+            labels=np.zeros(len(chosen), dtype=np.int64))
+        self._overlay("added",
+                      _line_mesh([(a, b) for a, b in segments]) if len(segments) else None,
+                      color=ADDED_COLOR, line_width=3, lighting=False)
 
     def _draw_normals(self):
         if not self.show_normals or not len(self.faces):
@@ -1126,7 +1222,7 @@ def _visibility(plotter, entry):
 
 
 def build(dxf_path, unit=None, model=None, off_screen=False, screenshot=None,
-          title=None):
+          title=None, layer_colors=None, show_points=False):
     """DXF を開いて面を張る・消す。→ 保存した新しい DXF のパス（保存しなければ None）"""
     if model is None:
         model = rd.read_model(dxf_path, unit=unit, orient_normals="auto",
@@ -1142,8 +1238,12 @@ def build(dxf_path, unit=None, model=None, off_screen=False, screenshot=None,
     name = os.path.splitext(os.path.basename(dxf_path))[0]
     window = FaceBuilder(faces, dxf_path=dxf_path,
                          title=title or f"{name} — 面の編集（張る・消す）",
-                         source_points=model.source_points,
-                         receiver_points=model.receiver_points)
+                         # ★音源・受音点は**既定では描かない**（2026-12-14 ユーザー要望
+                         #   「音源受音点はとりあえずいらない」。形を触るのに邪魔）。
+                         #   描かなくても、保存する DXF には元の POINT を引き継ぐ
+                         source_points=model.source_points if show_points else (),
+                         receiver_points=model.receiver_points if show_points else (),
+                         layer_colors=layer_colors)
     return window.show(off_screen=off_screen, screenshot=screenshot)
 
 
@@ -1155,8 +1255,19 @@ def main():
                     "元の DXF は書き換えず、別名の DXF に保存する")
     p.add_argument("target", help="DXF ファイル、またはプロジェクトフォルダ")
     p.add_argument("--unit", help="図面の単位（mm / m など。省略すると図面から判定）")
+    p.add_argument("--layer-colors",
+                   help='レイヤの色の JSON（{"レイヤ名": "#RRGGBB", ...}。'
+                        "確認用の HTML と同じ指定）。無いレイヤは順に配る")
+    p.add_argument("--points", action="store_true",
+                   help="音源・受音点も描く（既定は描かない）")
     p.add_argument("--screenshot", help="画像に書き出して終了（確認用）")
     a = p.parse_args()
+
+    layer_colors = None
+    if a.layer_colors:
+        import json
+        with open(a.layer_colors, encoding="utf-8-sig") as f:
+            layer_colors = json.load(f)
 
     model = None
     dxf_path, unit = a.target, a.unit
@@ -1174,7 +1285,8 @@ def main():
         raise SystemExit(f"見つかりません: {a.target}")
     try:
         saved = build(dxf_path, unit=unit, model=model,
-                      off_screen=a.screenshot is not None, screenshot=a.screenshot)
+                      off_screen=a.screenshot is not None, screenshot=a.screenshot,
+                      layer_colors=layer_colors, show_points=a.points)
     except ValueError as error:
         raise SystemExit(f"[face_builder] {error}")
     if saved:

@@ -11094,6 +11094,32 @@ def test_face_builder():
         open(os.path.join(folder, "normals.json"), "w").close()
         check("面番号で持つ指定が同じフォルダにあれば知らせる",
               fb.stale_face_files(source) == ["normals.json"])
+    # 音源の無い図面（形だけを触るときの材料別の図面）でも、張った面は室内を向く
+    bare = fb.FaceSet.from_model(model)
+    bare.toward = None
+    bare.remove(top)
+    made = bare.add_polygon(ring, layer)
+    forward = bare.normals()[made]
+    bare.undo()
+    made = bare.add_polygon(ring[::-1], layer)
+    check("音源が無くても、張った面の法線は囲まれている側（室内）を向く",
+          np.allclose(forward, [0.0, 0.0, -1.0])
+          and np.allclose(bare.normals()[made], [0.0, 0.0, -1.0]))
+
+    import view_model as vm
+    names = ["RC", "席", "GW32K_t25", "GW32K_t25_AS500_1F_西", "GW32K_t25_2F_東", "その他"]
+    colours = fb.layer_colour_map(names, {"GW32K_t25": "C9B400",
+                                          "GW32K_t25_AS500": "#FFE600", "RC": "#9A9A9A"})
+    check("色の指定があるレイヤはその色（# が無くても受ける）",
+          colours["RC"] == "#9A9A9A" and colours["GW32K_t25"] == "#C9B400")
+    check("階・方位を付けたレイヤは、いちばん長く一致する指定の色になる",
+          colours["GW32K_t25_AS500_1F_西"] == "#FFE600"
+          and colours["GW32K_t25_2F_東"] == "#C9B400")
+    order = sorted(names)
+    check("指定の無いレイヤは HTML と同じく名前順に配る",
+          colours["席"] == vm.LAYER_PALETTE[order.index("席") % len(vm.LAYER_PALETTE)]
+          and colours["その他"] == vm.LAYER_PALETTE[order.index("その他")
+                                                   % len(vm.LAYER_PALETTE)])
     check("m で書けない単位は m に直して書く（$INSUNITS が引けない）",
           fb.insunits_for(0.001) == 4 and fb.insunits_for(1.0) == 6
           and fb.insunits_for(0.123) is None)

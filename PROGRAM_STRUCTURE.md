@@ -1624,7 +1624,8 @@ ModelTest では 770.328 m³ で、AutoCAD の `MASSPROP`（770.33 m³）と一�
 | `FaceBuilder` | PyVista の画面。クリックで頂点を拾う（画面上でいちばん近い頂点）、枠で面を選ぶ |
 | `next_save_path()` | `元の名前_編集_01.dxf` …（元と同じフォルダの連番） |
 
-起動：`python face_builder.py <DXF またはプロジェクトフォルダ> [--unit mm]`（`geosim/` を cwd に）。
+起動：`python face_builder.py <DXF またはプロジェクトフォルダ> [--unit mm] [--layer-colors 色.json] [--points]`（`geosim/` を cwd に）。
+色は確認用の HTML と同じ決め方（`layer_colour_map`）。音源・受音点は `--points` を付けたときだけ描く。
 ★元の DXF・`project.json` は書き換えない。★単位が図面から分からない（`$INSUNITS` なし）ときは
 `--unit` かプロジェクトフォルダの指定が要る（推量の単位を新しい DXF に書かないため）。
 詳細は `設計メモ.md`「面の編集（face_builder）」。
