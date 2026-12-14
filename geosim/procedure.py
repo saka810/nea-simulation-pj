@@ -75,7 +75,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             direct_only=False, timing=None, openings=None, opening_faces=None,
             calc_method="image", traced_hits=None, ray_paths_filename=None,
             ray_bin_ms=5.0, ray_context=None, statistical_estimate=None,
-            ray_ir_method="envelope", ray_ir_seed=None):
+            ray_ir_method="envelope", ray_ir_seed=None, ray_waveform=True):
     """
     閉じた室でも、一面だけの壁のような**開いた形状**でも計算できる
     （当たる壁がなくなった音線はそこで打ち切られる）。
@@ -234,8 +234,8 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     save_hits = ray_paths_filename is not None
     if use_ray and ray_context is None:
         ray_context = {}
-    if use_ray and (direct_only or openings is not None or opening_faces is not None):
-        raise ValueError("音線法は直接音のみ・開口の計算と併用できません。計算方法を虚像法にしてください")
+    if use_ray and opening_faces is not None:
+        raise ValueError("開口点の流出・戻りを集計するパルス列にはバックトレースが必要です")
     pool = timing.pool if not direct_only else None
     def report(stage, fraction=None):
         if progress is not None:
@@ -491,31 +491,25 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     if use_ray:
         import ray_method
 
-        if hits is None:
+        if hits is None and not direct_only:
             raise ValueError("音線法に必要な受音距離・球内通過距離がありません")
         report("音線法のエコーグラム・指標・インパルス応答")
         if "source" not in ray_context:
             ray_context["source"] = ray_method.Source(
                 mesh, faces_for_mark, source_placement, emitter, soundray_number,
                 frequencies, band_width, atmosphere, reflection_model, sampling_frequency,
-                directions=ray_directions() if emitter.pattern is not None else None,
-                ray_ir_method=ray_ir_method)
+                directions=ray_directions() if emitter.pattern is not None and not direct_only else None,
+                ray_ir_method=ray_ir_method, direct_only=direct_only, waveform=ray_waveform)
+    if use_ray and not direct_only:
         ray_result = timing.call(
             "音線法後段", ray_method.calculate, ray_context["source"], receiver_point,
             reflection_history, hits, sphere_radius, max_time, ray_bin_ms, source_power_db,
             rv.measures_with_any(rt_any_start_db, rt_any_end_db), decay_fit or rv.DEFAULT_DECAY_FIT,
             noise_level_db=noise_level_db, seed=ray_ir_seed)
 
-    if calc_method == "ray":
-        timing.pairs += 1
-        return {"reflection_model": reflection_model, "model": model, "pulses": None,
-                "impulse": ray_result["impulse"], "reverberation": ray_result["reverberation"],
-                "statistical": statistical_result, "clarity": ray_result["clarity"],
-                "level": ray_result["level"], "sti": ray_result["sti"], "ray_method": ray_result,
-                "frequencies": frequencies, "atmosphere": atmosphere,
-                "soundsource_point": source_placement.original,
-                "receiver_point": np.asarray(receiver_point, dtype=float)}
-    if reused is not None:
+    if ray_result is not None and calc_method == "ray":
+        pulses = None
+    elif reused is not None:
         pulses = reused
     else:
         # 重複経路の削除
@@ -547,12 +541,27 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     #   （床の上の音源は「直接音とその鏡像」が重なって 2 倍になる、という形）。
     #   ★剛な取り付け面を仮定している（ISO 3744/3745 の半自由音場と同じ扱い）
     surface_q = 1.0
-    if source_placement is not None and source_placement.on_surface:
+    if pulses is not None and source_placement is not None and source_placement.on_surface:
         surface_q = 4.0 * np.pi / source_placement.solid_angle
         if emitter.pattern is None:
             print(f"[procedure] 面上音源の指向係数 Q = {surface_q:.1f} を掛けます")
-    if len(pulses):
+    if pulses is not None and len(pulses):
         pulses.energy *= emitter.energy_weight(pulses.emission_direction, frequencies, surface_q)
+    if use_ray and direct_only:
+        ray_result = timing.call(
+            "音線法後段", ray_method.calculate, ray_context["source"], receiver_point,
+            reflection_history, None, sphere_radius, max_time, ray_bin_ms, source_power_db,
+            None, decay_fit or rv.DEFAULT_DECAY_FIT, noise_level_db=noise_level_db,
+            seed=ray_ir_seed, direct_pulses=pulses)
+    if calc_method == "ray":
+        timing.pairs += 1
+        return {"reflection_model": reflection_model, "model": model, "pulses": None,
+                "impulse": ray_result["impulse"], "reverberation": ray_result["reverberation"],
+                "statistical": statistical_result, "clarity": ray_result["clarity"],
+                "level": ray_result["level"], "sti": ray_result["sti"], "ray_method": ray_result,
+                "frequencies": frequencies, "atmosphere": atmosphere,
+                "soundsource_point": source_placement.original,
+                "receiver_point": np.asarray(receiver_point, dtype=float)}
     if pulse_filename is not None:
         pulses.save_csv(pulse_filename)
 

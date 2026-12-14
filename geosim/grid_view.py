@@ -17,10 +17,12 @@ def read(path):
         project = pj.Project.load(folder.parent)
         saved = Path(project.existing_result_path("grid_view"))
         if not saved.is_file():
-            matches = sorted(folder.glob("*客席音圧分布.json"))
-            if len(matches) != 1:
-                raise ValueError("結果フォルダの対象条件の 客席音圧分布.json を指定してください")
-            saved = matches[0]
+            saved = Path(project.existing_result_path("grid_view_ray"))
+            if not saved.is_file():
+                matches = sorted(folder.glob("*客席音圧分布.json"))
+                if len(matches) != 1:
+                    raise ValueError("結果フォルダの対象条件の 客席音圧分布.json を指定してください")
+                saved = matches[0]
         path = saved
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     model = DxfModel()

@@ -146,6 +146,43 @@ def is_receiver_folder(name):
     return bool(re.fullmatch(r"rec\d+", name))
 
 
+def ray_condition_labels(image_conditions, ray_conditions):
+    """既存の条件名と衝突しない音線法の表示名を返す。"""
+    used = set(image_conditions)
+    labels = {}
+    for condition in sorted(set(ray_conditions), key=natural_key):
+        base = f"{condition}（音線法）" if condition else "音線法"
+        label, number = base, 2
+        while label in used:
+            label = f"{base} {number}"
+            number += 1
+        labels[condition] = label
+        used.add(label)
+    return labels
+
+
+def named_result(project, directory, stem, key):
+    """一覧で見つけたファイル名の頭を使い、同じ条件の候補を解決する。"""
+    from copy import copy
+
+    condition = stem.removeprefix(project.room_label + "_")
+    shelf = copy(project)
+    shelf.condition_sheet = condition if stem != project.room_label else ""
+    shelf.condition_csv = None
+    shelf._condition_fallback = None
+    suffix = pj.RESULT_FILES[key]
+    expected = f"{stem}_{suffix}" if stem else suffix
+    for name in dict.fromkeys([expected, *shelf.name_candidates(suffix)]):
+        prefix = name[:-len(suffix)].removesuffix("_")
+        same_condition = (prefix == project.room_label or not prefix) if not shelf.condition_sheet else (
+            prefix.removeprefix(project.room_label + "_") == condition)
+        path = os.path.join(directory, name)
+        if (name == expected or same_condition) and os.path.isfile(path):
+            return path
+    # 別条件の付属ファイルを混ぜず、従来どおり呼び出し側で欠落を扱う。
+    return os.path.join(directory, expected)
+
+
 class Catalog:
     """プロジェクトの `結果/` を見て、畳み込める応答を並べる。
 
@@ -197,7 +234,7 @@ class Catalog:
 
     def scan(self):
         """ファイルを並べるだけ（**中身は読まない**）。"""
-        project = self._project()
+        project = self.project = self._project()
         self.room = project.room_label
         self.title = project.display_name
         root = os.path.join(self.folder, pj.RESULT_DIR)
@@ -220,18 +257,24 @@ class Catalog:
                                if name == end or name.endswith("_" + end)), None)
                 if suffix is None:
                     continue
-                stem = name[:-len(suffix)].rstrip("_")
-                condition = self._condition(stem)
-                if suffix == RAY_IR_SUFFIX:
-                    condition = (condition + "（音線法）") if condition else "音線法"
-                path = os.path.join(directory, name)
+                stem = name[:-len(suffix)].removesuffix("_")
+                condition = self._condition(stem.rstrip("_"))
+                is_ray = suffix == RAY_IR_SUFFIX
+                path = named_result(project, directory, stem, "ray_method_ir" if is_ray else "ir")
                 found.append({
                     "id": os.path.relpath(path, self.folder).replace("\\", "/"),
                     "condition": condition,
                     "source": source,
                     "receiver": receiver,
                     "path": path,
+                    "ray": is_ray,
+                    "stem": stem,
                 })
+        labels = ray_condition_labels((item["condition"] for item in found if not item["ray"]),
+                                      (item["condition"] for item in found if item["ray"]))
+        for item in found:
+            if item.pop("ray"):
+                item["condition"] = labels[item["condition"]]
         # 条件は**数を数として**並べる（条件2 → 条件10）。受音点・音源は番号順
         found.sort(key=lambda r: (natural_key(r["condition"]), _source_order(r["source"]),
                                   _receiver_order(r["receiver"])))
@@ -303,9 +346,8 @@ class Catalog:
             if item is None:
                 return identifier, None
             path = item["path"]
-            suffix, rt = ((RAY_IR_SUFFIX, pj.RESULT_FILES["ray_method_rt"])
-                          if path.endswith(RAY_IR_SUFFIX) else (IR_SUFFIX, pj.RESULT_FILES["rt"]))
-            rt_path = path[:-len(suffix)] + rt
+            key = "ray_method_rt" if path.endswith(RAY_IR_SUFFIX) else "rt"
+            rt_path = named_result(self.project, os.path.dirname(path), item["stem"], key)
             frequencies, rows = table.read_frequency_table(rt_path)
             value = {key: mid_value(frequencies, rows.get(row))
                      for key, row in (("t20", "T20_s"), ("t30", "T30_s"),
@@ -326,7 +368,7 @@ class Catalog:
     # ---- 渡す -------------------------------------------------------------
 
     def listing(self):
-        public = [{k: v for k, v in r.items() if k != "path"} for r in self.results]
+        public = [{k: v for k, v in r.items() if k not in ("path", "stem")} for r in self.results]
         return {
             "project": self.title,
             "room": self.room,

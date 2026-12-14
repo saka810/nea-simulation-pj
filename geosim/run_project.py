@@ -306,10 +306,6 @@ def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, r
     grid_enabled = receiver_grid.enabled(project)
     opening_spec = opening_flux.read(project)
     if project.calc_method != "image" and (
-            grid_enabled or opening_spec is not None or project.direct_only
-            or (project.nref_mode == "manual" and project.nref == 0)):
-        raise ValueError("音線法は受音点格子・開口・直接音のみと併用できません。計算方法を虚像法にしてください")
-    if project.calc_method != "image" and (
             not np.isfinite(project.ray_echogram_bin_ms) or project.ray_echogram_bin_ms <= 0):
         raise ValueError("音線法のエコーグラムの時間刻みは正の値にしてください")
     if verbose:
@@ -337,6 +333,8 @@ def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, r
     project._keep_ray_hits = not grid_enabled and opening_spec is None
     if grid_enabled:
         project.receiver = None  # この実行の受音点は格子。元の設定は親が保持する。
+        if project.calc_method != "image":
+            reuse_paths = False  # 格子の受音履歴は保存せず、実行中に共有する。
     _warn_stale_points(project, verbose=verbose)
     if project.nref_mode == "manual" and project.nref == 0 and not project.direct_only:
         print("[run] 警告: nref=0 は直接音のみで計算します。direct_only を指定してください")
@@ -436,9 +434,19 @@ def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, r
         sa.write_snapshot(project.result_path("source_attributes"), project._source_attributes)
     if grid_enabled:
         from grid_distribution import write as write_distribution
-        write_distribution(project, result, project._grid_planes, grid_spec, make_figures)
+        if project.calc_method != "ray":
+            write_distribution(project, result, project._grid_planes, grid_spec, make_figures)
+        if project.calc_method != "image":
+            print("[格子・音線法] 帯域別の受音エネルギーを合算して分布を出します（波形の合成は省略）")
+            started = perf_counter()
+            write_distribution(project, result, project._grid_planes, grid_spec, make_figures, ray=True)
+            grid_ray_seconds = perf_counter() - started
     elapsed = perf_counter() - timing.start
     rows = timing.rows(project, len(sources), elapsed)
+    if grid_enabled and project.calc_method != "image":
+        rows.extend([("音線法の格子点数", len(project._grid)),
+                     ("音線法の格子分布出力 [s]", grid_ray_seconds),
+                     ("音線法の格子波形", "省略")])
     if opening_spec is not None:
         rows.append(("音源あたりの開口点数", sum(len(p.points) for p in project._openings.patches)))
         rows.append(("開口点の計算・集計 [s]", timing.opening_seconds))
@@ -644,6 +652,8 @@ def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths,
         project.ensure_dirs()
         if not receivers:
             project.clear_results(verbose=verbose)
+        if openings.patches and project.calc_method != "image":
+            print("[開口] 透明化したモデルの追跡を音線法と開口点で共有し、収支は従来のバックトレースで集計します")
     if getattr(project, "_receiver_counts", None) is not None:
         count = len(receivers) if openings is not None else max(1, len(receivers))
         project._receiver_counts[project.source_folder or "src1"] = count
@@ -708,7 +718,8 @@ def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths,
         if verbose:
             print(f"[run] 受音判定 {len(trace_points)} 点ぶんの音線追跡を1回で行います")
         traced, recorder = _trace_once(project, trace_points, verbose=verbose, progress=progress)
-        if traced is not None and getattr(project, "_keep_ray_hits", False):
+        if traced is not None and (project.calc_method != "image" or
+                                   getattr(project, "_keep_ray_hits", False)):
             traced, hit_data = traced
 
     results, shared_statistical = [], getattr(project, "_statistical", None)
@@ -776,7 +787,7 @@ def _opening_results(project, model, source, traced, offset, progress):
             progress(f"開口点 {index + 1}/{count}", index / count)
         result = procedure.process(
             source, point, project.dxf_path, project.radius, project.nref, project.rays,
-            model=model, openings=openings, opening_faces=faces,
+            model=model, openings=openings, opening_faces=faces, calc_method="image",
             band_number=project.band_number, band_start=project.band_start, band_width=project.band_width,
             reflection_model=project._reflection_model, absorption_table=table, atmosphere=air,
             two_sided=project.two_sided, source_placement=project._placement, emitter=project._emitter,
@@ -1358,7 +1369,8 @@ def _trace_once(project, receivers, verbose=True, progress=None):
                             if progress else None,
                             max_length=velocity * project.max_time, stats=trace_stats,
                             workers=timing.workers, pool=timing.pool,
-                            receive_hits=getattr(project, "_keep_ray_hits", False))
+                            receive_hits=(project.calc_method != "image" or
+                                          getattr(project, "_keep_ray_hits", False)))
         lr.report_stats(trace_stats, project.nref)
         print("音線軌跡:", recorder.summary())
         # ★軌跡の保存は**呼び出し側が `_run_one` のあとで**行う。
@@ -1540,6 +1552,7 @@ def _run_one(project, receiver, verbose=True, make_figures=True,
         if getattr(project, "_keep_ray_hits", False) else None,
         ray_bin_ms=project.ray_echogram_bin_ms,
         ray_ir_method=project.ray_ir_method,
+        ray_waveform=getattr(project, "_grid", None) is None,
         ray_ir_seed=(0, project.source_index or 1, project.receiver_index or 1),
         atmosphere=Atmosphere(temperature=project.temperature,
                               humidity=project.humidity,

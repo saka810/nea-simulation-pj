@@ -7998,6 +7998,91 @@ def test_grid_and_direct():
         check("格子縮小後の再集計は今回の2点だけ", len(summary.receiver_folders(project)) == 2)
 
 
+def test_ray_direct():
+    """[90] 直接音のみの両方式が同じ遮蔽と受音エネルギーを使う。"""
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    import project as pj
+    import run_project as rp
+
+    with TemporaryDirectory() as folder:
+        project = pj.Project(folder, dxf=TEST_DXF, source=[1, 1, 0.6],
+                             receiver=[0.5, 0.5, 0.4], calc_method="both",
+                             direct_only=True, level_method="energy", band_number=8)
+        with redirect_stdout(StringIO()), patch.object(lr, "loop", side_effect=AssertionError), \
+                patch.object(sr, "soundray_generator", side_effect=AssertionError):
+            both = rp.run(project, make_figures=False)
+            project.calc_method = "ray"
+            ray = rp.run(project, make_figures=False)
+        for result in (both["ray_method"], ray):
+            check("直接音の帯域別音圧レベルが両方式で一致",
+                  np.allclose(both["level"]["levels"], result["level"]["levels"], atol=1e-12, rtol=0))
+            check("直接音の STI が両方式で一致",
+                  abs(both["sti"]["sti"] - result["sti"]["sti"]) < 1e-12)
+        sub = rp._sub_project(project, 0)
+        check("直接音のみの音線法は音圧レベル・STI・WAV を保存",
+              all(Path(sub.existing_result_path("ray_method_" + key)).is_file()
+                  for key in ("spl", "sti", "wav")))
+        check("直接音のみの音線法は残響時間と明瞭度を省略",
+              all(not Path(sub.existing_result_path("ray_method_" + key)).exists()
+                  for key in ("rt", "clarity")))
+
+
+def test_ray_grid():
+    """[91] 格子と通常受音点で音線法の計算値を照合する。"""
+    import json
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    import grid_view
+    import project as pj
+    import ray_method as rm
+    import receiver_grid
+    import run_project as rp
+
+    with TemporaryDirectory() as folder:
+        project = pj.Project(folder, dxf=TEST_DXF, source=[1, 1, 0.6],
+                             receiver=[0.5, 0.5, 0.4], calc_method="ray",
+                             rays=200, nref=5, radius=0.2, max_time=0.035,
+                             cpu_mode="manual", cpu_count=1, band_number=3, band_start=2000)
+        with redirect_stdout(StringIO()):
+            single = rp.run(project, make_figures=False)
+        grid = Path(folder, receiver_grid.FILENAME)
+        grid.write_text(json.dumps({"height": 0.4, "x": [0, 1], "y": [0, 2],
+                                    "target": {"level_db": 85}}), encoding="utf-8")
+        project.calc_method = "image"
+        with redirect_stdout(StringIO()):
+            rp.run(project, make_figures=False)
+        image_csv = [Path(project.result_path("grid_levels")),
+                     Path(rp._sub_project(project, 0).result_path("spl"))]
+        image_bytes = [path.read_bytes() for path in image_csv]
+        project.calc_method = "both"
+        with redirect_stdout(StringIO()), patch.object(rm, "_waveform", side_effect=AssertionError), \
+                patch.object(lr, "loop", wraps=lr.loop) as trace:
+            result = rp.run(project, make_figures=True)
+        first = result["results"][0]["ray_method"]
+        check("格子を加えても音線追跡は一度", trace.call_count == 1)
+        check("同じ座標の音線法エコーグラムと音圧レベルが一致",
+              np.array_equal(single["ray_method"]["echo"], first["echo"])
+              and np.array_equal(single["level"]["levels"], first["level"]["levels"]))
+        check("両方の格子計算の虚像法 CSV はバイト単位で一致",
+              [path.read_bytes() for path in image_csv] == image_bytes)
+        table = Path(project.existing_result_path("grid_levels_ray"))
+        _, view = grid_view.read(project.existing_result_path("grid_view_ray"))
+        check("音線法の格子 CSV・Excel・逆算 PWL・分布図と表示用 JSON を保存",
+              table.is_file() and table.with_suffix(".xlsx").is_file()
+              and bool(list(Path(folder).rglob("*PWL_音線法.csv")))
+              and bool(list(Path(folder).rglob("*格子音圧分布_音線法.png")))
+              and len(view["datasets"]["合算 energy"]) == 2)
+        check("格子の音線法では前回の WAV も残らない",
+              not list(Path(folder).rglob("*音線法.wav")))
+
+
 def test_opening_flux():
     """[73] 開口の立体角・方向・実行入口からの片面開放。"""
     import csv
@@ -8115,6 +8200,26 @@ def test_opening_flux():
         check("開口集計Excelは数値、点別はCSV", book.active["F2"].data_type == "n"
               and next(root.rglob("*開口点別収支.csv")).is_file())
         book.close()
+        flux_paths = [next(root.rglob(f"*{name}.csv")) for name in ("開口収支", "開口点別収支")]
+        project.receiver = [1, 1, -0.5]  # 開口を通る先に置き、受音側の遮蔽も検証する。
+        with redirect_stdout(log):
+            rp.run(project, make_figures=False, save_settings=False)
+        flux_csv = [path.read_bytes() for path in flux_paths]
+        ray_echo = None
+        for method in ("ray", "both"):
+            project.calc_method = method
+            with redirect_stdout(log), patch.object(lr, "loop", wraps=lr.loop) as trace:
+                output = rp.run(project, make_figures=False, save_settings=False)
+            ray = output["ray_method"]
+            check(f"{method} の開口 CSV は虚像法とバイト単位で一致し、追跡は一度",
+                  [path.read_bytes() for path in flux_paths] == flux_csv and trace.call_count == 1)
+            check(f"{method} の開口の先へ直接音が届く", np.all(np.isfinite(ray["level"]["direct"])))
+            if ray_echo is not None:
+                check("開口の受音エコーグラムが音線法のみと両方で一致",
+                      np.array_equal(ray_echo, ray["echo"]))
+            ray_echo = ray["echo"]
+        project.calc_method = "image"
+        project.receiver = [1, 2, .5]
         project.direct_only = True
         with redirect_stdout(log), patch.object(lr, "loop", side_effect=AssertionError):
             rp.run(project, make_figures=False)
@@ -9616,6 +9721,14 @@ def test_seat_distribution():
               distribution.target_offset({"level_db":105, "band":"1000-10000"}, updated["columns"],
                                          ["seat_1"], np.array(updated["datasets"]["合算 energy"])),
               105-updated["datasets"]["合算 energy"][0][-2]))
+        project.calc_method = "ray"
+        with redirect_stdout(io.StringIO()):
+            rp.run(project, make_figures=False)
+        _, ray_data = grid_view.read(project.existing_result_path("grid_view_ray"))
+        ray_sets = ray_data["datasets"]
+        check("音線法でも DXF 客席面を素通し、同距離二音源の合算は単独より 3.0103 dB 大きい",
+              np.allclose(ray_sets["src1 energy"][0][:len(f)], single)
+              and np.allclose(ray_sets["合算 energy"][0][:len(f)], single + 10*np.log10(2)))
         stepped_plot = vg.build_plotter(model, grid=updated, off_screen=True, panel=True)
         try:
             control = next(c for c in vg.control_panel(stepped_plot).controls if c["label"] == "帯域・OA・範囲")
@@ -10089,6 +10202,44 @@ def test_shared_ray_method():
                   np.array_equal(wavfile.read(shelf.result_path("ray_method_wav"))[1],
                                  expected_wave.astype(np.float32)))
             if method == "both":
+                import result_viewer
+
+                viewer = result_viewer.Results(folder)
+                listing = viewer.listing()
+                source_shelf = sx.tagged(p, tag="src1", receiver_index=1)
+                ray_condition, = [cond for (tag, rec, cond), files in viewer.entries.items()
+                                  if files.get("spl") == source_shelf.result_path("ray_method_spl")]
+                image_condition, = [cond for (tag, rec, cond), files in viewer.entries.items()
+                                    if files.get("spl") == source_shelf.result_path("spl")]
+                check("見比べで虚像法と音線法を選べ、音源別と 3 通りの見方がそろう",
+                      ray_condition in listing["ray_conditions"] and all((tag, "rec1", condition) in viewer.entries
+                          for tag in ("src1", "src2", *sx.FOLDERS.values())
+                          for condition in (ray_condition, image_condition)))
+                check("見比べで両方式の STI を読み、平均の棚から音線法の指標を読める",
+                      all("sti" in viewer.indices("src1", "rec1", condition, {})
+                          for condition in (ray_condition, image_condition))
+                      and "EDT" in viewer.indices(sx.FOLDERS[sx.MIX_AVERAGE], "rec1",
+                                                  ray_condition, {})["energy"])
+                check("見比べで音線法の減衰曲線・エコーグラム・合成波形を読める",
+                      "energy" in viewer.decay("src1", "rec1", ray_condition, {})
+                      and "energy" in viewer.time_curve("src1", "rec1", ray_condition, "all")
+                      and "phase" in viewer.impulse_view("src1", "rec1", ray_condition, "all"))
+                catalog = auralize.Catalog(folder)
+                responses = [item for item in catalog.listing()["results"] if item["receiver"] == "rec1"]
+                audio_tags = ("src1", "src2", sx.FOLDERS[sx.MIX_SUM], sx.FOLDERS[sx.MIX_SUM_ALIGNED])
+                check("可聴化で両方式の音源別と重ね合わせを選べ、一覧作成時は波形を読まない",
+                      all(any(item["condition"] == condition and item["source"] == tag for item in responses)
+                          for condition in (ray_condition, image_condition) for tag in audio_tags)
+                      and not catalog.cache)
+                pair = [item for item in responses if item["source"] == "src1"
+                        and item["condition"] in (ray_condition, image_condition)]
+                wave_pair = [catalog._load(item["id"]) for item in pair]
+                actual = [np.linalg.norm(np.frombuffer(catalog.ir_bytes(item["id"], fs)[0], "<f4"))
+                          for item, (fs, _) in zip(pair, wave_pair)]
+                check("可聴化で両方式に同じ係数を掛け、波形の音量比を保つ",
+                      len(actual) == 2 and np.allclose(
+                          actual[0] / actual[1],
+                          np.linalg.norm(wave_pair[0][1]) / np.linalg.norm(wave_pair[1][1])))
                 wave_path = Path(shelf.result_path("ray_method_wav"))
                 wave_bytes = wave_path.read_bytes()
                 with redirect_stdout(StringIO()):
@@ -10684,7 +10835,7 @@ def main():
                test_ray_recording_selection, test_parallel_calculation,
                test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope,
                test_ray_ir_low_frequency, test_ray_ir_dense_after_direct, test_ray_source_mix,
-               test_ray_sti):
+               test_ray_sti, test_ray_direct, test_ray_grid):
         fn()
 
     failed = [name for name, ok in _results if not ok]

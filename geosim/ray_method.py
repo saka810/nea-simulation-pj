@@ -1,6 +1,7 @@
 """鏡面追跡の全受音履歴からエネルギー指標と可聴化用の応答を作る。"""
 
 import csv
+from itertools import chain
 
 import numpy as np
 from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
@@ -240,11 +241,12 @@ class Source:
 
     def __init__(self, mesh, faces, placement, emitter, ray_count, frequencies,
                  band_width, atmosphere, reflection_model, fs, *, directions=None,
-                 ray_ir_method="envelope"):
+                 ray_ir_method="envelope", direct_only=False, waveform=True):
         from project import validate_ray_ir_method
 
         validate_ray_ir_method(ray_ir_method)
         self.ir_method = ray_ir_method
+        self.waveform = waveform
         self.faces = faces
         self.placement = placement
         self.emitter = emitter
@@ -254,18 +256,18 @@ class Source:
         self.air_loss = atmosphere.absorption_coefficient(ab.exact_midband(frequencies))
         self.impedance = atmosphere.density * atmosphere.sound_velocity
         self.surface_q = 4 * np.pi / placement.solid_angle
-        self.launch = emitter.energy_weight(directions, frequencies, self.surface_q)
+        self.launch = None if direct_only else emitter.energy_weight(directions, frequencies, self.surface_q)
         self.ray_count = ray_count
         alpha = np.asarray([face.absorption_coefficient for face in mesh])
-        if reflection_model == "impedance":
+        if reflection_model == "impedance" and not direct_only:
             print("[音線法] 反射履歴に入射角が無いため、計算用の垂直入射吸音率を乱入射へ変換して使います")
             alpha = ab.normal_to_random(alpha)
         self.reflection = 1 - alpha
         lower, upper = ab.band_edges(frequencies, band_width)
-        if np.any(upper >= fs / 2):
+        if waveform and np.any(upper >= fs / 2):
             raise ValueError("音線法の帯域上端がナイキスト周波数以上です。帯域またはサンプリング周波数を見直してください")
         self.edges = np.column_stack((lower, upper))
-        self.filter_bank = kernels(frequencies, band_width, fs) if ray_ir_method == "comsol" else None
+        self.filter_bank = kernels(frequencies, band_width, fs) if waveform and ray_ir_method == "comsol" else None
         self.fs = fs
 
     def received(self, receiver, histories, hits, radius, max_time):
@@ -282,10 +284,11 @@ class Source:
         for start in range(0, len(selected), HIT_CHUNK):
             end = min(start + HIT_CHUNK, len(selected))
             indices = selected[start:end]
-            walls = np.fromiter((wall for i in indices for wall in histories[i]), dtype=np.int32)
-            owners = np.repeat(np.arange(len(indices)), reflection_count[start:end])
-            power = np.ones((len(indices), len(self.frequencies)))
-            np.multiply.at(power, owners, self.reflection[walls])
+            counts = reflection_count[start:end]
+            walls = np.fromiter(chain.from_iterable(map(histories.__getitem__, indices)),
+                                dtype=np.int32, count=int(counts.sum()))
+            offsets = np.r_[0, np.cumsum(counts[:-1])]
+            power = np.multiply.reduceat(self.reflection[walls], offsets, axis=0)
             launch = (self.launch if np.ndim(self.launch) == 0 else self.launch[hits.ray_id[indices]])
             power *= launch / (self.ray_count * self.surface_q)
             received[start:end] = (power * np.exp(-distance[start:end, None] * self.air_loss)
@@ -309,13 +312,21 @@ class Source:
 
 
 def calculate(source, receiver, histories, hits, radius, max_time, bin_ms,
-              source_power_db, measures, fit, *, noise_level_db=None, seed=None):
+              source_power_db, measures, fit, *, noise_level_db=None, seed=None, direct_pulses=None):
     """エコーグラム、指標、帯域再構築と合成波形を作る。"""
     if not np.isfinite(bin_ms) or bin_ms <= 0:
         raise ValueError("音線法のエコーグラムの時間刻みは正の値にしてください")
-    distance, received, reflections, source_distance = source.received(
-        receiver, histories, hits, radius, max_time)
-    times = distance / source.atmosphere.sound_velocity
+    if direct_pulses is None:
+        distance, received, reflections, source_distance = source.received(
+            receiver, histories, hits, radius, max_time)
+        times = distance / source.atmosphere.sound_velocity
+    else:
+        # 遮蔽・放射・経路長は虚像法と同じ直接音のパルス列を使う。
+        times, distance = direct_pulses.time, direct_pulses.distance
+        reflections = direct_pulses.reflection_count
+        source_distance = float(np.linalg.norm(np.asarray(receiver) - source.placement.point))
+        received = sl.received_energy(times, direct_pulses.energy, distance,
+                                      source.atmosphere, source.frequencies)
     spectrum, total, sti = None, None, None
     if ab.is_third_octave(source.band_width):
         print("[音線法の STI] 1/3 オクターブでは出しません。STI が要るときは帯域幅を 1/1 にしてください")
@@ -333,19 +344,36 @@ def calculate(source, receiver, histories, hits, radius, max_time, bin_ms,
     bins = max(1, int(np.ceil(max_time / dt)))
     if bins > 1 and (bins - 1) * dt >= max_time:
         bins -= 1
-    index = np.minimum((times / dt).astype(int), bins - 1)
-    echo = np.zeros((bins, len(source.frequencies)))
-    np.add.at(echo, index, pressure_squared)
+    in_window = times < max_time
+    echo_times, echo_energy, echo_reflections = times[in_window], pressure_squared[in_window], reflections[in_window]
+    index = np.minimum((echo_times / dt).astype(int), bins - 1)
+    echo = np.column_stack([np.bincount(index, band, minlength=bins) for band in echo_energy.T])
     counts = np.bincount(index, minlength=bins)
-    rt, clarity = echo_measures(echo, bin_ms, source.frequencies, measures, fit)
+    rt, clarity = (echo_measures(echo, bin_ms, source.frequencies, measures, fit)
+                   if direct_pulses is None else (None, None))
     level = sl.band_levels(times if len(times) else [source_distance / source.atmosphere.sound_velocity],
                            received if len(times) else np.zeros((1, len(source.frequencies))),
                            distance if len(times) else [source_distance], source.atmosphere,
                            source.frequencies, source_power_db, source_distance,
                            reflection_count=reflections if len(times) else [0],
                            already_received=True, verbose=False)
-    if not len(times):
+    if not len(echo_times):
         print("[音線法] 応答の長さ以内に届く音がありません")
+    wave = (_waveform(source, receiver, echo_times, echo_energy, echo_reflections, max_time, seed)
+            if getattr(source, "waveform", True) else None)
+    direct = np.flatnonzero(echo_reflections == 0)
+    return {"echo": echo, "counts": counts, "reverberation": rt, "clarity": clarity, "level": level,
+            "sti": sti, "modulation_sum": spectrum, "received_total": total,
+            "impulse": wave, "arrival_count": len(times), "bin_ms": bin_ms, "fs": source.fs,
+            "ir_method": source.ir_method, "max_time": max_time, "frequencies": source.frequencies,
+            "first_arrival": float(echo_times.min()) if len(echo_times) else 0.0,
+            "delay_ms": source.emitter.delay_ms,
+            "direct_bin": int(index[direct[0]]) if len(direct) else None,
+            "direct_energy": echo_energy[direct].sum(axis=0)}
+
+
+def _waveform(source, receiver, times, pressure_squared, reflections, max_time, seed):
+    """到来エネルギーを帯域波形に戻す。"""
     fs = source.fs
     samples = max(2, int(round(max_time * fs)))
     if source.ir_method == "comsol":
@@ -362,15 +390,7 @@ def calculate(source, receiver, histories, hits, radius, max_time, bin_ms,
     wave = np.sqrt(4 * np.pi / source.impedance * 2 * widths / fs) @ bands
     if source.emitter.delay_ms:
         wave = impulse.delay_waveform(wave, source.emitter.delay_ms * fs / 1000)
-    direct = np.flatnonzero(reflections == 0)
-    return {"echo": echo, "counts": counts, "reverberation": rt, "clarity": clarity, "level": level,
-            "sti": sti, "modulation_sum": spectrum, "received_total": total,
-            "impulse": (np.arange(len(wave)) / fs, wave), "bin_ms": bin_ms, "fs": fs,
-            "ir_method": source.ir_method, "max_time": max_time, "frequencies": source.frequencies,
-            "first_arrival": float(times.min()) if len(times) else 0.0,
-            "delay_ms": source.emitter.delay_ms,
-            "direct_bin": int(index[direct[0]]) if len(direct) else None,
-            "direct_energy": pressure_squared[direct].sum(axis=0)}
+    return np.arange(len(wave)) / fs, wave
 
 
 def echo_measures(echo, bin_ms, frequencies, measures, fit):
@@ -415,19 +435,26 @@ def write(project, result, frequencies, *, warn_comsol=True):
         for i, row in enumerate(result["echo"]):
             writer.writerow([i * dt, min((i + 1) * dt, project.max_time * 1000),
                              result["counts"][i], *row])
-    rv.write_decay_measures(path("rt"), result["reverberation"])
-    rv.write_decay_curve(path("decay"), result["reverberation"])
-    rv.write_clarity_measures(path("clarity"), result["clarity"])
+    keys = ["echo", "spl"]
+    if result["reverberation"] is not None:
+        rv.write_decay_measures(path("rt"), result["reverberation"])
+        rv.write_decay_curve(path("decay"), result["reverberation"])
+        keys.extend(("rt", "decay"))
+    if result["clarity"] is not None:
+        rv.write_clarity_measures(path("clarity"), result["clarity"])
+        keys.append("clarity")
     sl.write_levels(path("spl"), result["level"])
     sti = result["sti"]
     if sti is not None:
         sl.write_sti(path("sti"), sti)
-    time, wave = result["impulse"]
-    if warn_comsol and result["ir_method"] == "comsol":
-        print("[音線法] ★可聴化用の波形（ir_音線法）は試作段階です。応答の後半がエコーグラムと合わない"
-              "ことがあるので、響きの長さの判断には使わないでください（指標には影響しません）")
-    impulse.write_impulse_response(path("ir"), time, wave)
-    # 浮動小数点 WAV に書き、条件ごとのピーク調整やクリップを避ける。
-    wavfile.write(path("wav"), int(result["fs"]), wave.astype(np.float32))
+        keys.append("sti")
+    if result["impulse"] is not None:
+        time, wave = result["impulse"]
+        if warn_comsol and result["ir_method"] == "comsol":
+            print("[音線法] ★可聴化用の波形（ir_音線法）は試作段階です。応答の後半がエコーグラムと合わない"
+                  "ことがあるので、響きの長さの判断には使わないでください（指標には影響しません）")
+        impulse.write_impulse_response(path("ir"), time, wave)
+        # 浮動小数点 WAV に書き、条件ごとのピーク調整やクリップを避ける。
+        wavfile.write(path("wav"), int(result["fs"]), wave.astype(np.float32))
 
-    write_workbook(project, [key for key, _ in RAY_TABLES if key != "sti" or sti is not None])
+    write_workbook(project, keys)

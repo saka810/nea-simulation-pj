@@ -117,9 +117,11 @@ class Results:
         self.rt_any = (getattr(project, "rt_any_start_db", -5.0),
                        getattr(project, "rt_any_end_db", -35.0))
         root = os.path.join(self.folder, pj.RESULT_DIR)
-        entries = {}          # (shelf, rec, cond) -> {key: path}
-        suffixes = ("decay.csv", "rt.csv", "clarity.csv", "spl.csv", "sti.csv",
-                    "pulses.csv", "ir.csv")
+        entries, ray_entries = {}, {}
+        keys = ("decay", "rt", "clarity", "spl", "sti", "pulses", "ir")
+        result_keys = {pj.RESULT_FILES[key]: key for key in keys}
+        result_keys.update({pj.RESULT_FILES["ray_method_" + key]: "ray_method_" + key
+                            for key in (*keys, "echo") if key != "pulses"})
         for directory, dirs, files in os.walk(root):
             parts = [p for p in os.path.relpath(directory, root).replace("\\", "/").split("/")
                      if p and p != "."]
@@ -134,12 +136,20 @@ class Results:
                 continue
             shelf = next((p for p in parts if p != receiver), "")
             for name in files:
-                for suffix in suffixes:
+                for suffix, key in result_keys.items():
                     if name.endswith("_" + suffix) or name == suffix:
-                        stem = name[:-len(suffix)].rstrip("_")
-                        cond = self._condition(stem)
-                        entries.setdefault((shelf, receiver, cond), {})[suffix[:-4]] = \
-                            os.path.join(directory, name)
+                        stem = name[:-len(suffix)].removesuffix("_")
+                        cond = self._condition(stem.rstrip("_"))
+                        if key.startswith("ray_method_"):
+                            ray_entries.setdefault((shelf, receiver, cond), {})[key.removeprefix("ray_method_")] = (
+                                au.named_result(project, directory, stem, key))
+                        else:
+                            entries.setdefault((shelf, receiver, cond), {})[key] = os.path.join(directory, name)
+        labels = au.ray_condition_labels((key[2] for key in entries),
+                                         (key[2] for key in ray_entries))
+        self.ray_conditions = {label: cond for cond, label in labels.items()}
+        entries.update({(shelf, rec, labels[cond]): paths
+                        for (shelf, rec, cond), paths in ray_entries.items()})
         self.entries = entries
         self.shelves = sorted({k[0] for k in entries}, key=au._source_order)
         self.conditions = sorted({k[2] for k in entries}, key=au.natural_key)
@@ -171,13 +181,16 @@ class Results:
     def listing(self):
         if self._bands is None:
             self._bands = self._find_bands()
-        return {
+        data = {
             "project": self.title, "room": self.room, "folder": self.folder,
             "shelves": self.shelves, "conditions": self.conditions,
             "receivers": self.receivers, "bands": self._bands,
             "rt_any": list(self.rt_any),
             "head_azimuth": getattr(self.project, "head_azimuth", 0.0),
         }
+        if self.ray_conditions:
+            data["ray_conditions"] = list(self.ray_conditions)
+        return data
 
     def _find_bands(self):
         bands = []
@@ -187,6 +200,12 @@ class Results:
                 if frequencies is not None:
                     bands = [float(f) for f in frequencies]
                     break
+        if not bands and self.ray_conditions:
+            for (shelf, rec, cond), files in self.entries.items():
+                if cond in self.ray_conditions and "spl" in files:
+                    table = tb.read_sectioned_table(files["spl"])
+                    if table is not None:
+                        return [float(f) for f in table["frequencies"]]
         return bands
 
     # ---- 読む ---------------------------------------------------------------
@@ -231,6 +250,11 @@ class Results:
         return os.path.join(self.folder, pj.RESULT_DIR, f"{stem}_吸音率と理論値.csv")
 
     def room_table(self, cond):
+        if cond in self.ray_conditions:
+            base = self.ray_conditions[cond]
+            stem = f"{self.room}_{base}" if base else self.room
+            path = au.named_result(self.project, os.path.join(self.folder, pj.RESULT_DIR), stem, "room")
+            return tb.read_sectioned_table(path)
         return tb.read_sectioned_table(self._room_path(cond))
 
     # ---- 減衰曲線 -----------------------------------------------------------
@@ -255,7 +279,9 @@ class Results:
                 return 1.0 / fs, {_band_key(fc): base["decay"][j].astype(np.float32)
                                   for j, fc in enumerate(base["frequencies"])}
             return self._cached(self.decay_cache, ir_path, load, self.KEEP_IR)
-        path = files.get("decay")
+        return self._saved_decay(files.get("decay"))
+
+    def _saved_decay(self, path):
         if not path:
             return None
         data = np.loadtxt(path, delimiter=",", skiprows=1, ndmin=2, encoding="utf-8-sig")
@@ -269,6 +295,45 @@ class Results:
         dt = float(data[1, 0] - data[0, 0]) if len(data) > 1 else DISPLAY_STEP
         return dt, curves
 
+    def _ray_echo(self, files):
+        """エコーグラムの帯域とエネルギーを保存時の刻みで読む。"""
+        path = files.get("echo")
+        if path is None:
+            return None
+
+        def load():
+            with open(path, encoding="utf-8-sig") as stream:
+                head = stream.readline().strip().split(",")
+            frequencies = [float(re.fullmatch(r"p2_([\d.]+)Hz_Pa2", key)[1]) for key in head[3:]]
+            data = np.loadtxt(path, delimiter=",", skiprows=1, ndmin=2, encoding="utf-8-sig")
+            dt = (data[1, 0] if len(data) > 1 else data[0, 1]) / 1000
+            return dt, np.asarray(frequencies), data[:, 3:]
+
+        return self._cached(self.decay_cache, ("echo", path), load, self.KEEP_IR)
+
+    def _ray_decay(self, files, rt_any):
+        if "decay" not in files:
+            return {}
+        echo = self._ray_echo(files)
+        if echo is None:
+            dt, curves = self._saved_decay(files["decay"])
+        else:
+            dt, frequencies, energy = echo
+            if len(energy) == 1:
+                energy = np.pad(energy, ((0, 1), (0, 0)))
+            base = rv.decay_curves(np.arange(len(energy)) * dt, None, frequencies=frequencies,
+                                   band_energy=energy, fit=self.fit_method(), verbose=False)
+            curves = {_band_key(f): curve for f, curve in zip(frequencies, base["decay"])}
+        fits = {}
+        for fc, curve in curves.items():
+            ranges = dict(es.RANGES, RTany=tuple(rt_any.get(fc, rt_any.get("*", self.rt_any))))
+            fits[fc] = self._fits(curve, dt, ranges, fit=self.fit_method())
+        step = max(1, int(round(DISPLAY_STEP / dt)))
+        return self._clean({"energy": {"t0": 0.0, "dt": dt * step,
+                            "curves": {fc: _round(np.maximum(c[::step], -200.0), 2)
+                                       for fc, c in curves.items()},
+                            "fits": fits}})
+
     def bands(self):
         return self.listing()["bands"] or None
 
@@ -276,10 +341,15 @@ class Results:
         return getattr(self.project, "decay_fit", None) or rv.DEFAULT_DECAY_FIT
 
     @staticmethod
-    def _fits(curve, dt, ranges):
+    def _fits(curve, dt, ranges, *, fit=None):
         out = {}
         for key, (start, end) in ranges.items():
-            value, info = es.decay_time(curve, dt, start, end)
+            if fit is None:
+                value, info = es.decay_time(curve, dt, start, end)
+            else:
+                value, info = rv._decay_time(curve, dt, start, end, fit=fit, detail=True)
+                if info is not None and not np.isfinite(info["intercept_db"]):
+                    info["intercept_db"] = start - info["slope_db_per_s"] * info["range_s"][0]
             out[key] = None if info is None else {
                 "T": float(value), "a": info["slope_db_per_s"], "b": info["intercept_db"],
                 "xi": info["xi"], "start": start, "end": end}
@@ -288,6 +358,8 @@ class Results:
     def decay(self, shelf, rec, cond, rt_any):
         """両方の足し方の減衰曲線（1 ms 刻み）と、EDT/T20/T30/RTany の回帰。"""
         files = self._files(shelf, rec, cond)
+        if cond in self.ray_conditions:
+            return self._ray_decay(files, rt_any)
         out = {}
         phase = self._phase_decay(files)
         if phase is not None:
@@ -327,6 +399,7 @@ class Results:
 
     def _indices(self, shelf, rec, cond, rt_any):
         files = self._files(shelf, rec, cond)
+        ray = cond in self.ray_conditions
         decay = self.decay(shelf, rec, cond, rt_any)
         bands = None
         out = {"phase": {}, "energy": {}, "only": {}}
@@ -341,12 +414,20 @@ class Results:
                                       for k in keys]
         if bands is None:
             bands = self.listing()["bands"]
+        if ray and files.get("rt"):
+            freq, rows = tb.read_frequency_table(files["rt"])
+            if freq is not None:
+                if not len(bands):
+                    bands = freq
+                for name in ("EDT", "T20", "T30"):
+                    if name + "_s" in rows:
+                        out["energy"][name] = self._on_bands(freq, rows[name + "_s"], bands)
         # 明瞭度：位相考慮＝clarity.csv／エネルギー和＝パルス列から
         if files.get("clarity"):
             freq, rows = tb.read_frequency_table(files["clarity"])
             for key in ("C50_db", "C80_db", "D50", "Ts_s"):
                 if key in rows:
-                    out["phase"][key] = self._on_bands(freq, rows[key], bands)
+                    out["energy" if ray else "phase"][key] = self._on_bands(freq, rows[key], bands)
         p = self.pulses(shelf, rec, cond)
         if p is not None and len(p["time"]):
             for key, values in es.clarity(p["time"], p["received"]).items():
@@ -500,6 +581,16 @@ class Results:
             with np.errstate(divide="ignore"):
                 db = 10.0 * np.log10(np.maximum(smooth / (smooth.max() or 1.0), 1e-12))
             out["energy"] = {"t0": 0.0, "dt": DISPLAY_STEP, "y": _round(np.maximum(db, -120.0), 2)}
+        if cond in self.ray_conditions:
+            echo = self._ray_echo(self._files(shelf, rec, cond))
+            if echo is not None:
+                dt, frequencies, bands = echo
+                grid = bands.sum(axis=1) if not band or band == "all" else (
+                    bands[:, self._band_column({"frequencies": frequencies}, band)])
+                window = min(len(grid), max(1, int(round(ENVELOPE_S / dt))))
+                smooth = np.convolve(grid, np.ones(window) / window, mode="same")
+                db = 10 * np.log10(np.maximum(smooth / (smooth.max() or 1.0), 1e-12))
+                out["energy"] = {"t0": 0.0, "dt": dt, "y": _round(db, 2)}
         return out
 
     # ---- 到来方向 ------------------------------------------------------------

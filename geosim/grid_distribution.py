@@ -164,7 +164,7 @@ def color_indices(values, scale):
     return np.where(np.isnan(values), np.nan, indices)
 
 
-def _figures(path, planes, values, columns, limits, tag, primary, scale):
+def _figures(path, planes, values, columns, limits, tag, primary, scale, suffix=""):
     import matplotlib.pyplot as plt
     from matplotlib.collections import PolyCollection
     from matplotlib import colormaps
@@ -195,15 +195,15 @@ def _figures(path, planes, values, columns, limits, tag, primary, scale):
                 bar = fig.colorbar(layer, ax=ax, label="Relative Lp [dB]" if relative else "Lp [dB]")
                 if scale:
                     bar.set_ticks(range(len(scale["labels"])), labels=scale["labels"])
-                fig.savefig(folder / path.prefixed(f"格子音圧_{tag}_面{n}_{column}.png"))
+                fig.savefig(folder / path.prefixed(f"格子音圧_{tag}_面{n}_{column}{suffix}.png"))
                 if n == 1 and k == primary:
-                    fig.savefig(folder / path.prefixed("格子音圧分布.png"))
+                    fig.savefig(folder / path.prefixed(f"格子音圧分布{suffix}.png"))
             finally:
                 plt.close(fig)
         start = end
 
 
-def write(project, result, planes, spec, figures):
+def write(project, result, planes, spec, figures, *, ray=False):
     frequencies = result["frequencies"]
     ranges = range_masks(spec, frequencies, project.band_width)
     columns = [band_column("Lp", f, "dB") for f in frequencies] + ["Lp_OA_dB", "LpA_OA_dB"]
@@ -212,6 +212,10 @@ def write(project, result, planes, spec, figures):
     methods = ["energy", "coherent"] if level_method == "both" else [level_method]
     if any(m not in ("energy", "coherent") for m in methods):
         raise ValueError("level_method は energy / coherent / both です")
+    table_key, view_key, suffix = "grid_levels", "grid_view", ""
+    if ray:
+        methods = ["energy"]
+        table_key, view_key, suffix = "grid_levels_ray", "grid_view_ray", "_音線法"
     source_results = result.get("source_results", [result])
     groups = [r.get("results", [r]) for r in source_results]
     names = [p.name for p in planes for _ in p.points]
@@ -227,12 +231,27 @@ def write(project, result, planes, spec, figures):
             shelves[label] = sx.tagged(project, index=i)
         if len(group) != len(points) or not np.allclose(points, [r["receiver_point"] for r in group]):
             raise ValueError("格子と計算結果の受音点番号・座標が一致しません")
+        if ray:
+            ray_results = [item["ray_method"] for item in group]
+            bands = np.array([item["level"]["levels"] if item["arrival_count"] else
+                              np.full(len(frequencies), np.nan) for item in ray_results])
+            data[label, "energy"] = totals(bands, correction, ranges.values())
+            continue
         for method in methods:
             key = "coherent" if method == "coherent" else "levels"
             bands = [item["level"][key] if item["level"] else np.full(len(frequencies), np.nan)
                      for item in group]
             data[label, method] = totals(np.array(bands), correction, ranges.values())
-    if multi:
+    if multi and ray:
+        # 全時間の帯域エネルギーを足す。電気遅延でエネルギー総量は変わらない。
+        scale = np.log(10.) / 10
+        bands = np.array([data[label, "energy"][:, :len(frequencies)]
+                          for label in shelves if label != "合算"])
+        missing = np.isnan(bands)
+        summed = np.logaddexp.reduce(np.where(missing, -np.inf, bands) * scale, axis=0) / scale
+        summed[missing.all(axis=0)] = np.nan
+        data["合算", "energy"] = totals(summed, correction, ranges.values())
+    elif multi:
         delays = [project._source_attributes[f"src{i+1}"].delay_ms / 1000 for i in range(len(groups))]
         mixed = [_mixed(items, delays, project, frequencies, methods) for items in zip(*groups, strict=True)]
         for method in methods:
@@ -251,7 +270,7 @@ def write(project, result, planes, spec, figures):
             rows = [["共通（音源利得を加える前）", delta, *power]]
             for name, attr in getattr(project, "_source_attributes", {}).items():
                 rows.append([name, delta, *(power + attr.gain_db)])
-            _table(Path(project.result_path("grid_levels")).with_name(project.prefixed(f"{tag}PWL.csv")),
+            _table(Path(project.result_path(table_key)).with_name(project.prefixed(f"{tag}PWL{suffix}.csv")),
                    ["目標から逆算した値", "共通オフセット_dB",
                     *[f"PWL_{f:g}Hz" for f in frequencies]], rows)
     limits_by_scale = {}
@@ -264,7 +283,7 @@ def write(project, result, planes, spec, figures):
     for (label, method), values in data.items():
         limits = limits_by_scale[method.endswith("_目標から逆算")]
         shelf = shelves[label]
-        base = Path(shelf.result_path("grid_levels"))
+        base = Path(shelf.result_path(table_key))
         path = base if method == methods[0] else base.with_stem(base.stem + "_" + method)
         rows = ([i+1, *pt, "到達経路なし" if np.isnan(row).all() else "受音", names[i],
                  *uv[i], method, *row] for i, (pt, row) in enumerate(zip(points, values)))
@@ -272,7 +291,8 @@ def write(project, result, planes, spec, figures):
                       *columns], rows)
         if figures:
             primary = int(np.argmin(abs(frequencies - 1000))) if method == methods[0] else None
-            _figures(shelf, planes, values, columns, limits, method, primary, scales.get(method.endswith("_目標から逆算")))
+            _figures(shelf, planes, values, columns, limits, method, primary,
+                     scales.get(method.endswith("_目標から逆算")), suffix)
         serialized = np.where(np.isfinite(values), values, None)
         if scales:
             serialized[np.isneginf(values)] = "-Infinity"
@@ -286,7 +306,7 @@ def write(project, result, planes, spec, figures):
                 "faces": [[f.material, f.normal.tolist(), f.vertexes.tolist()] for f in model.mesh],
                 "sources": np.asarray(result.get("sources", [project.source] if project.source is not None
                                                   else model.source_points)).tolist()}
-    Path(project.result_path("grid_view")).write_text(json.dumps(snapshot, ensure_ascii=False,
+    Path(project.result_path(view_key)).write_text(json.dumps(snapshot, ensure_ascii=False,
                                                        allow_nan=False), encoding="utf-8")
 
 
@@ -299,8 +319,8 @@ def clear_previous(project):
         shelves.extend(sx.tagged(project, tag=p.name) for p in base.iterdir()
                        if p.is_dir() and re.fullmatch(r"src[1-9][0-9]*", p.name))
     method = r"(?:energy|coherent)(?:_目標から逆算)?"
-    tables = rf"(?:受音点格子音圧(?:_{method})?|(?:energy|coherent)_目標から逆算PWL)\.(?:csv|xlsx)"
-    figures = rf"格子音圧(?:分布|_{method}_面\d+_LpA?_(?:OA|[\d.eE+\-]+Hz)(?:_dB)?)\.png"
+    tables = rf"(?:受音点格子音圧(?:_{method})?|(?:energy|coherent)_目標から逆算PWL)(?:_音線法)?\.(?:csv|xlsx)"
+    figures = rf"格子音圧(?:分布|_{method}_面\d+_LpA?_(?:OA|[\d.eE+\-]+Hz)(?:_dB)?)(?:_音線法)?\.png"
     for shelf in shelves:
         prefix = re.escape(shelf.prefixed(""))
         for folder, pattern in ((Path(shelf.result_path("grid_levels")).parent, tables),
@@ -309,4 +329,6 @@ def clear_previous(project):
                 for path in folder.iterdir():
                     if path.is_file() and re.fullmatch(prefix + pattern, path.name):
                         path.unlink()
+    for path in project.result_candidates("grid_view_ray"):
+        Path(path).unlink(missing_ok=True)
 

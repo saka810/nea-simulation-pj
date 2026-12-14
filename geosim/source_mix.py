@@ -486,9 +486,11 @@ def _ray_results_at(project, source_results, index):
                 raise ValueError(f"src{number} の{label}が src1 と一致しません")
         if one["echo"].shape != reference["echo"].shape or len(one["counts"]) != len(one["echo"]):
             raise ValueError(f"src{number} のエコーグラムの配列の大きさが一致しません")
+        if (one["impulse"] is None) != (reference["impulse"] is None):
+            raise ValueError(f"src{number} の波形の有無が src1 と一致しません")
         samples = max(2, round(one["max_time"] * one["fs"]))
         samples += int(np.ceil(one["delay_ms"] * one["fs"] / 1000))
-        if len(one["impulse"][1]) != samples:
+        if one["impulse"] is not None and len(one["impulse"][1]) != samples:
             raise ValueError(f"src{number} の波形の長さが電気遅延を含む応答の長さと一致しません")
         if one["max_time"] != project.max_time:
             raise ValueError(f"src{number} の応答の長さが今回の設定と一致しません")
@@ -529,7 +531,8 @@ def superpose_ray(project, results, aligned=False):
     counts = np.zeros(len(echo))
     bin_edges = np.r_[np.arange(len(echo)), first["max_time"] * 1000 / bin_ms]
     # 波形は単独音源と同じく電気遅延ぶん末尾が延びる。
-    wave = np.zeros(max(len(one["impulse"][1]) for one in results))
+    wave = (None if first["impulse"] is None else
+            np.zeros(max(len(one["impulse"][1]) for one in results)))
     discarded = []
     for one in results:
         arrival = one["first_arrival"] if aligned else 0.0
@@ -550,10 +553,11 @@ def superpose_ray(project, results, aligned=False):
         discarded.append(float(lost @ one["echo"].sum(axis=1)))
 
         # 個別の波形には既に電気遅延が入っている。必要なら伝搬時間だけを引く。
-        samples = one["impulse"][1][round(arrival * fs):]
-        wave[:len(samples)] += samples
+        if wave is not None:
+            samples = one["impulse"][1][round(arrival * fs):]
+            wave[:len(samples)] += samples
 
-    rt, clarity = rm.echo_measures(
+    rt, clarity = (None, None) if first["reverberation"] is None else rm.echo_measures(
         echo, bin_ms, frequencies,
         rv.measures_with_any(project.rt_any_start_db, project.rt_any_end_db),
         project.decay_fit or rv.DEFAULT_DECAY_FIT)
@@ -589,7 +593,8 @@ def superpose_ray(project, results, aligned=False):
                                         project.source_power_db, project.noise_level_db)
     return {**first, "echo": echo, "counts": counts, "reverberation": rt, "clarity": clarity,
             "sti": sti, "modulation_sum": spectrum, "received_total": total,
-            "level": level, "impulse": (np.arange(len(wave)) / fs, wave)}, np.asarray(discarded)
+            "level": level, "impulse": None if wave is None else (np.arange(len(wave)) / fs, wave)
+            }, np.asarray(discarded)
 
 
 def _average_ray_sti(sub, tags, index):
@@ -627,7 +632,8 @@ def _write_ray_average(sub, tags, index, results):
     import ray_method as rm
 
     averaged = {}
-    for key in ("rt", "clarity", "spl"):
+    keys = ("spl",) if results[0]["reverberation"] is None else ("rt", "clarity", "spl")
+    for key in keys:
         result_key = "ray_method_" + key
         tables = []
         for tag in tags:

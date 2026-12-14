@@ -109,6 +109,8 @@ RESULT_FILES = {
     # 開いた辺（自由端 / T字接合）の一覧。★形だけで決まるので条件にも受音点にも依らない
     "grid_view": "客席音圧分布.json",
     "grid_levels": "受音点格子音圧.csv",
+    "grid_view_ray": "客席音圧分布_音線法.json",
+    "grid_levels_ray": "受音点格子音圧_音線法.csv",
     "opening_flux": "開口収支.csv",
     "opening_book": "開口収支.xlsx",
     "opening_points": "開口点別収支.csv",
@@ -127,7 +129,8 @@ CLOSED_CHOICES = (CLOSED_AUTO, CLOSED_YES, CLOSED_NO)
 # **受音点に依らない**結果。受音点ごとのフォルダではなく `結果/` 直下に置く。
 #   室の吸音と理論値 … 室形状と材料だけで決まる
 #   音線軌跡         … 音源から出た音線の形。受音点をまたいで共有している（F-6）
-SHARED_RESULTS = {"grid_view", "grid_levels", "source_attributes", "room", "raylog", "points", "open_edges",
+SHARED_RESULTS = {"grid_view", "grid_levels", "grid_view_ray", "grid_levels_ray",
+                  "source_attributes", "room", "raylog", "points", "open_edges",
                   "opening_flux", "opening_book", "opening_points"}
 
 # **音源に依らない**結果。音源が複数あっても `結果/` 直下に置く（`結果/srcM/` に入れない）。
@@ -136,7 +139,7 @@ SHARED_RESULTS = {"grid_view", "grid_levels", "source_attributes", "room", "rayl
 #   開いた辺         … 形だけで決まる
 # ★**音線軌跡（raylog）と経路（paths）は音源に依る**ので入れない。
 #   軌跡は音源から出た音線そのもの、経路は音源→受音点の反射の並びである
-SOURCE_SHARED_RESULTS = {"grid_view", "source_attributes", "room", "points", "open_edges"}
+SOURCE_SHARED_RESULTS = {"grid_view", "grid_view_ray", "source_attributes", "room", "points", "open_edges"}
 
 # **条件（吸音材）に依らない**結果。ファイル名に条件名を付けず、対象室名だけにする。
 #   経路の幾何 … 吸音に依らない（それを使い回すのがこの仕組みの目的）

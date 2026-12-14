@@ -503,6 +503,11 @@ async function build(p) {
   const spec = { series: [], legend: [], hlines: [], bands: [] };
   const base = c => ({ shelf: p.shelf, rec: c.rec, cond: c.cond });
   const missing = [];
+  const isRay = c => (catalog.ray_conditions || []).includes(c.cond);
+  const methodsFor = c => {
+    if (!isRay(c) || p.kind === "etc") return methods;
+    return methods.filter(m => m === (p.kind === "impulse" ? "phase" : "energy"));
+  };
 
   if (p.kind === "decay") {
     const [ra0, ra1] = rtanyOf(p.conds[0])[p.band] || catalog.rt_any;
@@ -511,7 +516,7 @@ async function build(p) {
     let tEnd = 0.3;
     for (const [i, c] of list.entries()) {
       const d = await getJSON(`/api/decay?${q({ ...base(c), rtany: rtanyParam(c.cond) })}`);
-      for (const m of methods) {
+      for (const m of methodsFor(c)) {
         const part = d[m];
         if (!part || !part.curves[p.band]) { missing.push(`${comboName(p, c)} ${METHOD_NAME[m]}`); continue; }
         const st = styleFor(p, c, m, i);
@@ -560,7 +565,7 @@ async function build(p) {
         spec.legend.push({ color, text: `${comboName(p, c)}${p.kind === "sti" && d.sti != null ? `　STI ${d.sti.toFixed(2)}` : ""}` });
         all.push(...y);
       } else {
-        for (const m of methods) {
+        for (const m of methodsFor(c)) {
           const y = (d[m] || {})[idx];
           if (!y) { missing.push(`${comboName(p, c)} ${METHOD_NAME[m]}`); continue; }
           const st = styleFor(p, c, m, i);
@@ -622,13 +627,14 @@ async function build(p) {
     let tEnd = 0.2;
     for (const [i, c] of list.entries()) {
       const d = await getJSON(`/api/impulse?${q({ ...base(c), band: p.band })}`);
-      for (const m of methods) {
+      for (const m of methodsFor(c)) {
         const st = styleFor(p, c, m, i);
         if (m === "phase" && d.phase) {
           let y = d.phase.y;
           if (db) { const pk = Math.max(...y.map(Math.abs)) || 1; y = y.map(v => 10 * Math.log10(Math.max((v / pk) ** 2, 1e-12))); }
           spec.series.push({ t0: d.phase.t0, dt: d.phase.dt, y, color: st.color, width: 1, name: `${comboName(p, c)} 波形` });
-          spec.legend.push({ color: st.color, text: `${comboName(p, c)} 位相考慮（波形）` });
+          const label = isRay(c) ? "合成波形" : "位相考慮（波形）";
+          spec.legend.push({ color: st.color, text: `${comboName(p, c)} ${label}` });
           const loud = lastAbove(y, db ? -60 : 1e-3, db);
           tEnd = Math.max(tEnd, (loud + 1) * d.phase.dt * 1.05);
         } else if (m === "energy" && d.energy) {
@@ -652,8 +658,9 @@ async function build(p) {
         const part = d[m];
         if (!part) { missing.push(`${comboName(p, c)} ${METHOD_NAME[m]}`); continue; }
         const st = styleFor(p, c, m, i);
-        spec.series.push({ t0: part.t0, dt: part.dt, y: part.y, color: st.color, dash: st.dash, width: 1.1, name: `${comboName(p, c)} ${METHOD_NAME[m]}` });
-        spec.legend.push({ color: st.color, dash: st.dash, text: `${comboName(p, c)} ${METHOD_NAME[m]}` });
+        const label = isRay(c) ? (m === "phase" ? "合成波形" : "エコーグラム") : METHOD_NAME[m];
+        spec.series.push({ t0: part.t0, dt: part.dt, y: part.y, color: st.color, dash: st.dash, width: 1.1, name: `${comboName(p, c)} ${label}` });
+        spec.legend.push({ color: st.color, dash: st.dash, text: `${comboName(p, c)} ${label}` });
         tEnd = Math.max(tEnd, (lastAbove(part.y, -60, true) + 1) * part.dt * 1.05);
       }
     }
