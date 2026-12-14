@@ -34,12 +34,31 @@
 
 の 3 通りを用意した。既存の頂点を使えば継ぎ目がずれない（開いた辺を作らない）。
 
+## 下絵・作業面・吸着（同日追加）
+
+利用者の要望「おおもとの 3D データ（組から受領したやつ）があるから、そこに、簡略化する面を
+任意にペタッと張り付けたり、描いたりしていけるようなのとか作れたりしないかな」
+「スナップ機能は、直角や延長などが必要になるね」から足した。
+
+- **下絵**（`--underlay`）：元の 3D データを薄く出す。触れない・保存しない。
+  下絵の端点・中点は**クリックで当たった三角形のものだけ**を候補にする。
+- **作業面**：あるあいだ、クリックは「視線と作業面の交点」に落ちる（奥行きが決まる）。
+  下絵の面を最初にクリックすると、その面が自動で作業面になる（1 枚張ったら外れる）。
+  `a` → クリックで、好きな面（下絵でも、いまの面でも）を作業面に固定できる。
+- **吸着**：端点 → 交点 → 中点 → 直角 → 延長 → 軸 の順（計算は `snap_tools.py`）。
+  白い丸がカーソルの下の候補。直角・延長は「直前の辺」と「拾った点に付いている既存の辺」、
+  交点は最後の点と最初の点から出るガイドどうし（長方形の 4 つ目の角が取れる）。
+- **何もない所から描く**：まだ無い DXF の名前を渡す（`--unit` と `--underlay` が要る）。
+  レイヤ名は `--layer-colors` の名前から取る。
+
 ## 操作
 
     クリック      点を拾う（外周を一周する順に 3 点以上）
+    a             次にクリックした面を作業面にする
+    h             下絵を出す・隠す
     Enter / b     拾った点で面を張る
     BackSpace     最後の点を取り消す      Esc  拾った点を全部やめる
-    k             吸着の切り替え（頂点 ⇔ クリックした位置）
+    k             吸着の切り替え（あり ⇔ なし）
     l             張る面のレイヤを、最後にクリックした面のレイヤにする
     r             枠で面を選ぶ（もう一度押すと解除）    0  選択を解除
     y             選ぶ単位（面グループ ⇔ 三角形）
@@ -62,6 +81,7 @@ import pyvista as pv
 import dxf_faces
 import mesh_method as mm
 import read_dxffile as rd
+import snap_tools as st
 import view_model_gui as vg
 from view_model import LAYER_PALETTE
 
@@ -72,6 +92,10 @@ PICK_COLOR = "#ff4fd8"          # 拾った点と、その外周の下書き
 FREE_EDGE_COLOR = "#e5484d"     # 自由端（面の抜け）
 TEE_EDGE_COLOR = "#f6903d"      # T 字接合
 PATCH_EDGE_COLOR = "#3a4150"
+UNDERLAY_COLOR = "#aab2c0"      # 下絵（受領した元の 3D データなど。触れない）
+PLANE_COLOR = "#4cc9f0"         # 作業面の格子
+HOVER_SECONDS = 0.04            # カーソルの下の吸着を調べ直す間隔 [s]
+SLOW_PICK_SECONDS = 0.03        # 面に当てる判定がこれより遅ければ、動かしている間は省く
 
 # 拾った点が「同じ点」とみなされる距離 [m]（二度押しを 1 点にする）
 SAME_POINT = 1.0e-6
@@ -80,7 +104,7 @@ SAME_POINT = 1.0e-6
 PLANE_LIMIT = rd.COPLANAR_DISTANCE
 # 三角形に割ったあとの面積が外周の面積とどれだけ違ったら「交差している」とみなすか
 AREA_MISMATCH = 0.01
-LABEL_LINES = 8
+LABEL_LINES = 9
 STATUS_LINES = 4                # 下の一言に確保する行数
 STATUS_WIDTH = 20               # その 1 行に入れる文字数（全角で数えて欄に収まる幅）
 CLICK_SLOP = 4                  # これ以上動いたらドラッグ（回転）とみなす [px]
@@ -511,16 +535,23 @@ class FaceBuilder:
     """`FaceSet` を画面に出して、クリックで面を張る・枠で選んで消す。"""
 
     def __init__(self, faces, dxf_path=None, title="面の編集",
-                 source_points=(), receiver_points=(), layer_colors=None):
+                 source_points=(), receiver_points=(), layer_colors=None,
+                 underlay=None):
         self.faces = faces
+        # 下絵（三角形 (N,3,3) [m]）。受領した元の 3D データを薄く出して、
+        # その上に簡略化した面を描く。編集も保存もしない
+        self.underlay = (None if underlay is None or not len(underlay)
+                         else np.asarray(underlay, dtype=np.float32).reshape(-1, 3, 3))
         self.dxf_path = dxf_path
         self.title = title
         self.source_points = [np.asarray(p, dtype=float) for p in source_points]
         self.receiver_points = [np.asarray(p, dtype=float) for p in receiver_points]
-        # レイヤの一覧は開いたときのもので固定する（新しいレイヤ名は作れない）
-        self.layer_names = sorted(set(faces.layers))
+        # レイヤの一覧は開いたときのもので固定する。★色の指定にある名前も入れる
+        # （何もない所から描くとき・まだ使っていない材料の面を張るときに選べるように）
+        self.layer_names = sorted(set(faces.layers) | {str(k) for k in (layer_colors or {})})
         if not self.layer_names:
-            raise ValueError("面が 1 枚もありません。面の編集は開けません")
+            raise ValueError("面もレイヤ名もありません。面の編集は開けません"
+                             "（何もない所から描くときは `--layer-colors` でレイヤ名を渡す）")
         # ★色は**確認用の HTML（`view_model.py`）と同じ決め方**（2026-12-14 ユーザー要望
         #   「表示の仕方も今までの html と同じ配色で」）：名前順に配り、指定があれば上書き
         self.layer_colour = layer_colour_map(self.layer_names, layer_colors)
@@ -528,8 +559,15 @@ class FaceBuilder:
         self.picked = []                # 拾った点
         self.selection = set()
         self.by_group = True
-        self.snap_to_vertex = True
-        points = np.concatenate(faces.triangles)
+        self.snap_to_vertex = True      # 吸着（端点・中点・交点・直角・延長・軸）を使うか
+        clouds = [np.concatenate(faces.triangles)] if len(faces) else []
+        if self.underlay is not None:
+            clouds.append(np.asarray([self.underlay.reshape(-1, 3).min(axis=0),
+                                      self.underlay.reshape(-1, 3).max(axis=0)],
+                                     dtype=float))
+        if not clouds:
+            raise ValueError("面も下絵もありません。面の編集は開けません")
+        points = np.concatenate(clouds)
         self.lo, self.hi = points.min(axis=0), points.max(axis=0)
         self.diagonal = float(np.linalg.norm(self.hi - self.lo))
         self.snap_limit = float(min(1.0, max(0.05, 0.05 * self.diagonal)))
@@ -550,7 +588,19 @@ class FaceBuilder:
         self._press = None
         self._pending = None
         self._renderer = None
-        self.snap_pixels = 14.0         # 画面の上で頂点に吸い付く範囲 [px]
+        self.snap_pixels = 14.0         # 画面の上で吸い付く範囲 [px]
+        # 作業面（`snap_tools.Plane`）。あるあいだ、クリックは視線と作業面の交点に落ちる
+        self.plane = None
+        self.plane_auto = False         # 下絵をクリックして自動で決まった面か（張ったら外す）
+        self.arm_plane = False          # 次のクリックで作業面を決める
+        self.outline_segments = np.zeros((0, 2, 3))    # いまの面の外周（中点・延長の候補）
+        self.underlay_actor = None
+        self.underlay_data = None
+        self.underlay_opacity = 0.35
+        self._picker = None
+        self._pick_seconds = 0.0
+        self._hover_time = 0.0
+        self.hover = None               # (点, 吸着の種類)。カーソルの下の候補
 
     # ---- 状態の表示 ----------------------------------------------------
 
@@ -584,8 +634,10 @@ class FaceBuilder:
                  + ("（未保存）" if faces.dirty else ""),
                  f"張るレイヤ: {self.build_layer + 1} "
                  f"{self.layer_names[self.build_layer]}"[:30],
-                 "吸着: " + (f"頂点（{self.snap_pixels:.0f} px 以内）"
-                           if self.snap_to_vertex else "クリックした位置"),
+                 "吸着: " + (f"あり（{self.snap_pixels:.0f} px 以内）"
+                           if self.snap_to_vertex else "なし"),
+                 "作業面: " + ("なし" if self.plane is None
+                             else ("あり（下絵から自動）" if self.plane_auto else "あり")),
                  f"拾った点 {len(self.picked)} 個"
                  + ("（Enter で張る）" if len(self.picked) >= 3 else "")]
         if self.selection:
@@ -653,9 +705,42 @@ class FaceBuilder:
             entry["face"].mapper.SetInputData(self._surface(members, colours))
             if entry["edge"] is not None:
                 entry["edge"].mapper.SetInputData(self._outline(members, labels))
+        visible = self._visible_faces()
+        chosen = (np.arange(len(faces)) if visible is None
+                  else np.asarray(visible, dtype=np.int64))
+        if len(chosen):
+            self.outline_segments = np.asarray(rd.patch_outline_segments(
+                np.array([faces.triangles[j] for j in chosen]),
+                faces.normals()[chosen], labels=labels[chosen]),
+                dtype=float).reshape(-1, 2, 3)
+        else:
+            self.outline_segments = np.zeros((0, 2, 3))
         self._draw_edges_and_picks(render=False)
         if render:
             self.plotter.render()
+
+    def _draw_plane(self):
+        if self.plane is None:
+            self._overlay("plane", None)
+            return
+        centre = self.picked[-1] if self.picked else self.plane.origin
+        self._overlay("plane",
+                      _line_mesh(self.plane.grid(centre, 0.12 * self.diagonal, cells=8)),
+                      color=PLANE_COLOR, line_width=1, lighting=False, opacity=0.55)
+
+    def _draw_hover(self):
+        if self.hover is None:
+            self._overlay("hover_point", None)
+            self._overlay("hover_line", None)
+            return
+        point, _kind = self.hover
+        self._overlay("hover_point", pv.PolyData(np.array([point])), color="#ffffff",
+                      point_size=11, render_points_as_spheres=True, lighting=False)
+        if self.picked:
+            self._overlay("hover_line", _line_mesh([(self.picked[-1], point)]),
+                          color=PICK_COLOR, line_width=1, lighting=False, opacity=0.8)
+        else:
+            self._overlay("hover_line", None)
 
     def _draw_edges_and_picks(self, render=True):
         report = self.faces.edge_report()
@@ -665,6 +750,7 @@ class FaceBuilder:
         self._overlay("tee", _line_mesh(report["tee"]) if report["tee"] else None,
                       color=TEE_EDGE_COLOR, line_width=2, lighting=False)
         self._draw_added()
+        self._draw_plane()
         self._draw_picks()
         self._draw_selection()
         self._draw_normals()
@@ -746,7 +832,7 @@ class FaceBuilder:
             return None
         return [j for j, name in enumerate(self.faces.layers) if name not in hidden]
 
-    def add_point(self, point, snapped=None):
+    def add_point(self, point, snapped=None, kind=None):
         point = np.asarray(point, dtype=float)[:3]
         if any(np.linalg.norm(point - p) <= SAME_POINT for p in self.picked):
             self._say("その点はもう拾ってあります")
@@ -757,66 +843,166 @@ class FaceBuilder:
             control["show"](value)
             control["value"] = value
         how = "" if snapped is None else f"（頂点へ {snapped * 1000:.0f} mm 寄せた）"
+        if kind is not None:
+            how = f"［{kind}］"
+        if self.plane is not None and abs(self.plane.distance(point)) > PLANE_LIMIT:
+            how += f"（作業面から {abs(self.plane.distance(point)) * 1000:.0f} mm 離れた点）"
+        self.hover = None
         self._say(f"{len(self.picked)} 点目 "
                   f"({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f}){how}")
         self._draw_edges_and_picks()
         return True
 
-    def _snap_on_screen(self, x, y):
-        """画面の上で (x, y) にいちばん近い頂点。→ (頂点, 画面での距離 px) | (None, 距離)
-
-        ★**3 次元の距離でなく画面の上の距離**で選ぶ。壁を透かして描いているので、
-        クリックした位置にある面（手前の壁）と、狙った頂点（奥の面）が別のことが多い。
-        同じ画素に重なる頂点があれば、手前のものを取る。
-        """
-        vertices = self.faces.vertices(self._visible_faces())
+    def _projector(self):
+        """いまの視点の「世界 ⇔ 画面」（`snap_tools.Projector`）。画面が無ければ None。"""
         renderer = self._renderer
-        if renderer is None or not len(vertices):
-            return None, float("inf")
-        camera = renderer.GetActiveCamera()
-        matrix = camera.GetCompositeProjectionTransformMatrix(
+        if renderer is None:
+            return None
+        matrix = renderer.GetActiveCamera().GetCompositeProjectionTransformMatrix(
             renderer.GetTiledAspectRatio(), -1.0, 1.0)
-        m = np.array([[matrix.GetElement(i, j) for j in range(4)] for i in range(4)])
-        clip = np.c_[vertices, np.ones(len(vertices))] @ m.T
-        front = clip[:, 3] > 1.0e-9
-        if not np.any(front):
-            return None, float("inf")
-        width, height = renderer.GetRenderWindow().GetSize()
-        x0, y0, x1, y1 = renderer.GetViewport()
-        ndc = clip[:, :2] / np.where(front, clip[:, 3], 1.0)[:, None]
-        px = (x0 + (ndc[:, 0] + 1.0) / 2.0 * (x1 - x0)) * width
-        py = (y0 + (ndc[:, 1] + 1.0) / 2.0 * (y1 - y0)) * height
-        distance = np.where(front, np.hypot(px - x, py - y), np.inf)
-        nearest = float(distance.min())
-        if nearest > self.snap_pixels:
-            return None, nearest
-        close = np.nonzero(distance <= nearest + 2.0)[0]
-        chosen = close[np.argmin(clip[close, 3])]      # 重なっていれば手前
-        return vertices[chosen].copy(), nearest
+        return st.Projector([[matrix.GetElement(i, j) for j in range(4)]
+                             for i in range(4)],
+                            renderer.GetViewport(), renderer.GetRenderWindow().GetSize())
 
-    def click(self, position, face_id=None, screen=None):
+    def working_plane(self):
+        """ガイド（直角・軸）に使う面。作業面が無ければ、拾った 3 点以上の面。"""
+        if self.plane is not None:
+            return self.plane
+        if len(self.picked) >= 3:
+            try:
+                return st.Plane.from_points(self.picked)
+            except ValueError:
+                return None
+        return None
+
+    def resolve(self, screen, position=None, hit_triangle=None, projector=None):
+        """画面の点から、吸着した点を決める。→ (点 | None, 種類)
+
+        `position` は面に当たった点（当たらなければ None）、`hit_triangle` は
+        当たった三角形の 3 頂点（下絵の端点・中点はここからだけ取る。下絵は頂点が
+        何百万もあり、ダクトなど要らない物も多いので、全部を候補にはしない）。
+        """
+        projector = projector or self._projector()
+        if projector is None:
+            return (None if position is None else np.asarray(position, dtype=float),
+                    st.FREE)
+        base = position
+        if self.plane is not None:
+            base = self.plane.intersect(*projector.ray(*screen))
+        if not self.snap_to_vertex:
+            return (None, st.NONE) if base is None else (np.asarray(base, float), st.FREE)
+        endpoints = [self.faces.vertices(self._visible_faces())]
+        midpoints = [st.edge_midpoints(self.outline_segments)]
+        if hit_triangle is not None:
+            corners = np.asarray(hit_triangle, dtype=float).reshape(3, 3)
+            endpoints.append(corners)
+            midpoints.append((corners + np.roll(corners, -1, axis=0)) / 2.0)
+        guides = st.guide_lines(self.picked, self.working_plane(),
+                                edges=self._edges_at_anchors())
+        point, kind, _distance = st.resolve(
+            screen, projector, base=base, endpoints=np.concatenate(endpoints),
+            midpoints=np.concatenate(midpoints), guides=guides,
+            pixels=self.snap_pixels, scale=self.diagonal)
+        return point, kind
+
+    def _edges_at_anchors(self):
+        """最初と最後に拾った点に付いている、いまの面の外周の辺（延長のガイド用）。"""
+        if not self.picked or not len(self.outline_segments):
+            return []
+        anchors = [self.picked[-1]] + ([self.picked[0]] if len(self.picked) >= 2 else [])
+        found = []
+        for anchor in anchors:
+            near = np.linalg.norm(self.outline_segments - anchor, axis=2).min(axis=1) <= 1e-6
+            found += [(a, b) for a, b in self.outline_segments[near]]
+        return found
+
+    def set_plane(self, plane, auto=False, message=None):
+        self.plane, self.plane_auto, self.arm_plane = plane, bool(auto), False
+        if message:
+            self._say(message)
+        self._draw_edges_and_picks()
+
+    def arm_plane_pick(self):
+        self.arm_plane = True
+        self._say("作業面にする面をクリックしてください（下絵でも、いまの面でも）")
+
+    def plane_horizontal(self):
+        if not self.picked:
+            self._say("先に点を 1 つ拾ってください（その高さの水平な面にします）", kind="error")
+            return
+        self.set_plane(st.Plane.horizontal(self.picked[-1]),
+                       message=f"作業面：水平（Z = {self.picked[-1][2]:.3f} m）")
+
+    def plane_vertical(self):
+        if len(self.picked) < 2:
+            self._say("先に点を 2 つ拾ってください（その 2 点を通る鉛直の面にします）",
+                      kind="error")
+            return
+        try:
+            plane = st.Plane.vertical(self.picked[-2], self.picked[-1])
+        except ValueError as error:
+            self._say(str(error), kind="error")
+            return
+        self.set_plane(plane, message="作業面：最後の 2 点を通る鉛直の面")
+
+    def plane_from_picked(self):
+        try:
+            plane = st.Plane.from_points(self.picked)
+        except ValueError as error:
+            self._say(str(error), kind="error")
+            return
+        self.set_plane(plane, message="作業面：拾った点を通る面")
+
+    def clear_plane(self):
+        self.set_plane(None, message="作業面をやめました")
+
+    def click(self, position, face_id=None, screen=None, hit_triangle=None,
+              on_underlay=False):
         """3D の側をクリックした。
 
         `position` は当たった面の上の点（何にも当たらなければ None）、`face_id` は
-        当たった面、`screen` は画面の座標。`screen` が無いとき（試験など）は
+        当たったいまの面、`hit_triangle` は当たった三角形の 3 頂点、`on_underlay` は
+        それが下絵かどうか、`screen` は画面の座標。`screen` が無いとき（試験など）は
         3 次元の距離で頂点を探す。
         """
         if face_id is not None and 0 <= face_id < len(self.faces):
             self.last_layer = self.faces.layers[face_id]
-        if not self.snap_to_vertex:
-            if position is None:
-                self._say("面の上でクリックしてください（何もない所は拾えません）")
+        if self.arm_plane:
+            if hit_triangle is None:
+                self._say("面に当たりませんでした。作業面にする面の上をクリックしてください")
                 return False
-            return self.add_point(position)
-        if screen is not None:
-            vertex, pixels = self._snap_on_screen(*screen)
-            if vertex is None:
-                self._say(f"近くに頂点がありません（いちばん近い頂点まで {pixels:.0f} px）。"
-                          "頂点の近くを押すか、k で吸着を切り替えてください")
+            try:
+                plane = st.Plane.from_points(hit_triangle)
+            except ValueError as error:
+                self._say(str(error), kind="error")
                 return False
-            return self.add_point(vertex)
+            self.set_plane(plane, message="作業面を決めました。以後のクリックはこの面の上に落ちます")
+            return False
+        if screen is None:
+            return self._click_without_screen(position)
+        point, kind = self.resolve(screen, position, hit_triangle)
+        if point is None:
+            self._say("ここは拾えません（面も作業面もない所です）。"
+                      "面の上を押すか、a で作業面を決めてください")
+            return False
+        # ★下絵の面を最初にクリックしたら、その面を作業面にする（「貼り付ける」ための既定）。
+        #   いまの面の頂点どうしをつなぐとき（下絵に当たらない・端点に吸着）は決めない
+        if (self.plane is None and not self.picked and on_underlay
+                and hit_triangle is not None):
+            try:
+                self.plane = st.Plane.from_points(hit_triangle)
+                self.plane_auto = True
+                if kind == st.FREE:
+                    point = self.plane.project(point)
+            except ValueError:
+                pass
+        return self.add_point(point, kind=kind)
+
+    def _click_without_screen(self, position):
         if position is None:
             return False
+        if not self.snap_to_vertex:
+            return self.add_point(position)
         vertex, distance = self.faces.snap(position, limit=self.snap_limit,
                                            faces=self._visible_faces())
         if vertex is None:
@@ -836,6 +1022,8 @@ class FaceBuilder:
             self._draw_edges_and_picks()
 
     def clear_points(self):
+        if self.plane_auto:
+            self.plane, self.plane_auto = None, False
         if self.picked:
             self.picked = []
             self._say("拾った点をやめました")
@@ -856,6 +1044,8 @@ class FaceBuilder:
             return False
         self.last_added = created
         self.picked = []
+        if self.plane_auto:             # 下絵から自動で決めた作業面は、1 枚張ったら外す
+            self.plane, self.plane_auto = None, False
         self.selection = set()
         self.rebuild(render=False)
         report = self.faces.edge_report()
@@ -919,9 +1109,26 @@ class FaceBuilder:
 
     def toggle_snap(self):
         self.snap_to_vertex = not self.snap_to_vertex
-        self._say("吸着: " + ("いちばん近い頂点" if self.snap_to_vertex
-                             else "クリックした位置そのまま（面の上）"))
+        self._say("吸着: " + ("あり（端点・中点・交点・直角・延長・軸）"
+                             if self.snap_to_vertex
+                             else "なし（クリックした位置そのまま）"))
         self._draw_edges_and_picks()
+
+    def toggle_underlay(self):
+        if self.underlay_actor is None:
+            self._say("下絵はありません（`--underlay` で渡します）")
+            return
+        shown = not bool(self.underlay_actor.GetVisibility())
+        self.underlay_actor.SetVisibility(shown)
+        # 隠した下絵には当てない（透けて見えない物を拾わないように）
+        self.underlay_actor.SetPickable(shown)
+        self._say("下絵を" + ("出しました" if shown else "隠しました"))
+
+    def set_underlay_opacity(self, value):
+        self.underlay_opacity = float(value)
+        if self.underlay_actor is not None:
+            self.underlay_actor.GetProperty().SetOpacity(self.underlay_opacity)
+            self.plotter.render()
 
     def toggle_normals(self):
         self.show_normals = not self.show_normals
@@ -959,7 +1166,7 @@ class FaceBuilder:
         print(f"[face_builder] 保存しました: {self.saved_path}")
         print(f"[face_builder]   三角形 {len(self.faces)} 枚 / "
               f"自由端 {len(report['free'])} 本 / T字 {len(report['tee'])} 本")
-        if self.dxf_path:
+        if self.dxf_path and os.path.exists(self.dxf_path):
             print(f"[face_builder]   元の図面はそのままです: {self.dxf_path}")
             stale = stale_face_files(self.dxf_path)
             if stale:
@@ -1004,23 +1211,70 @@ class FaceBuilder:
                 return
             self._pending = (int(x), int(y))
 
+        def pick(x, y):
+            """(当たった点, いまの面の番号, 当たった三角形の 3 頂点, 下絵か)"""
+            import time
+            began = time.perf_counter()
+            position, face_id, corners, on_underlay = None, None, None, False
+            if picker.Pick(x, y, 0, renderer) and picker.GetCellId() >= 0:
+                position = np.array(picker.GetPickPosition(), dtype=float)
+                data = picker.GetDataSet()
+                cell = data.GetCell(picker.GetCellId()) if data is not None else None
+                if cell is not None and cell.GetNumberOfPoints() >= 3:
+                    corners = np.array([cell.GetPoints().GetPoint(i) for i in range(3)])
+                on_underlay = data is not None and data is self.underlay_data
+                if data is not None and not on_underlay:
+                    found = pv.wrap(data).cell_data.get("face_id")
+                    if found is not None and picker.GetCellId() < len(found):
+                        face_id = int(found[picker.GetCellId()])
+            self._pick_seconds = time.perf_counter() - began
+            return position, face_id, corners, on_underlay
+
+        def outside(x):
+            if self.panel is not None and x <= self.panel.width:
+                return True                 # 左の欄は欄のもの
+            return self.panel is not None and self.panel._editing is not None
+
         def flush(*_):
             if self._pending is None:
                 return
             (x, y), self._pending = self._pending, None
-            if self.panel is not None and x <= self.panel.width:
-                return                      # 左の欄のクリックは欄のもの
-            if self.panel is not None and self.panel._editing is not None:
-                return                      # 数字を打っている最中
-            position, face_id = None, None
-            if picker.Pick(x, y, 0, renderer) and picker.GetCellId() >= 0:
-                position = np.array(picker.GetPickPosition(), dtype=float)
-                data = picker.GetDataSet()
-                found = (pv.wrap(data).cell_data.get("face_id")
-                         if data is not None else None)
-                if found is not None and picker.GetCellId() < len(found):
-                    face_id = int(found[picker.GetCellId()])
-            self.click(position, face_id, screen=(x, y))
+            if outside(x):
+                return
+            position, face_id, corners, on_underlay = pick(x, y)
+            self.click(position, face_id, screen=(x, y), hit_triangle=corners,
+                       on_underlay=on_underlay)
+
+        def hover(caller, _event):
+            """カーソルの下の吸着の候補を出す（押していないときだけ）。"""
+            import time
+            if self._press is not None or self._pending is not None or self.arm_plane:
+                return
+            now = time.perf_counter()
+            if now - self._hover_time < HOVER_SECONDS:
+                return
+            self._hover_time = now
+            x, y = caller.GetEventPosition()
+            before = self.hover
+            if outside(x) or (not self.picked and self.plane is None):
+                self.hover = None
+            else:
+                position, corners = None, None
+                # 面に当てる判定が重いモデル（大きな下絵）では、動かしている間は省く
+                if self._pick_seconds <= SLOW_PICK_SECONDS:
+                    position, _face, corners, _under = pick(x, y)
+                point, kind = self.resolve((x, y), position, corners)
+                self.hover = None if point is None else (point, kind)
+            if self.hover is None and before is None:
+                return
+            self._draw_hover()
+            if self.status is not None and self.hover is not None:
+                point, kind = self.hover
+                length = ("" if not self.picked else
+                          f"  長さ {np.linalg.norm(point - self.picked[-1]):.3f} m")
+                vg.set_actor_text(self.status, f"［{kind}］{length}\n"
+                                  f"({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f})")
+            self.plotter.render()
 
         # 左の欄のクリック（優先度 10）より後に見る
         interactor.AddObserver("LeftButtonPressEvent", on_press, 5.0)
@@ -1038,7 +1292,17 @@ class FaceBuilder:
         if style is not None:
             style.AddObserver("EndInteractionEvent", flush)
         interactor.AddObserver("MouseMoveEvent", flush, 5.0)
+        interactor.AddObserver("MouseMoveEvent", hover, 4.0)
         self._renderer = renderer
+        self._picker = picker
+        if self.underlay_data is not None:
+            # 下絵は三角形が多いので、当てる判定に探索の木を付ける（無いと 1 回が秒単位）
+            from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
+            locator = vtkStaticCellLocator()
+            locator.SetDataSet(self.underlay_data)
+            locator.BuildLocator()
+            picker.AddLocator(locator)
+            self._locator = locator
 
     def _rubber_band(self, picked):
         if picked is None:
@@ -1067,27 +1331,55 @@ class FaceBuilder:
 
         faces = self.faces
         colours = self._colours()
-        labels = np.asarray(mm.coplanar_patches([tuple(t) for t in faces.triangles],
-                                                faces.normals(), faces.layers))
+        labels = (np.asarray(mm.coplanar_patches([tuple(t) for t in faces.triangles],
+                                                 faces.normals(), faces.layers))
+                  if len(faces) else np.zeros(0, dtype=np.int64))
+        # まだ面の無いレイヤ（色の指定だけにある名前）も、あとで面を足せるように入れ物を作る
+        if self.underlay is not None:
+            count = len(self.underlay)
+            cells = np.c_[np.full(count, 3), np.arange(3 * count).reshape(count, 3)]
+            self.underlay_data = pv.PolyData(self.underlay.reshape(-1, 3),
+                                             faces=cells.ravel().astype(np.int64))
+            self.underlay_actor = self.plotter.add_mesh(
+                self.underlay_data, color=UNDERLAY_COLOR, opacity=self.underlay_opacity,
+                show_edges=False, smooth_shading=False)
         self.registry = {}
         for name in self.layer_names:
             members = np.array([j for j, layer in enumerate(faces.layers)
                                 if layer == name], dtype=np.int64)
+            surface = self._surface(members, colours)
+            if not len(members):
+                # 空のままでは色の配列が無くて描けない。面積のない三角形 1 枚で
+                # 入れ物だけ作り、すぐ空に差し替える
+                surface = pv.PolyData(np.tile(self.lo, (3, 1)),
+                                      faces=np.array([3, 0, 1, 2], dtype=np.int64))
+                surface.cell_data["face_id"] = np.array([-1], dtype=np.int64)
+                surface.cell_data["rgb"] = np.zeros((1, 3), dtype=np.uint8)
+                surface.set_active_scalars("rgb", preference="cell")
             actor = self.plotter.add_mesh(
-                self._surface(members, colours), scalars="rgb", rgb=True,
+                surface, scalars="rgb", rgb=True,
                 show_scalar_bar=False, show_edges=False, opacity=opacity,
                 backface_params={"opacity": opacity * vg.BACKFACE_OPACITY_RATIO})
+            if not len(members):
+                actor.mapper.SetInputData(pv.PolyData())
             outline = self._outline(members, labels)
-            edge_actor = None
-            if outline.n_points:
-                edge_actor = self.plotter.add_mesh(outline, color=PATCH_EDGE_COLOR,
-                                                   line_width=2, lighting=False,
-                                                   pickable=False)
+            hollow = outline.n_points == 0
+            if hollow:                  # 面と同じく、入れ物だけ作って空に差し替える
+                outline = _line_mesh([(self.lo, self.lo)])
+            edge_actor = self.plotter.add_mesh(outline, color=PATCH_EDGE_COLOR,
+                                               line_width=2, lighting=False,
+                                               pickable=False)
+            if hollow:
+                edge_actor.mapper.SetInputData(pv.PolyData())
             self.registry[name] = {"face": actor, "edge": edge_actor, "arrow": None,
                                    "colour": self.layer_colour[name],
                                    "opacity": opacity, "visible": True}
         vg._attach(self.plotter, "geosim_layers", self.registry)
         vg._attach(self.plotter, "geosim_panel", panel)
+        if len(faces):
+            self.outline_segments = np.asarray(rd.patch_outline_segments(
+                np.array(faces.triangles), faces.normals(), labels=labels),
+                dtype=float).reshape(-1, 2, 3)
 
         radius = self.diagonal * 0.012
         for points, colour in [(self.source_points, "#ff5f5f"),
@@ -1115,6 +1407,7 @@ class FaceBuilder:
                             ("BackSpace", self.pop_point),
                             ("Escape", self.clear_points),
                             ("k", self.toggle_snap), ("l", self.use_clicked_layer),
+                            ("a", self.arm_plane_pick), ("h", self.toggle_underlay),
                             ("0", self.clear_selection), ("y", self.toggle_unit),
                             ("Delete", self.delete_selection),
                             ("d", self.delete_selection),
@@ -1162,6 +1455,19 @@ class FaceBuilder:
                      fmt="%.0f", step=1)
         panel.button("吸着を切り替える（k）", self.toggle_snap)
 
+        panel.heading("作業面（クリックが落ちる面）")
+        panel.button("クリックした面を作業面にする（a）", self.arm_plane_pick,
+                     colour="#2f6f9f")
+        panel.button("水平の面（最後の点の高さ）", self.plane_horizontal)
+        panel.button("鉛直の面（最後の 2 点を通る）", self.plane_vertical)
+        panel.button("拾った点を通る面", self.plane_from_picked)
+        panel.button("作業面をやめる", self.clear_plane)
+        if self.underlay is not None:
+            panel.heading(f"下絵（三角形 {len(self.underlay):,} 枚）")
+            panel.slider("下絵の不透明度", (0.0, 1.0), self.underlay_opacity,
+                         self.set_underlay_opacity, fmt="%.2f", step=0.05)
+            panel.button("下絵を出す・隠す（h）", self.toggle_underlay)
+
         panel.heading("座標を打って点を足す [m]")
         margin = max(1.0, 0.5 * self.diagonal)
         self.entry_controls = []
@@ -1191,10 +1497,14 @@ class FaceBuilder:
         vg.add_opacity_control(self.plotter, font=font, panel=panel, target_key="o")
 
         panel.help_list([
-            "クリック  面の頂点を拾う（外周を一周する順）",
+            "クリック  点を拾う（外周を一周する順）。白い丸が吸着の候補",
+            "吸着：端点 → 交点 → 中点 → 直角 → 延長 → 軸",
+            "a  次にクリックした面を作業面にする",
+            "下絵を最初にクリックすると、その面が作業面になる",
+            "h  下絵を出す・隠す",
             "Enter / b  拾った点で面を張る",
             "BackSpace  最後の点を取り消す    Esc  全部やめる",
-            "k  吸着（頂点 ⇔ クリックした位置）",
+            "k  吸着（あり ⇔ なし）",
             "l  張るレイヤをクリックした面に合わせる",
             "r  枠で面を選ぶ（もう一度押すと解除）    0  選択を解除",
             "y  選ぶ単位（面グループ ⇔ 三角形）",
@@ -1221,9 +1531,70 @@ def _visibility(plotter, entry):
     return callback
 
 
+def load_underlay(path, unit=None):
+    """下絵のファイルを読む。→ 三角形 (N,3,3) float32 [m]
+
+    | 形式 | 中身 |
+    |---|---|
+    | `.npz` | 配列 `triangles`（(N,3,3)、**単位 m**）。大きな元データ向け |
+    | `.dxf` | ネアシムが読める図面（`unit` で単位。無ければ図面から） |
+    | `.stl` / `.obj` / `.ply` / `.vtp` | PyVista が読める網（`unit` で単位。無ければ m） |
+
+    ★`pickle` は読まない（開くだけでコードが動く形式なので、道具の入口にしない）。
+    受領データからの取り出しは案件ごとの道具でやり、ここには `.npz` で渡す。
+    """
+    extension = os.path.splitext(path)[1].lower()
+    if not os.path.isfile(path):
+        raise ValueError(f"下絵が見つかりません: {path}")
+    if extension == ".npz":
+        with np.load(path, allow_pickle=False) as data:
+            if "triangles" not in data:
+                raise ValueError(f"{path} に配列 `triangles` がありません")
+            triangles = np.asarray(data["triangles"], dtype=np.float32)
+    elif extension == ".dxf":
+        model = rd.read_model(path, unit=unit, orient_normals="cad", verbose=False)
+        if "仮定" in str(getattr(model, "unit_source", "")):
+            raise ValueError("下絵の図面に単位がありません。`--underlay-unit mm` のように"
+                             "付けてください")
+        triangles = np.array([f.vertexes for f in model.mesh], dtype=np.float32)
+    else:
+        scale = 1.0
+        if unit is not None:
+            key = str(unit).strip().lower()
+            if key not in rd.UNIT_ALIAS:
+                raise ValueError(f"未知の単位指定: {unit!r}")
+            scale = rd.UNIT_ALIAS[key]
+        mesh = pv.read(path).extract_surface().triangulate()
+        cells = mesh.faces.reshape(-1, 4)[:, 1:]
+        triangles = (np.asarray(mesh.points, dtype=np.float32)[cells] * scale)
+    triangles = triangles.reshape(-1, 3, 3)
+    if not len(triangles) or not np.all(np.isfinite(triangles)):
+        raise ValueError(f"下絵に使える三角形がありません（空か、数でない値があります）: {path}")
+    return triangles
+
+
 def build(dxf_path, unit=None, model=None, off_screen=False, screenshot=None,
-          title=None, layer_colors=None, show_points=False):
-    """DXF を開いて面を張る・消す。→ 保存した新しい DXF のパス（保存しなければ None）"""
+          title=None, layer_colors=None, show_points=False, underlay=None):
+    """DXF を開いて面を張る・消す。→ 保存した新しい DXF のパス（保存しなければ None）
+
+    `dxf_path` のファイルが**まだ無い**ときは、何もない所から描き始める
+    （下絵の上に一から描くとき。`unit` と、レイヤ名を決める `layer_colors` が要る）。
+    """
+    name = os.path.splitext(os.path.basename(dxf_path))[0]
+    if model is None and not os.path.exists(dxf_path):
+        if unit is None:
+            raise ValueError("新しく描き始めるときは、保存する図面の単位を "
+                             "`--unit mm` のように付けてください")
+        key = str(unit).strip().lower()
+        if key not in rd.UNIT_ALIAS:
+            raise ValueError(f"未知の単位指定: {unit!r}")
+        if underlay is None:
+            raise ValueError("新しく描き始めるときは下絵（`--underlay`）が要ります")
+        faces = FaceSet([], [], unit_scale=rd.UNIT_ALIAS[key])
+        window = FaceBuilder(faces, dxf_path=dxf_path,
+                             title=title or f"{name} — 面の編集（下絵から描く）",
+                             layer_colors=layer_colors, underlay=underlay)
+        return window.show(off_screen=off_screen, screenshot=screenshot)
     if model is None:
         model = rd.read_model(dxf_path, unit=unit, orient_normals="auto",
                               verbose=False)
@@ -1235,7 +1606,6 @@ def build(dxf_path, unit=None, model=None, off_screen=False, screenshot=None,
             "`--unit mm` のように単位を付けるか、プロジェクトフォルダ"
             "（project.json に単位がある）を指定してください")
     faces = FaceSet.from_model(model, dxf_path)
-    name = os.path.splitext(os.path.basename(dxf_path))[0]
     window = FaceBuilder(faces, dxf_path=dxf_path,
                          title=title or f"{name} — 面の編集（張る・消す）",
                          # ★音源・受音点は**既定では描かない**（2026-12-14 ユーザー要望
@@ -1243,7 +1613,7 @@ def build(dxf_path, unit=None, model=None, off_screen=False, screenshot=None,
                          #   描かなくても、保存する DXF には元の POINT を引き継ぐ
                          source_points=model.source_points if show_points else (),
                          receiver_points=model.receiver_points if show_points else (),
-                         layer_colors=layer_colors)
+                         layer_colors=layer_colors, underlay=underlay)
     return window.show(off_screen=off_screen, screenshot=screenshot)
 
 
@@ -1251,13 +1621,18 @@ def main():
     import argparse
 
     p = argparse.ArgumentParser(
-        description="面の編集（頂点をクリックして面を張る・面を消す）。"
+        description="面の編集（点をクリックして面を張る・面を消す）。"
                     "元の DXF は書き換えず、別名の DXF に保存する")
-    p.add_argument("target", help="DXF ファイル、またはプロジェクトフォルダ")
+    p.add_argument("target", help="DXF ファイル、またはプロジェクトフォルダ。"
+                                  "まだ無い DXF の名前なら、何もない所から描き始める")
     p.add_argument("--unit", help="図面の単位（mm / m など。省略すると図面から判定）")
     p.add_argument("--layer-colors",
                    help='レイヤの色の JSON（{"レイヤ名": "#RRGGBB", ...}。'
                         "確認用の HTML と同じ指定）。無いレイヤは順に配る")
+    p.add_argument("--underlay",
+                   help="下絵（元の 3D データなど。.npz / .dxf / .stl / .obj / .ply）。"
+                        "薄く出して、その上に面を描く。保存はしない")
+    p.add_argument("--underlay-unit", help="下絵の単位（.npz は m 固定なので不要）")
     p.add_argument("--points", action="store_true",
                    help="音源・受音点も描く（既定は描かない）")
     p.add_argument("--screenshot", help="画像に書き出して終了（確認用）")
@@ -1282,11 +1657,21 @@ def main():
         # 法線の手直し（normals.json）を当てた状態から始める
         model = face_editor.load_model_for(project, verbose=False)
     elif not os.path.isfile(a.target):
-        raise SystemExit(f"見つかりません: {a.target}")
+        if not (a.target.lower().endswith(".dxf") and a.underlay
+                and os.path.isdir(os.path.dirname(os.path.abspath(a.target)))):
+            raise SystemExit(f"見つかりません: {a.target}"
+                             "（何もない所から描き始めるなら、保存する .dxf の名前と "
+                             "`--underlay` を付けます）")
+        print(f"[face_builder] {a.target} はまだ無いので、何もない所から描き始めます")
     try:
+        underlay = None
+        if a.underlay:
+            underlay = load_underlay(a.underlay, unit=a.underlay_unit)
+            print(f"[face_builder] 下絵: 三角形 {len(underlay):,} 枚（{a.underlay}）")
         saved = build(dxf_path, unit=unit, model=model,
                       off_screen=a.screenshot is not None, screenshot=a.screenshot,
-                      layer_colors=layer_colors, show_points=a.points)
+                      layer_colors=layer_colors, show_points=a.points,
+                      underlay=underlay)
     except ValueError as error:
         raise SystemExit(f"[face_builder] {error}")
     if saved:

@@ -11125,6 +11125,148 @@ def test_face_builder():
           and fb.insunits_for(0.123) is None)
 
 
+def test_snap_tools():
+    print("\n[94] 作図の吸着と作業面（直角・延長・交点・下絵）")
+    import tempfile
+    import face_builder as fb
+    import snap_tools as st
+
+    # 真上から見下ろす正射影（1 m = 100 px、原点が画面の (400, 300)）
+    matrix = np.diag([1.0 / 4.0, 1.0 / 3.0, -1.0 / 50.0, 1.0])
+    view = st.Projector(matrix, (0.0, 0.0, 1.0, 1.0), (800, 600))
+    screen, _depth, front = view.to_screen([[0.0, 0.0, 0.0], [1.0, -1.0, 2.0]])
+    check("世界 → 画面（原点が中央、1 m が 100 px）",
+          np.allclose(screen, [[400.0, 300.0], [500.0, 200.0]]) and front.all())
+    start, end = view.ray(500.0, 200.0)
+    check("画面 → 視線（同じ x・y を通る鉛直の線）",
+          np.allclose(start[:2], [1.0, -1.0]) and np.allclose(end[:2], [1.0, -1.0])
+          and abs(start[2] - end[2]) > 1.0)
+
+    floor = st.Plane.horizontal([0.0, 0.0, 1.5])
+    check("水平な作業面と視線の交点", np.allclose(floor.intersect(start, end),
+                                               [1.0, -1.0, 1.5]))
+    check("面に平行な線とは交わらない（None）",
+          floor.intersect([0, 0, 0], [1, 0, 0]) is None)
+    wall = st.Plane.vertical([0.0, 0.0, 0.0], [2.0, 2.0, 5.0])
+    check("2 点を通る鉛直の面（法線は水平、面の中の水平と上向きが取れる）",
+          abs(wall.normal[2]) < 1e-12 and abs(wall.distance([2.0, 2.0, 5.0])) < 1e-12
+          and abs(wall.u[2]) < 1e-12 and abs(abs(wall.v[2]) - 1.0) < 1e-12)
+    slope = st.Plane.from_points([[0, 0, 0], [2, 0, 0], [2, 1, 1], [0, 1, 1]])
+    check("3 点以上を通る面（斜面でも面の中の水平の向きが X）",
+          abs(slope.distance([1.0, 0.5, 0.5])) < 1e-12
+          and np.allclose(np.abs(slope.u), [1.0, 0.0, 0.0]))
+
+    def refused(call):
+        try:
+            call()
+        except ValueError:
+            return True
+        return False
+
+    check("一直線の点・真上に並ぶ 2 点では作業面を作らない（理由つきで断る）",
+          refused(lambda: st.Plane.from_points([[0, 0, 0], [1, 0, 0], [2, 0, 0]]))
+          and refused(lambda: st.Plane.vertical([0, 0, 0], [0, 0, 3])))
+
+    check("2 直線の交点", np.allclose(
+        st.line_intersection([0, 0, 0], [1, 0, 0], [2, -1, 0], [0, 1, 0]), [2, 0, 0]))
+    check("平行・ねじれの位置の直線は交点なし",
+          st.line_intersection([0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 0, 0]) is None
+          and st.line_intersection([0, 0, 0], [1, 0, 0], [0, 1, 1], [0, 1, 0]) is None)
+
+    plane = st.Plane.horizontal([0.0, 0.0, 0.0])
+    first, second = np.array([0.0, 0.0, 0.0]), np.array([2.0, 1.0, 0.0])   # 斜めの辺
+    guides = st.guide_lines([first, second], plane)
+    kinds = [kind for kind, _point, _direction in guides]
+    check("ガイドは最後の点と最初の点の両方から出る（直角・延長・軸）",
+          kinds.count(st.PERPENDICULAR) == 2 and kinds.count(st.EXTENSION) == 2
+          and kinds.count(st.AXIS) == 4)
+    along = (second - first) / np.linalg.norm(second - first)
+    across = np.array([-along[1], along[0], 0.0])
+
+    def snap(point, offset=(0.0, 0.0), **options):
+        """`point` の少しずれた所にカーソルを置いて吸着させる。"""
+        cursor = view.to_screen([point])[0][0] + offset
+        base = plane.intersect(*view.ray(*cursor))
+        return st.resolve(cursor, view, base=base, guides=guides, scale=10.0, **options)
+
+    point, kind, _distance = snap(second + 1.5 * across, offset=(5.0, 3.0))
+    check("直前の辺に直角の線に吸い付く",
+          kind == st.PERPENDICULAR and abs(np.dot(point - second, along)) < 1e-9
+          and abs(point[2]) < 1e-9)
+    point, kind, _distance = snap(second + 1.2 * along, offset=(-4.0, 4.0))
+    check("直前の辺の延長に吸い付く",
+          kind == st.EXTENSION and abs(np.dot(point - second, across)) < 1e-9)
+    corner = second + 1.5 * across
+    third_guides = st.guide_lines([first, second, corner], plane)
+    cursor = view.to_screen([first + 1.5 * across])[0][0] + (6.0, -5.0)
+    point, kind, _distance = st.resolve(cursor, view, guides=third_guides, scale=10.0,
+                                        base=plane.intersect(*view.ray(*cursor)))
+    check("長方形の 4 つ目の角（最後の点と最初の点からの直角の交点）",
+          kind == st.CROSS and np.allclose(point, first + 1.5 * across))
+    point, kind, _distance = snap([3.0, -2.0, 0.0], endpoints=[[3.05, -2.05, 0.0]],
+                                  midpoints=[[3.0, -2.0, 0.0]])
+    check("端点は中点より優先", kind == st.END and np.allclose(point, [3.05, -2.05, 0.0]))
+    point, kind, _distance = snap([3.0, -2.0, 0.0], midpoints=[[3.02, -2.0, 0.0]])
+    check("中点に吸い付く", kind == st.MID and np.allclose(point, [3.02, -2.0, 0.0]))
+    point, kind, _distance = snap([3.3, -2.6, 0.0])
+    check("近くに候補が無ければ作業面の上の点そのまま",
+          kind == st.FREE and np.allclose(point, [3.3, -2.6, 0.0]))
+    point, kind, _distance = st.resolve([10.0, 10.0], view)
+    check("面も作業面も無い所は拾わない", point is None and kind == st.NONE)
+    upright = st.guide_lines([[1.0, 1.0, 0.0]], None)
+    check("作業面が無ければ X・Y・Z の軸のガイド",
+          [k for k, _p, _d in upright] == [st.AXIS] * 3)
+    edges = [([2.0, 1.0, 0.0], [2.0, 4.0, 0.0])]
+    kinds = [(kind, tuple(np.round(np.abs(direction), 6)))
+             for kind, _point, direction in st.guide_lines([second], plane, edges=edges)]
+    check("拾った点に付いている既存の辺は、延長と直角のガイドになる",
+          (st.EXTENSION, (0.0, 1.0, 0.0)) in kinds
+          and (st.PERPENDICULAR, (1.0, 0.0, 0.0)) in kinds)
+
+    # 下絵の読み込みと、何もない所から描く入れ物
+    with tempfile.TemporaryDirectory() as folder:
+        triangles = np.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]], dtype=float)
+        good = os.path.join(folder, "下絵.npz")
+        np.savez(good, triangles=triangles)
+        loaded = fb.load_underlay(good)
+        check("下絵（.npz）を float32 の (N,3,3) で読む",
+              loaded.shape == (1, 3, 3) and loaded.dtype == np.float32)
+        bad = os.path.join(folder, "bad.npz")
+        np.savez(bad, other=triangles)
+        nan = os.path.join(folder, "nan.npz")
+        np.savez(nan, triangles=triangles * np.nan)
+        check("配列の無い下絵・数でない値の下絵・無いファイルは理由つきで断る",
+              refused(lambda: fb.load_underlay(bad))
+              and refused(lambda: fb.load_underlay(nan))
+              and refused(lambda: fb.load_underlay(os.path.join(folder, "無い.npz"))))
+        box = fb.load_underlay(TEST_DXF)
+        check("下絵に DXF も使える（m に直して読む）",
+              box.shape == (12, 3, 3) and np.allclose(box.reshape(-1, 3).max(axis=0),
+                                                      [2.0, 3.0, 1.0]))
+        check("新しく描き始めるときは単位と下絵が要る（無ければ断る）",
+              refused(lambda: fb.build(os.path.join(folder, "新規.dxf"), underlay=loaded))
+              and refused(lambda: fb.build(os.path.join(folder, "新規.dxf"), unit="mm")))
+        empty = fb.FaceSet([], [], unit_scale=0.001)
+        window = fb.FaceBuilder(empty, dxf_path=os.path.join(folder, "新規.dxf"),
+                                layer_colors={"RC": "#9A9A9A", "席": "#FF33B4"},
+                                underlay=loaded)
+        check("面が無くても、色の指定のレイヤ名と下絵があれば開ける",
+              window.layer_names == ["RC", "席"] and window.diagonal > 1.0)
+        check("面もレイヤ名も無ければ開かない",
+              refused(lambda: fb.FaceBuilder(fb.FaceSet([], []), underlay=loaded)))
+        window.picked = [np.array(p, dtype=float) for p in
+                         ([0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0])]
+        window.plotter = None
+        created = empty.add_polygon(window.picked, "RC")
+        path = empty.save(fb.next_save_path(window.dxf_path))
+        again = rd.read_model(path, verbose=False)
+        check("何もない所から張った面を保存して読み直せる（mm・レイヤ RC・1 m2）",
+              len(created) == 2 and os.path.basename(path) == "新規_編集_01.dxf"
+              and abs(again.unit_scale - 0.001) < 1e-12
+              and set(again.face_layers) == {"RC"}
+              and abs(again.surface_area - 1.0) < 1e-9)
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -11165,7 +11307,7 @@ def main():
                test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope,
                test_ray_ir_low_frequency, test_ray_ir_dense_after_direct, test_ray_source_mix,
                test_ray_sti, test_ray_direct, test_ray_grid, test_ray_conditions,
-               test_face_builder):
+               test_face_builder, test_snap_tools):
         fn()
 
     failed = [name for name, ok in _results if not ok]

@@ -123,7 +123,8 @@ ea-simulation-pj\last_dirs.json`）。`Desktop\Claude\python\meas_project\common
 | `plots.py` | 結果を PNG にする（G-3 / G-4） | （移植元なし・新規） | **実装済**（2026-08-15 新設） |
 | `setup_window.py` | 計算条件の入力ウィンドウ（tkinter） | （移植元なし・新規） | **実装済**（2026-08-15 新設） |
 | `face_editor.py` | 面の確認・修正ウィンドウ（法線・吸音材。G-8 / G-9） | （移植元なし・新規） | **実装済**（2026-08-15 新設、2026-08-19 に `normal_editor.py` から改名して吸音材を追加） |
-| `face_builder.py` | 面の編集ウィンドウ（頂点をクリックして面を張る・面を消す。別名の DXF に保存） | （移植元なし・新規） | **実装済**（2026-12-14 新設。試験 [93]） |
+| `face_builder.py` | 面の編集ウィンドウ（点をクリックして面を張る・面を消す。下絵・作業面つき。別名の DXF に保存） | （移植元なし・新規） | **実装済**（2026-12-14 新設。試験 [93]） |
+| `snap_tools.py` | 作図の吸着（端点・中点・交点・直角・延長・軸）と作業面。画面に触らない幾何の部品 | （移植元なし・新規） | **実装済**（2026-12-14 新設。試験 [94]） |
 | `run_project.py` | プロジェクトの条件で計算を実行。CLI の通常計算と条件一括計算では `cli_progress()` が段階名と割合を標準出力に表示する。 | （移植元なし・新規） | **実装済**（G-20） |
 | `app.py` | 入口（条件入力 → 法線確認 → 計算 → 可視化） | （移植元なし・新規） | **実装済**（2026-08-15 新設） |
 | `progress_window.py` | 計算中の進捗ウィンドウ（別スレッド＋ログ表示） | （移植元なし・新規） | **実装済**（2026-08-15 新設） |
@@ -1624,7 +1625,12 @@ ModelTest では 770.328 m³ で、AutoCAD の `MASSPROP`（770.33 m³）と一�
 | `FaceBuilder` | PyVista の画面。クリックで頂点を拾う（画面上でいちばん近い頂点）、枠で面を選ぶ |
 | `next_save_path()` | `元の名前_編集_01.dxf` …（元と同じフォルダの連番） |
 
-起動：`python face_builder.py <DXF またはプロジェクトフォルダ> [--unit mm] [--layer-colors 色.json] [--points]`（`geosim/` を cwd に）。
+**下絵・作業面・吸着**（同日追加）：`--underlay` で元の 3D データ（`.npz`＝配列 `triangles` (N,3,3) m／`.dxf`／`.stl` など。`load_underlay()`）を
+薄く出し、その上に面を描く。クリックは作業面（`snap_tools.Plane`）との交点に落ち、`snap_tools.resolve()` が
+端点 → 交点 → 中点 → 直角 → 延長 → 軸の順に吸着を決める（`FaceBuilder.resolve()` が候補を集める）。
+まだ無い DXF の名前を渡すと、何もない所から描き始める（`--unit` と `--underlay` が要る）。
+
+起動：`python face_builder.py <DXF またはプロジェクトフォルダ> [--unit mm] [--layer-colors 色.json] [--underlay 下絵] [--points]`（`geosim/` を cwd に）。
 色は確認用の HTML と同じ決め方（`layer_colour_map`）。音源・受音点は `--points` を付けたときだけ描く。
 ★元の DXF・`project.json` は書き換えない。★単位が図面から分からない（`$INSUNITS` なし）ときは
 `--unit` かプロジェクトフォルダの指定が要る（推量の単位を新しい DXF に書かないため）。
