@@ -1,7 +1,7 @@
 """音源.xlsx（下書き）に SV 帳票の向き・利得・遅延・位置を入れ、指向性ファイルを指定のフォルダへ向け直す。
 その場で直す（体裁は触らない）。行は「構成（xglc）」列の名前で SV の音源と照合する。
 方位角：geosim は +X から反時計回り、SV は -90°＝-X・0°＝+Y なので 90 - SV。仰角＝SV の Top site（最上段の箱。全体の Site は吊り具の角度）。
-利得＝音源の Gain ＋所属グループの Gain の合計。遅延＝音源の Delay。
+利得＝音源の Gain ＋所属グループの Gain の合計。遅延＝音源の Delay ＋所属グループの Delay の合計。
 直す前の写しを「音源_SV反映前.xlsx」として残す。
 使い方（本体の .venv で）: fill_source_xlsx.py <音源.xlsx> <SV音源一覧.csv> <指向性を使う GLL書き出しフォルダ>"""
 import csv, shutil, sys
@@ -15,7 +15,9 @@ for r in csv.DictReader(open(gll_dir / "構成の対応.csv", encoding="utf-8-si
     for f in r["同じ中身の構成ファイル"].split("/"):
         mapping[f.strip().removesuffix(".xglc")] = r["書き出しフォルダ"]
 src = {r["name"]: r for r in csv.DictReader(open(sources_csv, encoding="utf-8-sig"))}
-shutil.copy2(xlsx, xlsx.with_name(xlsx.stem + "_SV反映前.xlsx"))
+backup = xlsx.with_name(xlsx.stem + "_SV反映前.xlsx")
+if not backup.exists():  # 最初の写しを上書きしない
+    shutil.copy2(xlsx, backup)
 wb = load_workbook(xlsx); ws = wb.active
 head = [c.value for c in ws[1]]
 col = {h: i + 1 for i, h in enumerate(head)}
@@ -33,7 +35,7 @@ for row in range(2, ws.max_row + 1):
         continue
     s = src[cfg]  # 無ければ KeyError で止める（黙って 0 のままにしない）
     gain = float(s["gain"]) + sum(float(g) for g in s["group_gains"].split(" / ") if g)
-    vals = {"利得 [dB]": round(gain, 2), "遅延 [ms]": float(s["delay"]),
+    vals = {"利得 [dB]": round(gain, 2), "遅延 [ms]": round(float(s["delay"]) + sum(float(d) for d in s.get("group_delays", "").split(" / ") if d), 3),
             "方位角 [度]": round((90 - float(s["azimuth"])) % 360, 2), "仰角 [度]": float(s["top_site"]),
             "指向性ファイル": str(gll_dir / mapping[cfg] / "指向性.csv"),
             "SV位置X [m]": float(s["x"]), "SV位置Y [m]": float(s["y"]), "SV位置Z [m]": float(s["z"])}
