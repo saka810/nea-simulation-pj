@@ -403,7 +403,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             reused = pc.reuse(paths_filename, mesh, mark, len(frequencies),
                               sound_velocity, model=reflection_model)
         if save_hits and not use_ray and reused is None:
-            saved_hits = pc.load_ray_hits(ray_paths_filename, mark, verbose=False)
+            saved_hits = pc.load_ray_hits(ray_paths_filename, mark, verbose=False, require_direction=False)
 
     if saved_hits is not None and raylog_filename:
         folder = os.path.dirname(raylog_filename)
@@ -469,7 +469,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                                                  if limit_length else None),
                                      stats=trace_stats,
                                      workers=pool.workers if pool else 1, pool=pool,
-                                     receive_hits=use_ray or save_hits)
+                                     receive_hits=use_ray or save_hits, arrival_directions=use_ray)
         if use_ray or save_hits:
             reflection_history, hits = traced
         else:

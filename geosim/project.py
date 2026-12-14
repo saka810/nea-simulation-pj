@@ -98,6 +98,7 @@ RESULT_FILES = {
     "paths": PATHS_FILE,
     "ray_paths": "音線法_経路.npz",
     "ray_method_echo": "音線法_エコーグラム.csv",
+    "ray_method_pulses": "pulses_音線法.csv",
     "ray_method_ir": "ir_音線法.csv",
     "ray_method_wav": "ir_音線法.wav",
     "ray_method_rt": "rt_音線法.csv",

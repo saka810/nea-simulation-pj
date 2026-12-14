@@ -278,6 +278,9 @@ class Source:
         selected = np.flatnonzero((reflections > 0) & (hits.chord > 0) &
                                   (hits.distance < velocity * max_time))
         distance = hits.distance[selected]
+        if hits.direction is None and len(selected):
+            raise ValueError("音線法の受音履歴に最後の区間の入射方向がありません")
+        incoming = hits.direction[selected] if len(selected) else np.empty((0, 3))
         reflection_count = reflections[selected]
         received = np.empty((len(selected), len(self.frequencies)))
         receiver_volume = 4 * np.pi * radius ** 3 / 3
@@ -308,7 +311,8 @@ class Source:
                 distance = np.r_[source_distance, distance]
                 reflection_count = np.r_[0, reflection_count]
                 received = np.vstack([direct, received])
-        return distance, received, reflection_count, source_distance
+                incoming = np.vstack([direction, incoming])
+        return distance, received, reflection_count, source_distance, incoming
 
 
 def calculate(source, receiver, histories, hits, radius, max_time, bin_ms,
@@ -317,13 +321,15 @@ def calculate(source, receiver, histories, hits, radius, max_time, bin_ms,
     if not np.isfinite(bin_ms) or bin_ms <= 0:
         raise ValueError("音線法のエコーグラムの時間刻みは正の値にしてください")
     if direct_pulses is None:
-        distance, received, reflections, source_distance = source.received(
+        distance, received, reflections, source_distance, incoming = source.received(
             receiver, histories, hits, radius, max_time)
         times = distance / source.atmosphere.sound_velocity
     else:
         # 遮蔽・放射・経路長は虚像法と同じ直接音のパルス列を使う。
         times, distance = direct_pulses.time, direct_pulses.distance
         reflections = direct_pulses.reflection_count
+        # 虚像法のパルス列は受音点から音源を見る向き。
+        incoming = -direct_pulses.direction
         source_distance = float(np.linalg.norm(np.asarray(receiver) - source.placement.point))
         received = sl.received_energy(times, direct_pulses.energy, distance,
                                       source.atmosphere, source.frequencies)
@@ -362,7 +368,10 @@ def calculate(source, receiver, histories, hits, radius, max_time, bin_ms,
     wave = (_waveform(source, receiver, echo_times, echo_energy, echo_reflections, max_time, seed)
             if getattr(source, "waveform", True) else None)
     direct = np.flatnonzero(echo_reflections == 0)
+    arrivals = {"time": times, "distance": distance, "direction": incoming,
+                "received": received, "reflections": reflections}
     return {"echo": echo, "counts": counts, "reverberation": rt, "clarity": clarity, "level": level,
+            "arrivals": arrivals,
             "sti": sti, "modulation_sum": spectrum, "received_total": total,
             "impulse": wave, "arrival_count": len(times), "bin_ms": bin_ms, "fs": source.fs,
             "ir_method": source.ir_method, "max_time": max_time, "frequencies": source.frequencies,
@@ -427,6 +436,16 @@ def write_workbook(project, keys):
 def write(project, result, frequencies, *, warn_comsol=True):
     """機械用 CSV と可聴化用 WAV を書き、指標と時系列を Excel にまとめる。"""
     path = lambda name: project.result_path("ray_method_" + name)
+    arrivals = result["arrivals"]
+    header = ["reflection_count", "time_s", "distance_m", "dir_x", "dir_y", "dir_z",
+              *[band_column("energy", f) for f in frequencies]]
+    with open(path("pulses"), "w", encoding="utf-8", newline="") as stream:
+        stream.write(",".join(header) + "\n")
+        for start in range(0, len(arrivals["time"]), HIT_CHUNK):
+            block = slice(start, start + HIT_CHUNK)
+            rows = np.column_stack([arrivals[key][block] for key in
+                                    ("reflections", "time", "distance", "direction", "received")])
+            np.savetxt(stream, rows, delimiter=",", fmt="%.12g")
     dt = result["bin_ms"]
     with open(path("echo"), "w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)

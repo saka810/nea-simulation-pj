@@ -121,7 +121,7 @@ class Results:
         keys = ("decay", "rt", "clarity", "spl", "sti", "pulses", "ir")
         result_keys = {pj.RESULT_FILES[key]: key for key in keys}
         result_keys.update({pj.RESULT_FILES["ray_method_" + key]: "ray_method_" + key
-                            for key in (*keys, "echo") if key != "pulses"})
+                            for key in (*keys, "echo")})
         for directory, dirs, files in os.walk(root):
             parts = [p for p in os.path.relpath(directory, root).replace("\\", "/").split("/")
                      if p and p != "."]
@@ -228,14 +228,22 @@ class Results:
                 cache.popitem(last=False)
         return value
 
-    def pulses(self, shelf, rec, cond):
+    def pulses(self, shelf, rec, cond, *, for_direction=False):
+        ray = cond in self.ray_conditions
+        if ray and not for_direction:
+            return None
         path = self._files(shelf, rec, cond).get("pulses")
         if not path:
             return None
 
         def load():
             p = es.read_pulses(path)
-            p["received"] = es.received(p, self.atmosphere)
+            if ray:
+                p["received"] = p["energy"]
+                # 図は音が来た方位を示す。CSV の音線は受音点へ向かう向き。
+                p["direction"] = -p["direction"]
+            else:
+                p["received"] = es.received(p, self.atmosphere)
             return p
         return self._cached(self.pulse_cache, path, load, self.KEEP_PULSES)
 
@@ -596,8 +604,9 @@ class Results:
     # ---- 到来方向 ------------------------------------------------------------
 
     def direction(self, shelf, rec, cond, band, part):
-        p = self.pulses(shelf, rec, cond)
-        if p is None or p.get("direction") is None:
+        ray = cond in self.ray_conditions
+        p = self.pulses(shelf, rec, cond, for_direction=True)
+        if p is None or p.get("direction") is None or not len(p["time"]):
             return {}
         energy = p["received"]
         e = energy.sum(axis=1) if not band or band == "all" else energy[:, self._band_column(p, band)]
@@ -612,12 +621,15 @@ class Results:
                          2.0 * np.pi)
         edges = np.linspace(0.0, 2.0 * np.pi, SECTORS + 1)
         totals, _ = np.histogram(azimuth, bins=edges, weights=e)
-        # 直接音の向き（最初のパルス）
+        # 音線法は直接音が遮られているとき、反射の向きを直接音として表示しない。
         first = int(np.argmin(p["time"]))
-        direct = float(np.rad2deg(azimuth[first]))
+        if ray:
+            direct_rows = np.flatnonzero(p["reflections"] == 0)
+            first = direct_rows[np.argmin(p["time"][direct_rows])] if len(direct_rows) else None
+        direct = round(float(np.rad2deg(azimuth[first])), 1) if first is not None else None
         total_all = float(energy.sum()) if energy.size else 1.0
         return {"sectors": SECTORS, "energy": _round(totals / (total_all or 1.0), 8),
-                "direct_deg": round(direct, 1), "head_azimuth": head}
+                "direct_deg": direct, "head_azimuth": head}
 
     def _head_azimuth(self, rec):
         value = getattr(self.project, "head_azimuth", 0.0)

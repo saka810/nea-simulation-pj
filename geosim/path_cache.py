@@ -281,6 +281,8 @@ def save_ray_hits(filename, histories, hits, mark, raylog=None):
     walls = np.fromiter((wall for path in histories for wall in path),
                         dtype=np.int32, count=offsets[-1])
     payload = {f"fp_{key}": np.asarray(mark[key]) for key in FINGERPRINT_KEYS}
+    if hits.direction is not None:
+        payload["direction"] = hits.direction
     folder = os.path.dirname(os.path.abspath(filename))
     os.makedirs(folder, exist_ok=True)
     with NamedTemporaryFile(dir=folder, suffix=".npz", delete=False) as stream:
@@ -295,8 +297,9 @@ def save_ray_hits(filename, histories, hits, mark, raylog=None):
             os.remove(temporary)
 
 
-def load_ray_hits(filename, mark, *, legacy=None, verbose=True, check_only=False):
-    """距離・弦長が揃い、指紋が合うときだけ経路を使う。"""
+def load_ray_hits(filename, mark, *, legacy=None, verbose=True, check_only=False,
+                  require_direction=True):
+    """必要な受音情報が揃い、指紋が合うときだけ経路を使う。"""
     from loop_reflectionmesh import ReceiveHits
 
     if not os.path.isfile(filename):
@@ -307,12 +310,14 @@ def load_ray_hits(filename, mark, *, legacy=None, verbose=True, check_only=False
         with np.load(filename, allow_pickle=False) as data:
             if not {"distance", "chord", "ray_id", "offsets", "walls"} <= set(data.files):
                 raise ValueError("受音距離・球内通過距離または反射履歴がありません")
+            if require_direction and "direction" not in data:
+                raise ValueError("最後の区間の入射方向がありません")
             reason = compare({key: data[f"fp_{key}"].tolist() for key in FINGERPRINT_KEYS}, mark)
             if reason:
                 raise ValueError(reason)
             if check_only:
                 return True
-            hits = ReceiveHits(data["distance"], data["chord"], data["ray_id"])
+            hits = ReceiveHits(data["distance"], data["chord"], data["ray_id"], data.get("direction"))
             offsets, walls = data["offsets"], data["walls"]
             if (len(offsets) != len(hits.distance) + 1 or offsets[0] != 0 or
                     offsets[-1] != len(walls) or np.any(np.diff(offsets) < 0) or
@@ -321,6 +326,10 @@ def load_ray_hits(filename, mark, *, legacy=None, verbose=True, check_only=False
                     np.any(hits.distance < 0) or np.any(hits.chord < 0) or
                     np.any((hits.ray_id < 0) | (hits.ray_id >= mark["rays"]))):
                 raise ValueError("受音履歴と距離の配列が一致しません")
+            if hits.direction is not None and (
+                    hits.direction.shape != (len(hits.distance), 3)
+                    or not np.all(np.isfinite(hits.direction))):
+                raise ValueError("受音履歴と入射方向の配列が一致しません")
             histories = [walls[start:stop].tolist() for start, stop in zip(offsets[:-1], offsets[1:])]
             return histories, hits, os.path.basename(str(data.get("raylog", "")))
     except (OSError, ValueError, KeyError, TypeError, IndexError) as error:

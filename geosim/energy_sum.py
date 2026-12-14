@@ -31,7 +31,11 @@ def read_pulses(path):
     """`pulses.csv` を読む。戻り値 dict（time / distance / direction / energy / frequencies）。"""
     with open(path, encoding="utf-8-sig") as f:
         head = f.readline().strip().split(",")
-    data = np.loadtxt(path, delimiter=",", skiprows=1, ndmin=2, encoding="utf-8-sig")
+        if f.readline():
+            f.seek(0)
+            data = np.loadtxt(f, delimiter=",", skiprows=1, ndmin=2)
+        else:
+            data = np.empty((0, len(head)))
     columns = [i for i, name in enumerate(head) if name.startswith("energy_")]
     frequencies = np.array([float(head[i][len("energy_"):].rstrip("Hz")) for i in columns])
     out = {

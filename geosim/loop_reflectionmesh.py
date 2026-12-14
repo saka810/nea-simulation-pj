@@ -52,7 +52,8 @@ import receiver_sphere as rs
 # ------------------------------------------------------------------------------
 def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_radius,
          recorder=None, ray_chunk=20000, two_sided=False, progress=None,
-         max_length=None, stats=None, workers=1, pool=None, *, receive_hits=False):
+         max_length=None, stats=None, workers=1, pool=None, *, receive_hits=False,
+         arrival_directions=True):
     """音線追跡。
 
     引数:
@@ -137,7 +138,8 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
         workers = 1
     if workers > 1 and total > 1:
         args = (origins, receivers, directions, ray_ids, ray_source, nref, mesh,
-                sphere_radius, results, recorder, max_length, stats, step, progress, hits)
+                sphere_radius, results, recorder, max_length, stats, step, progress,
+                hits, arrival_directions)
         if pool is None:
             with parallel.RunPool(workers, mesh, faces=faces) as local:
                 _trace_parallel(local, *args)
@@ -150,7 +152,8 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
                          directions[start:stop], ray_ids[start:stop],
                          ray_source[start:stop],
                          nref, mesh, faces, sphere_radius, results, recorder,
-                         max_length=max_length, stats=stats, hits=hits)
+                         max_length=max_length, stats=stats, hits=hits,
+                         arrival_directions=arrival_directions)
             if progress is not None:
                 progress(stop / total)
 
@@ -160,22 +163,26 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
         return [r[0] for r in rows] if one_receiver else rows
 
     if hits is not None:
-        hits = [[ReceiveHits.from_rows(rows) for rows in source] for source in hits]
+        hits = [[ReceiveHits.from_rows(rows, arrival_directions) for rows in source]
+                for source in hits]
         return shape(results), shape(hits)
     return shape(results)
 
 
 class ReceiveHits:
-    """反射履歴と同じ順の、到達距離・球内通過距離・出射音線番号。"""
+    """反射履歴と同じ順の到達距離・球内通過距離・出射音線番号・入射方向。"""
 
-    def __init__(self, distance, chord, ray_id):
+    def __init__(self, distance, chord, ray_id, direction=None):
         self.distance = np.asarray(distance, dtype=float)
         self.chord = np.asarray(chord, dtype=float)
         self.ray_id = np.asarray(ray_id, dtype=np.int64)
+        self.direction = None if direction is None else np.asarray(direction, dtype=np.float32)
 
     @classmethod
-    def from_rows(cls, rows):
-        return cls(*zip(*rows)) if rows else cls([], [], [])
+    def from_rows(cls, rows, arrival_directions):
+        if not rows:
+            return cls([], [], [], np.empty((0, 3)) if arrival_directions else None)
+        return cls(*zip(*rows))
 
 
 class _RecorderEvents:
@@ -203,7 +210,8 @@ class _RecorderEvents:
 
 
 def _trace_job(faces, _absorption, group, origins, receivers, directions, ray_ids,
-               sources, n_sources, nref, radius, max_length, selected, receive_hits):
+               sources, n_sources, nref, radius, max_length, selected, receive_hits,
+               arrival_directions):
     results = [[[] for _ in receivers] for _ in range(n_sources)]
     hits = [[[] for _ in receivers] for _ in range(n_sources)] if receive_hits else None
     stats = {}
@@ -218,18 +226,20 @@ def _trace_job(faces, _absorption, group, origins, receivers, directions, ray_id
             recorder.selected = selected[part]
         _trace_chunk(origins[part], receivers, directions[part], ray_ids[part], sources[part],
                      nref, None, faces, radius, results, recorder,
-                     max_length=max_length, stats=stats, hits=hits)
+                     max_length=max_length, stats=stats, hits=hits,
+                     arrival_directions=arrival_directions)
     return group, results, hits, stats, () if recorder is None else recorder.events
 
 
 def _trace_parallel(pool, origins, receivers, directions, ray_ids, sources, nref, mesh,
-                    radius, results, recorder, max_length, stats, step, progress, hits):
+                    radius, results, recorder, max_length, stats, step, progress, hits,
+                    arrival_directions):
     total = len(directions)
     tasks = ((stop - start, (group, origins[start:stop], receivers, directions[start:stop],
                             ray_ids[start:stop], sources[start:stop], len(results),
                             nref, radius, max_length,
                             None if recorder is None else recorder.recording_mask(ray_ids[start:stop]),
-                            hits is not None))
+                            hits is not None, arrival_directions))
              for group, start, stop in parallel.chunks(total, step, pool.workers))
     for _, parts in groupby(pool.map(_trace_job, tasks, total, progress), key=lambda part: part[0]):
         combined = [[[] for _ in receivers] for _ in results]
@@ -411,7 +421,7 @@ def report_stats(stats, nref, limited=True):
 
 def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
                  nref, mesh, faces, sphere_radius, results, recorder,
-                 max_length=None, stats=None, probe=None, hits=None):
+                 max_length=None, stats=None, probe=None, hits=None, arrival_directions=False):
     """音線の塊 1 つぶんを追跡する。処理の順序は元コードと同じ。
 
     `receivers` は (R,3)、`ray_origins` は音線ごとの出発点 (A,3)、
@@ -490,14 +500,20 @@ def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
                     along = np.einsum("ij,ij->i", direction_alive, receiver[None, :] - origin_alive)
                     along = np.clip(along, 0.0, min_distance)
                 inside &= travelled[alive] + along - sphere_radius <= max_length
-            for local in np.nonzero(inside)[0]:
+            inside_rows = np.flatnonzero(inside)
+            if hits is not None and arrival_directions:
+                # 受音した行だけ取り出す。最後の区間の単位ベクトルは交差判定で計算済み。
+                incoming = direction_alive[inside_rows].tolist()
+            else:
+                incoming = None
+            for row, local in enumerate(inside_rows):
                 ray = alive[local]
                 # 受音経路として保存（元コード 666〜669行 traceff への書き込み）
                 results[int(ray_source[ray])][r].append(
                     history[ray, :depth[ray]].tolist())
                 if hits is not None:
-                    hits[int(ray_source[ray])][r].append(
-                        (travelled[ray] + along[local], chord[local], ray_ids[ray]))
+                    hit = (travelled[ray] + along[local], chord[local], ray_ids[ray])
+                    hits[int(ray_source[ray])][r].append(hit if incoming is None else (*hit, incoming[row]))
                 if recorded[ray]:
                     recorder.mark_receive(k, ray_index=int(ray_ids[ray]))
         if probe is not None:

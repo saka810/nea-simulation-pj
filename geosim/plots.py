@@ -1077,6 +1077,12 @@ def save_all(project, results, verbose=True, *, prefix=""):
              head_azimuth=_head_azimuth(project, results),
              frequencies=results.get("frequencies"),
              reflection_count=pulse_list.reflection_count)
+    arrivals = results.get("arrivals")
+    if arrivals is not None and len(arrivals["time"]):
+        emit("direction.png", propagation_direction,
+             -arrivals["direction"], arrivals["received"], time=arrivals["time"],
+             head_azimuth=_head_azimuth(project, results),
+             frequencies=results.get("frequencies"), reflection_count=arrivals["reflections"])
 
     # ⑥ モード分布。寸法は外形（バウンディングボックス）から
     model = results.get("model")

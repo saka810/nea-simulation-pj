@@ -984,7 +984,7 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
                                                   make_figures=make_figures,
                                                   progress=progress, reuse_paths=reuse_paths)]}
 
-    results, done = [], []
+    results, done, ray_conditions = [], [], []
     expanded = []
     for item in conditions:
         if isinstance(item, str):
@@ -1017,15 +1017,15 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
         results.append(run(sub, verbose=verbose, make_figures=make_figures,
                            progress=stage, save_settings=False, reuse_paths=reuse_paths))
         done.append((file_name, sheet))
+        if project.calc_method != "image":
+            # run() が確定した条件シートを使い、比較時に既定シートを引き直さない。
+            ray_conditions.append((sub, results[-1]["shelves"]))
 
     # 設定を 1 回だけ残す。★条件は**呼ばれたときのまま**（一括で回した最後の条件に
     #   すり替えない）。
     # ★★**音源は書き戻さない**（2026-09-20。不具合報告 ⑲）。書き戻すと次の実行で
     #   `_sources()` がそれを DXF より優先し、CAD で音源を動かしても効かなくなる
     project.save()
-    if project.calc_method == "ray":
-        print("[run] 音線法の一括結果は条件ごとの CSV・Excel に出力しました")
-        return {"conditions": done, "results": results, "comparison": None, "comparisons": {}}
 
     # 条件を横に並べた比較表。**全条件が終わってから**でないと作れない。
     # ★★**音源ごとの棚も回す**（2026-09-20）。音源が 2 点以上あると結果は
@@ -1040,6 +1040,19 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
     for condition, result in zip(done, results):
         for tag in result["shelves"]:
             shelves.setdefault(tag, []).append(condition)
+    ray_comparisons = {}
+    if ray_conditions:
+        for tag in shelves:
+            base = sx.tagged(project, tag=tag) if tag else project
+            try:
+                ray_comparisons[tag] = sm.write_ray_condition_summary(base, ray_conditions, verbose=verbose)
+            except (ValueError, OSError) as error:
+                ray_comparisons[tag] = None
+                print(f"[run] 音線法の条件比較表を作れませんでした（{tag or '単一音源'}）: {error}")
+        if project.calc_method == "ray":
+            comparison = next((path for path in ray_comparisons.values() if path), None)
+            return {"conditions": done, "results": results, "comparison": comparison,
+                    "comparisons": ray_comparisons, "ray_comparisons": ray_comparisons}
     comparisons = {}
     for tag in shelves:
         base = sx.tagged(project, tag=tag) if tag else project
@@ -1078,8 +1091,11 @@ def run_conditions(project, conditions=None, verbose=True, make_figures=True,
     #   呼び出し側（画面・テスト）がパスを 1 つ期待しているため
     comparison = comparisons.get(None) or next(
         (v for v in comparisons.values() if v), None)
-    return {"conditions": done, "results": results, "comparison": comparison,
-            "comparisons": comparisons}
+    outcome = {"conditions": done, "results": results, "comparison": comparison,
+               "comparisons": comparisons}
+    if ray_conditions:
+        outcome["ray_comparisons"] = ray_comparisons
+    return outcome
 
 
 def log_path(project):
@@ -1370,7 +1386,8 @@ def _trace_once(project, receivers, verbose=True, progress=None):
                             max_length=velocity * project.max_time, stats=trace_stats,
                             workers=timing.workers, pool=timing.pool,
                             receive_hits=(project.calc_method != "image" or
-                                          getattr(project, "_keep_ray_hits", False)))
+                                          getattr(project, "_keep_ray_hits", False)),
+                            arrival_directions=project.calc_method != "image")
         lr.report_stats(trace_stats, project.nref)
         print("音線軌跡:", recorder.summary())
         # ★軌跡の保存は**呼び出し側が `_run_one` のあとで**行う。
@@ -1693,6 +1710,22 @@ def redraw(project, verbose=True):
     import absorption as ab
     import loop_noredundancy as ln
 
+    ray_figures = []
+    if project.calc_method != "image":
+        import energy_sum
+
+        path = project.existing_result_path("ray_method_pulses")
+        if os.path.isfile(path):
+            arrivals = energy_sum.read_pulses(path)
+            arrivals["received"] = arrivals["energy"]
+            ray_figures = plots.save_all(project, {"arrivals": arrivals,
+                                                   "frequencies": arrivals["frequencies"]},
+                                         verbose=verbose, prefix="音線法_")
+        elif project.calc_method == "ray":
+            raise FileNotFoundError(f"{path} がありません。入射方向を保存するには音線法を再計算してください")
+        if project.calc_method == "ray":
+            return ray_figures
+
     saved = pj.load_results(project)
     if saved["pulses"] is None:
         raise FileNotFoundError(
@@ -1794,7 +1827,7 @@ def redraw(project, verbose=True):
                 model, frequencies=frequencies, atmosphere=atmosphere,
                 convert_to_random=ct.reflection_model(project) == "impedance")
 
-    written = plots.save_all(project, results, verbose=verbose)
+    written = plots.save_all(project, results, verbose=verbose) + ray_figures
     if verbose:
         print(f"[redraw] 図を {len(written)} 枚書き出しました "
               f"→ {project.figure_dir()}")

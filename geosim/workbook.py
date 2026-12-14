@@ -410,6 +410,20 @@ def write(project, template=None, verbose=True):
     return out
 
 
+def write_ray_comparison(csv_path):
+    """音線法の条件比較を数値セルとグラフ付きの Excel にする。"""
+    from openpyxl import Workbook
+
+    rows = _numeric(_read_rows(csv_path), 2)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = SHEET_COMPARISON
+    _fill(sheet, rows)
+    _decorate(sheet, rows, 3)
+    _add_chart(sheet, sheet.title, rows, "line", 3)
+    book.save(os.path.splitext(csv_path)[0] + ".xlsx")
+
+
 def _fill(sheet, rows):
     """A1 から値を書く。**雛形のセル参照がずれないよう位置は固定。**"""
     for i, row in enumerate(rows, start=1):

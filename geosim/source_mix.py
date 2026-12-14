@@ -591,7 +591,17 @@ def superpose_ray(project, results, aligned=False):
             total += one["received_total"]
         sti = sl.sti_from_modulation_sum(spectrum, total, frequencies, air,
                                         project.source_power_db, project.noise_level_db)
+    # 到来方向は虚像法の合成パルス列と同じく到来時刻そのもので揃え、距離と重みを保つ。
+    arrivals = {key: np.concatenate([one["arrivals"][key] for one in results])
+                for key in ("distance", "direction", "received", "reflections")}
+    arrivals["time"] = np.concatenate([
+        one["arrivals"]["time"] + one["delay_ms"] / 1000
+        - (one["arrivals"]["time"].min() if aligned and len(one["arrivals"]["time"]) else 0.0)
+        for one in results])
+    order = np.argsort(arrivals["time"], kind="stable")
+    arrivals = {key: values[order] for key, values in arrivals.items()}
     return {**first, "echo": echo, "counts": counts, "reverberation": rt, "clarity": clarity,
+            "arrivals": arrivals,
             "sti": sti, "modulation_sum": spectrum, "received_total": total,
             "level": level, "impulse": None if wave is None else (np.arange(len(wave)) / fs, wave)
             }, np.asarray(discarded)

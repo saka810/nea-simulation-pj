@@ -8017,12 +8017,36 @@ def test_ray_direct():
             both = rp.run(project, make_figures=False)
             project.calc_method = "ray"
             ray = rp.run(project, make_figures=False)
+        ray = ray["ray_method"]
         for result in (both["ray_method"], ray):
             check("直接音の帯域別音圧レベルが両方式で一致",
                   np.allclose(both["level"]["levels"], result["level"]["levels"], atol=1e-12, rtol=0))
             check("直接音の STI が両方式で一致",
                   abs(both["sti"]["sti"] - result["sti"]["sti"]) < 1e-12)
+        incoming = np.asarray(project.receiver) - project.source
+        incoming /= np.linalg.norm(incoming)
+        check("音線法の直接音は音源から受音点へ向かう",
+              all(np.allclose(result["arrivals"]["direction"], [incoming])
+                  for result in (both["ray_method"], ray)))
         sub = rp._sub_project(project, 0)
+        import energy_sum as es
+        from result_viewer import Results
+
+        saved = es.read_pulses(sub.existing_result_path("ray_method_pulses"))
+        check("音線法の到来 CSV は周波数を横に並べ、受音エネルギーを保存",
+              np.allclose(saved["direction"], [incoming]) and
+              np.array_equal(saved["frequencies"], both["frequencies"]) and
+              np.allclose(saved["energy"], ray["arrivals"]["received"], rtol=1e-11, atol=0))
+        viewer = Results(folder)
+        label = next(iter(viewer.ray_conditions))
+        shown = viewer.direction("", "rec1", label, "all", "all")
+        check("見比べで直接音が来た方角とエネルギーを読める",
+              shown["direct_deg"] == 45 and np.isclose(sum(shown["energy"]), 1))
+        with redirect_stdout(StringIO()):
+            figures = rp.redraw(project, verbose=False)
+        direction_figure = Path(sub.figure_path("音線法_direction.png"))
+        check("保存した音線法の到来 CSV から伝搬方向図を描き直せる",
+              str(direction_figure) in figures and direction_figure.is_file())
         check("直接音のみの音線法は音圧レベル・STI・WAV を保存",
               all(Path(sub.existing_result_path("ray_method_" + key)).is_file()
                   for key in ("spl", "sti", "wav")))
@@ -9950,10 +9974,10 @@ def test_parallel_calculation():
                                      for key, value in vars(serial[4]).items()))
     check("塊の終了で進捗が進み最後は 100%", split[5] and split[5][-1] == 1
           and all(a < b for a, b in zip(split[5], split[5][1:])))
-    check(f"{label}で受音距離・弦長・音線番号が直列と完全一致",
+    check(f"{label}で受音距離・弦長・音線番号・入射方向が直列と完全一致",
           all(len(paths) == len(a.distance) and
               all(np.array_equal(getattr(a, key), getattr(b, key))
-                  for key in ("distance", "chord", "ray_id"))
+                  for key in ("distance", "chord", "ray_id", "direction"))
               for paths, a, b in zip(serial[0], serial[6], split[6])))
 
 
@@ -10044,6 +10068,21 @@ def test_shared_ray_method():
     check("箱モデルのエネルギー和の Lp が虚像法の 0.1 dB 以内",
           np.allclose(ray_level, image_level, rtol=0, atol=0.1))
     check("箱モデルの直接音は虚像法と一致", np.allclose(ray["level"]["direct"], result["level"]["direct"]))
+    import plots
+    import sound_level as sl
+
+    pulses = result["pulses"]
+    image_energy = sl.received_energy(pulses.time, pulses.energy, pulses.distance,
+                                      result["atmosphere"], frequencies)
+    arrivals = ray["arrivals"]
+    for j, band in enumerate(frequencies):
+        # 90° 区間で軸上の反射が境界に重ならないよう 37° 回す。
+        _, image_bins = plots.direction_histogram(pulses.direction, image_energy[:, j], 37, sectors=4)
+        _, ray_bins = plots.direction_histogram(-arrivals["direction"], arrivals["received"][:, j],
+                                                37, sectors=4)
+        difference = np.abs(ray_bins - image_bins).sum() / image_bins.sum()
+        check(f"箱の {band:g} Hz の方位分布のエネルギー差は総量の 12% 以内",
+              difference < .12, f"{difference:.4f}")
     # 箱には反射の間隔が長い軸に近い経路が残る。T30 は拡散近似より長く、
     # 最長軸 3 m を往復する経路の理論値より短い（空気吸収を省いた上限）。
     axial = -6 * math.log(10) * 3 / (result["atmosphere"].sound_velocity * math.log(1 - 0.45))
@@ -10066,7 +10105,7 @@ def test_shared_ray_method():
     ray_source = rm.Source(model.mesh, mm.collision_arrays(model.mesh),
                            placement.detect(source, model.mesh), SourceAttributes("src1"),
                            len(directions), frequencies, "1/1", air, "random", 44100)
-    distances, intensity, reflections, _ = ray_source.received(receiver, paths, hits, radius, duration)
+    distances, intensity, reflections, _, _ = ray_source.received(receiver, paths, hits, radius, duration)
     reflected_times = distances[reflections > 0] / air.sound_velocity
     edges = np.arange(4, 14) * 0.01
     hit_counts = np.histogram(reflected_times, edges)[0]
@@ -10096,6 +10135,12 @@ def test_shared_ray_method():
         sub = rp._sub_project(p, 0)
         raw = Path(sub.result_path("ray_paths"))
         check("新しい虚像法の計算でも受音履歴を保存", raw.is_file())
+        p.calc_method = "ray"
+        log = StringIO()
+        with redirect_stdout(log), patch.object(lr, "loop", wraps=lr.loop) as trace:
+            rp.run(p, verbose=False, make_figures=False)
+        check("距離付きでも方向のない旧キャッシュは理由を示して再追跡",
+              trace.call_count == 1 and "最後の区間の入射方向がありません" in log.getvalue())
         raw.unlink()
         p.calc_method = "ray"
         log = StringIO()
@@ -10582,7 +10627,8 @@ def test_ray_source_mix():
         reflections = np.r_[0, np.ones(len(times) - 1, dtype=int)]
         frequencies = np.array([500, 1000])
         source = SimpleNamespace(
-            received=lambda *args: (distance, received, reflections, distance[0]),
+            received=lambda *args: (distance, received, reflections, distance[0],
+                                    np.tile([1., 0., 0.], (len(times), 1))),
             fs=fs, frequencies=frequencies, band_width="1/1",
             edges=np.column_stack(ab.band_edges(frequencies, "1/1")),
             atmosphere=air, impedance=air.density * air.sound_velocity,
@@ -10707,7 +10753,8 @@ def test_ray_sti():
         def calculate(times, energy, *, delay_ms=0, power=None, noise=None, bin_ms=80):
             distance = np.asarray(times) * air.sound_velocity
             reflections = np.arange(len(times)) > 0
-            source.received = lambda *args: (distance, energy, reflections, distance[0])
+            source.received = lambda *args: (distance, energy, reflections, distance[0],
+                                              np.tile([1., 0., 0.], (len(times), 1)))
             source.emitter.delay_ms = delay_ms
             # STI の入力を検証するため、別系統の可聴化波形だけを省略する。
             with patch.object(rm, "reconstruct", return_value=np.zeros((len(bands), 88200))):
@@ -10739,6 +10786,11 @@ def test_ray_sti():
               combined["sti"]["sti"] < .95 and aligned["sti"]["sti"] < .95 and
               np.allclose(combined["sti"]["mtf"], sl.modulation_transfer([.023, .2015], np.ones((2, 8)))[1:]) and
               np.allclose(aligned["sti"]["mtf"], sl.modulation_transfer([0, .1405], np.ones((2, 8)))[1:]))
+        check("音線法の重ね合わせは方向と受音エネルギーを保ち時刻だけをずらす",
+              np.allclose(combined["arrivals"]["time"], [.023, .2015]) and
+              np.allclose(aligned["arrivals"]["time"], [0, .1405]) and
+              np.array_equal(aligned["arrivals"]["received"], np.ones((2, 8))) and
+              np.array_equal(aligned["arrivals"]["direction"], [[1, 0, 0], [1, 0, 0]]))
 
         project.source_power_db, project.noise_level_db = 62, 50
         noisy = calculate([.023], np.ones((1, 8)), power=62, noise=50)
@@ -10796,6 +10848,152 @@ def test_ray_sti():
         check("同じ箱の虚像法と音線法で STI が近い", difference < .002)
 
 
+def test_ray_conditions():
+    print("\n[92] 一括の音線法条件比較")
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    from openpyxl import load_workbook
+    import condition_table as ct
+    import project as pj
+    import run_project as rp
+    import source_mix as sx
+    import summary as sm
+    from table import read_frequency_table, read_sectioned_table
+
+    with TemporaryDirectory() as folder:
+        lines = Path(TEST_DXF).read_bytes().splitlines()
+        at = next(i for i, line in enumerate(lines) if line.strip() == b"POINT") - 1
+        lines[at:at] = (b"0 POINT 8 src 10 400 20 850 30 450 "
+                        b"0 POINT 8 rec 10 1350 20 2100 30 450").split()
+        model_path = Path(folder, "箱.dxf")
+        model_path.write_bytes(b"\n".join(lines) + b"\n")
+        p = pj.Project(folder, dxf=str(model_path), rays=800, nref=30, radius=.28,
+                       max_time=.07, band_number=4, band_start=63, level_method="energy",
+                       cpu_mode="manual", cpu_count=1, source_combination=sx.MIX_ALL)
+        library = ab.MaterialLibrary()
+        for number, alpha in ((1, .25), (2, .6)):
+            library.add(str(number), [alpha] * 4, kind="random")
+        p.absorption_csv = library.to_csv(str(Path(folder, "吸音率.csv")))
+        model = rd.read_model(p.dxf_path, band_number=4, verbose=False)
+        p.condition_csv = ct.create(p, model, library, sheet="条件A", verbose=False)
+        with open(p.condition_csv, "rb") as stream:
+            book = load_workbook(stream)
+        sheet_a = book["条件A"]
+        sheet_b = book.copy_worksheet(sheet_a)
+        sheet_b.title = "条件B"
+        columns = {cell.value: cell.column for cell in sheet_a[1]}
+        for number, sheet in enumerate((sheet_a, sheet_b), 1):
+            for row in range(2, sheet.max_row + 1):
+                if sheet.cell(row, columns[ct.COLUMN_LAYER]).value:
+                    sheet.cell(row, columns[ct.COLUMN_NUMBER], number)
+        book.save(p.condition_csv)
+        book.close()
+        # 片方はシートを指定せず、実行の冒頭で先頭シート名を確定させる。
+        image_inputs = [(p.condition_csv, "条件A"), (p.condition_csv, "条件B")]
+        ray_inputs = [(p.condition_csv, None), (p.condition_csv, "条件B")]
+        tags = {"src1", "src2", *sx.FOLDERS.values()}
+        image_tables = {}
+        ray_tables = {}
+        for method in ("image", "both", "ray"):
+            p.calc_method = method
+            p.save()
+            settings = Path(p.path("project.json")).read_bytes()
+            log = StringIO()
+            with redirect_stdout(log):
+                outcome = rp.run_conditions(p, image_inputs if method != "ray" else ray_inputs,
+                                            verbose=False, make_figures=False)
+            check(f"{method} の一括で呼出時の project.json を保持",
+                  Path(p.path("project.json")).read_bytes() == settings)
+            if method == "image":
+                image_tables = {tag: Path(path).read_bytes()
+                                for tag, path in outcome["comparisons"].items() if path}
+                check("虚像法は全棚で従来の比較 CSV を出す",
+                      image_tables.keys() == tags and "ray_comparisons" not in outcome)
+                continue
+            if method == "both":
+                check("両方のときも全棚の虚像法比較 CSV はバイト単位で一致",
+                      len(outcome["comparisons"]) == len(tags) and all(
+                          Path(path).read_bytes() == image_tables[tag]
+                          for tag, path in outcome["comparisons"].items()))
+            else:
+                check("音線法のみの実行では戻り値の比較表も音線法を指す",
+                      outcome["comparisons"] == outcome["ray_comparisons"] and
+                      outcome["comparison"] in outcome["ray_comparisons"].values())
+            paths = outcome["ray_comparisons"]
+            check(f"{method} で音源別・平均・重ね合わせの全棚に比較 CSV と Excel がある",
+                  paths.keys() == tags and all(
+                      path and Path(path).is_file() and Path(path).with_suffix(".xlsx").is_file()
+                      for path in paths.values()), log.getvalue()[-1200:] if not all(paths.values()) else "")
+            for tag, path in paths.items():
+                if not path:
+                    continue
+                path = Path(path)
+                with path.open(encoding="utf-8-sig", newline="") as stream:
+                    head, *data = csv.reader(stream)
+                compared = {(row[0], row[1]): row[2:] for row in data}
+                bands = [float(frequency) for frequency in head[3:]]
+                for condition in ("条件A", "条件B"):
+                    refs = [sx.tagged(p, tag=tag, receiver_index=i) for i in (1, 2)]
+                    for sub in refs:
+                        sub.condition_sheet = condition
+                    matches = True
+                    for key, items, sectioned in (("rt", ("EDT_s", "T30_s"), False),
+                                                  ("clarity", ("C50_db", "D50"), False),
+                                                  ("spl", ("Lp_dB",), True),
+                                                  ("sti", ("STI",), True)):
+                        files = [sub.result_path("ray_method_" + key) for sub in refs]
+                        tables = [(read_sectioned_table(file) if sectioned else read_frequency_table(file)[1])
+                                  for file in files]
+                        for item in items:
+                            actual = compared[condition, item]
+                            if item == "STI":
+                                total = np.mean([float(table["values"]["STI"]) for table in tables])
+                                matches &= abs(float(actual[0]) - total) <= .00050001
+                                rows = [dict(zip(table["frequencies"], table["rows"]["MTI"]))
+                                        for table in tables]
+                                expected = [np.mean([row[f] for row in rows]) if f in rows[0] else np.nan
+                                            for f in bands]
+                            elif item == "Lp_dB":
+                                levels = np.array([table["sections"]["音圧レベル"][item] for table in tables])
+                                expected = 10 * np.log10(np.mean(10 ** (levels / 10), axis=0))
+                            else:
+                                values = np.array([table[item] for table in tables])
+                                expected = [np.mean(col[~np.isnan(col)]) if np.any(~np.isnan(col)) else np.nan
+                                            for col in values.T]
+                            matches &= np.allclose([float(cell) if cell else np.nan for cell in actual[1:]],
+                                                   expected, atol=1e-10, equal_nan=True)
+                    check(f"{method} / {tag} / {condition}: 比較の全指標が単独結果と一致", matches)
+                if method == "both":
+                    ray_tables[tag] = path.read_bytes()
+                else:
+                    check(f"両方と音線法のみの比較 CSV が同じ（{tag}）",
+                          path.read_bytes() == ray_tables[tag])
+                with path.with_suffix(".xlsx").open("rb") as stream:
+                    book = load_workbook(stream, read_only=True)
+                    rows = list(book.active.values)
+                    check(f"Excel でも数値セルと周波数横並び（{method} / {tag}）",
+                          list(rows[0]) == head and any(isinstance(row[3], float) for row in rows[1:]))
+                    book.close()
+
+        run = rp.run
+        def with_missing_result(project, **kwargs):
+            result = run(project, **kwargs)
+            if project.condition_sheet == "条件B":
+                sub = sx.tagged(project, tag="src1", receiver_index=2)
+                Path(sub.result_path("ray_method_spl")).unlink()
+            return result
+        log = StringIO()
+        with redirect_stdout(log), patch.object(rp, "run", with_missing_result):
+            outcome = rp.run_conditions(p, ray_inputs, verbose=False, make_figures=False)
+        path = Path(outcome["ray_comparisons"]["src1"])
+        check("受音点の音線法結果が欠けた条件は、棚・条件・受音点・不足ファイルを示して飛ばす",
+              "条件B" not in path.read_text(encoding="utf-8-sig") and
+              "src1 / 条件B を飛ばします（rec2 の spl_音線法.csv" in log.getvalue())
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -10835,7 +11033,7 @@ def main():
                test_ray_recording_selection, test_parallel_calculation,
                test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope,
                test_ray_ir_low_frequency, test_ray_ir_dense_after_direct, test_ray_source_mix,
-               test_ray_sti, test_ray_direct, test_ray_grid):
+               test_ray_sti, test_ray_direct, test_ray_grid, test_ray_conditions):
         fn()
 
     failed = [name for name, ok in _results if not ok]

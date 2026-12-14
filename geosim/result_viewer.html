@@ -681,8 +681,9 @@ async function build(p) {
     raw.forEach(({ c, i, d }) => {
       const color = PALETTE[i % PALETTE.length];
       const y = d.energy.map(v => 10 * Math.log10(Math.max(v / peak, 1e-12)));
-      spec.series.push({ y, color, direct: d.direct_deg, name: comboName(p, c) });
-      spec.legend.push({ color, text: `${comboName(p, c)}　直接音 ${Math.round(d.direct_deg)}°` });
+      spec.series.push({ y, color, direct: d.direct_deg ?? undefined, name: comboName(p, c) });
+      const direct = d.direct_deg == null ? "" : `　直接音 ${Math.round(d.direct_deg)}°`;
+      spec.legend.push({ color, text: comboName(p, c) + direct });
     });
     spec.y = [-30, 0];
   }

@@ -35,6 +35,7 @@ LEVEL_FILE = "まとめ_音圧レベル.csv"
 STI_FILE = "まとめ_STI.csv"
 # 条件（材料条件表）を横に並べた比較表。**条件名を頭に付けない**（条件をまたぐので）
 CONDITION_FILE = "まとめ_条件比較.csv"
+RAY_CONDITION_FILE = "まとめ_条件比較_音線法.csv"
 
 # 音圧レベルのまとめに載せる行（`spl.csv` の項目名）。
 # 自由音場（逆二乗）との比較は**入れない**（2026-08-21 ユーザー判断）
@@ -444,6 +445,112 @@ def _read_summary(project, filename, skip):
         values[key] = np.array([number(c) for c in row[skip:skip + len(frequencies)]])
         extras[key] = row[2].strip() if skip >= 3 and len(row) > 2 else ""
     return frequencies, values, extras
+
+
+def _ray_condition_rows(project):
+    """当該条件の全受音点を揃えてから、虚像法と同じ項目・平均方法で集計する。"""
+    import absorption as ab
+    from sound_level import _band_index, sti_rating
+
+    direct_only = project.direct_only or (project.nref_mode == "manual" and project.nref == 0)
+    files = pj.RESULT_FILES
+    required = [("spl", ("Lp_dB",))]
+    if not direct_only:
+        required = [("rt", ("EDT_s", "T30_s")), ("clarity", ("C50_db", "D50")), *required]
+    folders = receiver_folders(project)
+    if not folders:
+        raise ValueError("比較対象の受音点がありません")
+    bands = None
+    values = {item: [] for _, items in required for item in items}
+    sti_tables = []
+    for rec, folder in folders:
+        for key, items in required:
+            filename = files["ray_method_" + key]
+            if key == "spl":
+                table = _read_sectioned(project, folder, filename)
+                freq, rows = ((table["frequencies"], table["sections"].get("音圧レベル", {}))
+                              if table else (None, {}))
+            else:
+                freq, rows = _read(_find(project, folder, filename))
+            if freq is None or any(item not in rows for item in items):
+                raise ValueError(f"{rec} の {filename} または比較項目がありません")
+            if bands is None:
+                bands = np.asarray(freq)
+            if not np.array_equal(bands, freq) or any(len(rows[item]) != len(bands) for item in items):
+                raise ValueError(f"{rec} の {filename} の周波数帯域または列数が一致しません")
+            for item in items:
+                values[item].append(rows[item])
+        if not ab.is_third_octave(project.band_width):
+            filename = files["ray_method_sti"]
+            sti = _read_sectioned(project, folder, filename)
+            # 音が届く STI 帯域があるときは、その受音点にも STI の結果が要る。
+            columns = _band_index(bands)
+            if sti is None and np.any(np.isfinite(np.asarray(values["Lp_dB"][-1])[columns[columns >= 0]])):
+                raise ValueError(f"{rec} の {filename} がありません")
+            if sti is not None:
+                if "MTI" not in sti["rows"] or not sti["values"].get("STI"):
+                    raise ValueError(f"{rec} の {filename} に STI または MTI がありません")
+                sti_tables.append(sti)
+
+    label = project.condition_label or "（既定）"
+    records = [(label, item, None, _level_average(rows) if item == "Lp_dB" else _available_mean(rows))
+               for item, rows in values.items()]
+    if sti_tables:
+        overall = np.mean([float(table["values"]["STI"]) for table in sti_tables])
+        # STI は 125 Hz から始まる。列番号ではなく周波数で合わせる。
+        mti = [dict(zip(table["frequencies"], table["rows"]["MTI"], strict=True))
+               for table in sti_tables]
+        band_values = _available_mean([[row.get(f, np.nan) for f in bands] for row in mti])
+        records.extend(((label, "STI", f"{overall:.3f}", band_values),
+                        (label, "評価", sti_rating(overall), None)))
+    elif not ab.is_third_octave(project.band_width):
+        print(f"[音線法の条件比較] {project.source_folder or '単一音源'} / {label}: "
+              "音線法の STI が全受音点で出力されていないため、STI 欄を省きます")
+    return bands, records
+
+
+def _available_mean(rows):
+    """欠測を除く算術平均。全点が欠測の帯域は空欄のままにする。"""
+    block = np.asarray(rows, dtype=float)
+    count = np.sum(~np.isnan(block), axis=0)
+    return np.divide(np.nansum(block, axis=0), count,
+                     out=np.full(count.shape, np.nan), where=count != 0)
+
+
+def write_ray_condition_summary(project, conditions, verbose=True):
+    """音線法の条件比較 CSV と Excel を棚ごとに書く。"""
+    from source_mix import tagged
+    from workbook import write_ray_comparison
+
+    room = project.room_label
+    name = f"{room}_{RAY_CONDITION_FILE}" if room else RAY_CONDITION_FILE
+    path = os.path.join(results_root(project), name)
+    records, frequencies = [], None
+    for condition, shelves in conditions:
+        sub = tagged(condition, tag=project.source_tag)
+        try:
+            if project.source_tag not in shelves:
+                raise ValueError("この棚の音線法の結果がありません")
+            bands, rows = _ray_condition_rows(sub)
+            if frequencies is not None and not np.array_equal(frequencies, bands):
+                raise ValueError("他の条件と周波数帯域が一致しません")
+        except (ValueError, OSError, IndexError, csv.Error) as error:
+            print(f"[音線法の条件比較] {project.source_folder or '単一音源'} / "
+                  f"{sub.condition_label or '（既定）'} を飛ばします（{error}）")
+            continue
+        frequencies = bands
+        records.extend(rows)
+    if not records:
+        # 今回そろった結果がないとき、前回の比較を残さない。
+        for old in (path, os.path.splitext(path)[0] + ".xlsx"):
+            if os.path.isfile(old):
+                os.remove(old)
+        return None
+    _write(path, frequencies, records, extra_label="総合", first_label="条件")
+    write_ray_comparison(path)
+    if verbose:
+        print(f"[音線法の条件比較] {len({row[0] for row in records})} 条件: {path}")
+    return path
 
 
 def write_all(project, verbose=True):
