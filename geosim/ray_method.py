@@ -249,6 +249,7 @@ class Source:
         self.placement = placement
         self.emitter = emitter
         self.frequencies = frequencies
+        self.band_width = band_width
         self.atmosphere = atmosphere
         self.air_loss = atmosphere.absorption_coefficient(ab.exact_midband(frequencies))
         self.impedance = atmosphere.density * atmosphere.sound_velocity
@@ -308,13 +309,25 @@ class Source:
 
 
 def calculate(source, receiver, histories, hits, radius, max_time, bin_ms,
-              source_power_db, measures, fit, *, seed=None):
+              source_power_db, measures, fit, *, noise_level_db=None, seed=None):
     """エコーグラム、指標、帯域再構築と合成波形を作る。"""
     if not np.isfinite(bin_ms) or bin_ms <= 0:
         raise ValueError("音線法のエコーグラムの時間刻みは正の値にしてください")
     distance, received, reflections, source_distance = source.received(
         receiver, histories, hits, radius, max_time)
     times = distance / source.atmosphere.sound_velocity
+    spectrum, total, sti = None, None, None
+    if ab.is_third_octave(source.band_width):
+        print("[音線法の STI] 1/3 オクターブでは出しません。STI が要るときは帯域幅を 1/1 にしてください")
+    else:
+        # 直接音を含む到来時刻で集計する。音源合成用には小さな複素和と総和だけを残す。
+        spectrum = np.zeros((len(sl.MODULATION_FREQUENCIES), len(source.frequencies)), complex)
+        for start in range(0, len(times), HIT_CHUNK):
+            block = slice(start, start + HIT_CHUNK)
+            spectrum += sl.modulation_sum(times[block], received[block])
+        total = received.sum(axis=0)
+        sti = sl.sti_from_modulation_sum(spectrum, total, source.frequencies, source.atmosphere,
+                                        source_power_db, noise_level_db)
     pressure_squared = source.impedance * received
     dt = bin_ms / 1000
     bins = max(1, int(np.ceil(max_time / dt)))
@@ -351,6 +364,7 @@ def calculate(source, receiver, histories, hits, radius, max_time, bin_ms,
         wave = impulse.delay_waveform(wave, source.emitter.delay_ms * fs / 1000)
     direct = np.flatnonzero(reflections == 0)
     return {"echo": echo, "counts": counts, "reverberation": rt, "clarity": clarity, "level": level,
+            "sti": sti, "modulation_sum": spectrum, "received_total": total,
             "impulse": (np.arange(len(wave)) / fs, wave), "bin_ms": bin_ms, "fs": fs,
             "ir_method": source.ir_method, "max_time": max_time, "frequencies": source.frequencies,
             "first_arrival": float(times.min()) if len(times) else 0.0,
@@ -370,7 +384,7 @@ def echo_measures(echo, bin_ms, frequencies, measures, fit):
     return rt, clarity
 
 
-RAY_TABLES = (("rt", "残響時間"), ("clarity", "明瞭度"), ("spl", "音圧レベル"),
+RAY_TABLES = (("rt", "残響時間"), ("clarity", "明瞭度"), ("spl", "音圧レベル"), ("sti", "STI"),
               ("echo", "エコーグラム"), ("decay", "減衰曲線"))
 
 
@@ -405,6 +419,9 @@ def write(project, result, frequencies, *, warn_comsol=True):
     rv.write_decay_curve(path("decay"), result["reverberation"])
     rv.write_clarity_measures(path("clarity"), result["clarity"])
     sl.write_levels(path("spl"), result["level"])
+    sti = result["sti"]
+    if sti is not None:
+        sl.write_sti(path("sti"), sti)
     time, wave = result["impulse"]
     if warn_comsol and result["ir_method"] == "comsol":
         print("[音線法] ★可聴化用の波形（ir_音線法）は試作段階です。応答の後半がエコーグラムと合わない"
@@ -413,4 +430,4 @@ def write(project, result, frequencies, *, warn_comsol=True):
     # 浮動小数点 WAV に書き、条件ごとのピーク調整やクリップを避ける。
     wavfile.write(path("wav"), int(result["fs"]), wave.astype(np.float32))
 
-    write_workbook(project, dict(RAY_TABLES))
+    write_workbook(project, [key for key, _ in RAY_TABLES if key != "sti" or sti is not None])

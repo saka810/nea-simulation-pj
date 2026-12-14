@@ -10047,6 +10047,8 @@ def test_shared_ray_method():
         attributes.active["C3"] = 6.25
         attributes.save(path)
         attributes.close()
+        shelves = [sx.tagged(p, tag=tag, receiver_index=index)
+                   for tag in ("src1", "src2", *sx.FOLDERS.values()) for index in (1, 2)]
         for method in ("image", "both", "ray"):
             p.calc_method = method
             log = StringIO()
@@ -10057,14 +10059,21 @@ def test_shared_ray_method():
                              for path in (root / tag).rglob("*.csv")}
                 check("虚像法のみの見方には従来の CSV があり音線法のファイルがない",
                       bool(image_csv) and all("音線法" not in path.name for path in image_csv))
+                image_paths = [Path(shelf.existing_result_path("sti")) for shelf in shelves]
+                image_sti = {path: path.read_bytes() for path in image_paths if path.is_file()}
+                check("虚像法のみで音源別と 3 通りの見方の STI を出す", len(image_sti) == 10)
                 continue
             if method == "both":
                 check("両方の実行でも虚像法の見方の全 CSV がバイト単位で一致",
                       all(path.read_bytes() == data for path, data in image_csv.items()))
+                check("虚像法のみと両方で音源別・合成別の虚像法 STI がバイト単位で一致",
+                      all(path.read_bytes() == data for path, data in image_sti.items()))
             check(f"{method} で 3 通りの音線法の見方を各受音点に出力",
                   all(any((root / tag / f"rec{index}").glob("*音線法_結果.xlsx"))
                       for tag in sx.FOLDERS.values() for index in (1, 2))
                   and set(sx.FOLDERS.values()) <= set(combined["shelves"]))
+            check(f"{method} で音源別と 3 通りの見方の音線法 STI を出す",
+                  all(Path(shelf.existing_result_path("ray_method_sti")).is_file() for shelf in shelves))
             info = saved_info(p)
             check(f"{method} の音線法の合成の音源数・出力件数・秒数を記録",
                   info.get("音線法の合成 音源数") == "2" and
@@ -10423,7 +10432,7 @@ def test_ray_source_mix():
         frequencies = np.array([500, 1000])
         source = SimpleNamespace(
             received=lambda *args: (distance, received, reflections, distance[0]),
-            fs=fs, frequencies=frequencies,
+            fs=fs, frequencies=frequencies, band_width="1/1",
             edges=np.column_stack(ab.band_edges(frequencies, "1/1")),
             atmosphere=air, impedance=air.density * air.sound_velocity,
             emitter=SourceAttributes("src1"), ir_method="envelope")
@@ -10495,7 +10504,7 @@ def test_ray_source_mix():
         with open(avg.result_path("ray_method_book"), "rb") as stream:
             book = load_workbook(stream, read_only=True)
             check("音線法の平均は指標の CSV と数値セルの Excel を出す",
-                  book.sheetnames == ["残響時間", "明瞭度", "音圧レベル"] and
+                  book.sheetnames == ["残響時間", "明瞭度", "音圧レベル", "STI"] and
                   isinstance(book["音圧レベル"]["D2"].value, float))
             book.close()
         check("音線法の平均で音圧レベルをエネルギー平均する",
@@ -10515,6 +10524,125 @@ def test_ray_source_mix():
             check(f"不完全な音線法結果を理由付きで飛ばす（{reason}）",
                   not written and "src2" in log.getvalue() and reason in log.getvalue()
                   and not Path(sup.result_path("ray_method_spl")).exists())
+
+
+def test_ray_sti():
+    print("\n[89] 到来ごとのエネルギーで求める音線法の STI")
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from openpyxl import load_workbook
+    import procedure
+    import project as pj
+    import ray_method as rm
+    import sound_level as sl
+    import source_mix as sx
+    from source_attributes import SourceAttributes
+    from table import read_sectioned_table
+
+    with TemporaryDirectory() as folder:
+        project = pj.Project(folder, calc_method="ray", max_time=2.0)
+        air = sx._atmosphere(project)
+        bands = ab.octave_bands(8)
+        source = SimpleNamespace(
+            fs=44100, frequencies=bands, band_width="1/1",
+            edges=np.column_stack(ab.band_edges(bands, "1/1")),
+            atmosphere=air, impedance=air.density * air.sound_velocity,
+            emitter=SourceAttributes("src1"), ir_method="envelope")
+
+        def calculate(times, energy, *, delay_ms=0, power=None, noise=None, bin_ms=80):
+            distance = np.asarray(times) * air.sound_velocity
+            reflections = np.arange(len(times)) > 0
+            source.received = lambda *args: (distance, energy, reflections, distance[0])
+            source.emitter.delay_ms = delay_ms
+            # STI の入力を検証するため、別系統の可聴化波形だけを省略する。
+            with patch.object(rm, "reconstruct", return_value=np.zeros((len(bands), 88200))):
+                return rm.calculate(source, [1, 0, 0], None, None, .1, project.max_time,
+                                    bin_ms, power, None, "least_squares",
+                                    noise_level_db=noise, seed=(1,))
+
+        direct = calculate([.023], np.ones((1, 8)))
+        check("直接音だけの音線法は全帯域の MTF と騒音なし STI が 1",
+              np.allclose(direct["sti"]["mtf"], 1, rtol=0, atol=1e-15) and
+              direct["sti"]["sti"] == direct["sti"]["sti_female"] == 1)
+        t60 = 1.0
+        times = .013 + np.arange(8000) * .00024
+        energy = np.repeat(np.exp(-13.8 * (times - times[0]) / t60)[:, None], 8, axis=1)
+        decay = calculate(times, energy)
+        theoretical = 1 / np.sqrt(1 + (2 * np.pi * sl.MODULATION_FREQUENCIES * t60 / 13.8) ** 2)
+        check("指数減衰の音線法 MTF は解析解と一致し、80 ms の区間幅に依存しない",
+              np.allclose(decay["sti"]["mtf"], theoretical, atol=7e-6, rtol=0) and
+              np.array_equal(decay["sti"]["mtf"], calculate(times, energy, bin_ms=5)["sti"]["mtf"]))
+
+        doubled, _ = sx.superpose_ray(project, [direct, direct])
+        check("同位置・同出力の 2 音源を重ねても騒音なし STI は単独と一致",
+              np.array_equal(doubled["sti"]["mtf"], direct["sti"]["mtf"]) and
+              doubled["sti"]["sti"] == direct["sti"]["sti"])
+        later = calculate([.061], np.ones((1, 8)), delay_ms=140.5)
+        combined, _ = sx.superpose_ray(project, [direct, later])
+        aligned, _ = sx.superpose_ray(project, [direct, later], aligned=True)
+        check("大きな電気遅延で STI が下がり、時間差なしでは伝搬の差だけを除く",
+              combined["sti"]["sti"] < .95 and aligned["sti"]["sti"] < .95 and
+              np.allclose(combined["sti"]["mtf"], sl.modulation_transfer([.023, .2015], np.ones((2, 8)))[1:]) and
+              np.allclose(aligned["sti"]["mtf"], sl.modulation_transfer([0, .1405], np.ones((2, 8)))[1:]))
+
+        project.source_power_db, project.noise_level_db = 62, 50
+        noisy = calculate([.023], np.ones((1, 8)), power=62, noise=50)
+        distance = [.023 * air.sound_velocity]
+        unit_received = sl.received_energy([.023], np.ones((1, 8)), distance, air, bands)
+        image = sl.speech_transmission_index([.023], 1 / unit_received, distance, air, bands,
+                                             source_power_db=62, noise_level_db=50, verbose=False)
+        louder, _ = sx.superpose_ray(project, [noisy, noisy])
+        check("暗騒音・PWL・マスキングの補正は虚像法と一致し、合成は受音レベルの和を使う",
+              np.allclose(noisy["sti"]["mtf"], image["mtf"], rtol=0, atol=1e-14) and
+              np.allclose(louder["sti"]["levels"] - noisy["sti"]["levels"], 10 * np.log10(2)) and
+              louder["sti"]["sti"] > noisy["sti"]["sti"])
+
+        tags = ["src1", "src2"]
+        for tag, result in zip(tags, [direct, noisy]):
+            source_project = sx.tagged(project, tag=tag, receiver_index=1).ensure_dirs()
+            rm.write(source_project, result, bands)
+        average_project = sx.tagged(project, tag=sx.FOLDERS[sx.MIX_AVERAGE], receiver_index=1).ensure_dirs()
+        sx._write_ray_average(average_project, tags, 1, [direct, noisy])
+        table = read_sectioned_table(average_project.result_path("ray_method_sti"))
+        average = float(table["values"]["STI"])
+        with open(average_project.result_path("ray_method_book"), "rb") as stream:
+            book = load_workbook(stream, read_only=True)
+            check("音線法の STI 平均は算術平均で、帯域横並びの CSV と数値の Excel に出す",
+                  abs(average - np.mean([direct["sti"]["sti"], noisy["sti"]["sti"]])) <= .00025 and
+                  np.array_equal(table["frequencies"], sl.STI_BANDS) and
+                  book["STI"]["C2"].value == average)
+            book.close()
+
+        log = StringIO()
+        with redirect_stdout(log):
+            partial_energy = np.ones((1, 8))
+            partial_energy[0, 7] = 0
+            partial = calculate([.023], partial_energy)["sti"]
+            missing = calculate([.023], np.zeros((1, 8)))["sti"]
+            source.band_width = "1/3"
+            third = calculate([.023], np.ones((1, 8)))["sti"]
+        check("ゼロ帯域は理由付きで除き、全帯域ゼロと 1/3 オクターブは STI を飛ばす",
+              np.isnan(partial["mti"][-1]) and partial["sti"] == 1 and missing is None and third is None and
+              all(reason in log.getvalue() for reason in ("8000 Hz", "有限かつ正の帯域", "1/3 オクターブ")))
+
+        out = Path(folder, "sti.csv")
+        with redirect_stdout(StringIO()):
+            box = procedure.process(
+                [.35, .65, .46], [1.4, 1.8, .5], TEST_DXF, .28, 100, 30_000,
+                absorption_table={str(i): np.full(8, .45) for i in range(1, 4)},
+                reflection_model="random", calc_method="both", max_time=.14,
+                level_method="energy", impulse_filename=str(out.with_name("ir.csv")),
+                sti_filename=str(out))
+        image_sti, ray_sti = box["sti"]["sti"], box["ray_method"]["sti"]["sti"]
+        difference = abs(ray_sti - image_sti)
+        print(f"  箱の STI: 虚像法 {image_sti:.8f}、音線法 {ray_sti:.8f}、差 {difference:.8f}")
+        # 乱入射吸音率 0.45、3 万本、受音半径 0.28 m で実測差は 0.000605。
+        # 球内の到達距離の近似と経路の標本化による方式差を見込み、許容差を 0.002 とする。
+        check("同じ箱の虚像法と音線法で STI が近い", difference < .002)
 
 
 def main():
@@ -10555,7 +10683,8 @@ def main():
                test_material_frequencies, test_seat_distribution, test_octave_nominal_bands,
                test_ray_recording_selection, test_parallel_calculation,
                test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope,
-               test_ray_ir_low_frequency, test_ray_ir_dense_after_direct, test_ray_source_mix):
+               test_ray_ir_low_frequency, test_ray_ir_dense_after_direct, test_ray_source_mix,
+               test_ray_sti):
         fn()
 
     failed = [name for name, ok in _results if not ok]

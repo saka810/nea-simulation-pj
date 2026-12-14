@@ -104,6 +104,7 @@ RESULT_FILES = {
     "ray_method_decay": "decay_音線法.csv",
     "ray_method_clarity": "clarity_音線法.csv",
     "ray_method_spl": "spl_音線法.csv",
+    "ray_method_sti": "sti_音線法.csv",
     "ray_method_book": "音線法_結果.xlsx",
     # 開いた辺（自由端 / T字接合）の一覧。★形だけで決まるので条件にも受音点にも依らない
     "grid_view": "客席音圧分布.json",

@@ -486,12 +486,17 @@ def modulation_transfer(times, energies, modulation_frequencies=None):
         modulation_frequencies = MODULATION_FREQUENCIES
     modulation_frequencies = np.asarray(modulation_frequencies, dtype=float)
 
-    phase = np.exp(-2j * np.pi * modulation_frequencies[:, None] * times[None, :])
-    numerator = np.abs(phase @ energies)                # (nF, nf)
+    numerator = np.abs(modulation_sum(times, energies, modulation_frequencies))
     total = energies.sum(axis=0)                        # (nf,)
     with np.errstate(divide="ignore", invalid="ignore"):
         m = np.where(total > 0.0, numerator / total, np.nan)
     return m.T                                          # (nf, nF)
+
+
+def modulation_sum(times, energies, modulation_frequencies=MODULATION_FREQUENCIES):
+    """受音エネルギーの変調周波数ごとの複素和を返す (nF, nf)。"""
+    phase = np.exp(-2j * np.pi * modulation_frequencies[:, None] * times[None, :])
+    return phase @ energies
 
 
 def _band_index(frequencies):
@@ -539,24 +544,70 @@ def speech_transmission_index(times, energies, distances=None, atmosphere=None,
     received = received_energy(times, energies, distances, atmosphere, frequencies)
     index = _band_index(frequencies)
     available = index >= 0
-    note = ""
-    if not np.all(available):
-        missing = ", ".join(f"{f:.0f} Hz" for f in STI_BANDS[~available])
-        note = (f"{missing} が計算対象のバンドに無いので、その帯域の重みを外して"
-                f"正規化しました（STI は 125 Hz〜8 kHz の 7 帯域が本来の形）")
-        if verbose:
-            print(f"[STI] 注意: {note}")
+    note = _sti_band_note(available)
+    if note and verbose:
+        print(f"[STI] 注意: {note}")
 
     mtf = np.full((len(STI_BANDS), len(MODULATION_FREQUENCIES)), np.nan)
     if np.any(available):
         mtf[available] = modulation_transfer(times, received[:, index[available]])
 
-    # ---- 背景騒音・聴覚マスキング（絶対値が分かるときだけ）----
     levels = None
     if source_power_db is not None and noise_level_db is not None:
         levels = band_levels(times, energies, distances, atmosphere, frequencies,
                              source_power_db=source_power_db,
                              verbose=False)["levels"]
+    return _sti_from_mtf(mtf, index, available, note, levels, noise_level_db,
+                         sex, include_masking, verbose)
+
+
+def _sti_band_note(available):
+    """計算対象に無い帯域と重みの調整を示す。"""
+    if not np.all(available):
+        missing = ", ".join(f"{f:.0f} Hz" for f in STI_BANDS[~available])
+        return (f"{missing} が計算対象のバンドに無いので、その帯域の重みを外して"
+                f"正規化しました（STI は 125 Hz〜8 kHz の 7 帯域が本来の形）")
+    return ""
+
+
+def sti_from_modulation_sum(spectrum, total, frequencies, atmosphere,
+                            source_power_db=None, noise_level_db=None):
+    """音線法の受音エネルギーの複素和と総和から STI を求める。"""
+    index = _band_index(frequencies)
+    present = index >= 0
+    available = present.copy()
+    band_total = total[index[present]]
+    available[present] = np.isfinite(band_total) & (band_total > 0)
+    if not np.any(available):
+        print("[音線法の STI] 125 Hz〜8 kHz に受音エネルギーが有限かつ正の帯域が無いため飛ばします")
+        return None
+    note = _sti_band_note(present)
+    if np.any(present & ~available):
+        invalid = ", ".join(f"{f:.0f} Hz" for f in STI_BANDS[present & ~available])
+        reason = f"{invalid} の受音エネルギーが有限かつ正ではないため、重みを外して正規化しました"
+        note = "。".join(filter(None, (note, reason)))
+    if note:
+        print(f"[音線法の STI] 注意: {note}")
+
+    selected = index[available]
+    mtf = np.full((len(STI_BANDS), len(MODULATION_FREQUENCIES)), np.nan)
+    mtf[available] = (np.abs(spectrum[:, selected]) / total[selected]).T
+    levels = None
+    if source_power_db is not None and noise_level_db is not None:
+        # 総受音エネルギーを 1 到来として、音圧レベルと同じ PWL・基準で換算する。
+        band_db = band_levels([0.0], total, [1.0], atmosphere, frequencies,
+                             source_power_db=source_power_db,
+                             already_received=True, verbose=False)["levels"]
+        levels = np.full(len(STI_BANDS), -np.inf)
+        levels[available] = band_db[selected]
+    return _sti_from_mtf(mtf, np.arange(len(STI_BANDS)), available, note, levels,
+                         noise_level_db, "male", True, False)
+
+
+def _sti_from_mtf(mtf, index, available, note, levels, noise_level_db,
+                  sex, include_masking, verbose):
+    """両方式で背景騒音・マスキングから STI までの換算を共用する。"""
+    if levels is not None:
         mtf = _apply_noise_and_masking(mtf, levels[index], noise_level_db,
                                        index, available, include_masking)
 
@@ -566,10 +617,14 @@ def speech_transmission_index(times, energies, distances=None, atmosphere=None,
                               / (1.0 - np.clip(mtf, 1e-12, 1.0 - 1e-12)))
     snr = np.clip(snr, -15.0, 15.0)
     ti = (snr + 15.0) / 30.0
-    mti = np.nanmean(ti, axis=1)
+    valid = np.any(~np.isnan(ti), axis=1)
+    mti = np.full(len(STI_BANDS), np.nan)
+    effective = mti.copy()
+    mti[valid] = np.nanmean(ti[valid], axis=1)
+    effective[valid] = np.nanmean(snr[valid], axis=1)
 
     result = {"bands": STI_BANDS, "mti": mti, "mtf": mtf,
-              "snr_effective": np.nanmean(snr, axis=1),
+              "snr_effective": effective,
               "modulation_frequencies": MODULATION_FREQUENCIES,
               "weights_note": note, "levels": levels,
               "noise_used": levels is not None}

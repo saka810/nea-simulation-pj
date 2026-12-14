@@ -573,11 +573,57 @@ def superpose_ray(project, results, aligned=False):
         atmosphere=air, frequencies=frequencies, source_power_db=project.source_power_db,
         source_distance=distance, reflection_count=np.repeat([0, 1], direct.shape[0]),
         already_received=True, verbose=False)
+    sti, spectrum, total = None, None, None
+    if first["modulation_sum"] is not None:
+        spectrum = np.zeros_like(first["modulation_sum"])
+        total = np.zeros_like(first["received_total"])
+        for one in results:
+            shift = one["delay_ms"] / 1000
+            if aligned:
+                shift -= one["first_arrival"]
+            # 時刻をずらした到来の複素和に等しい。虚像法と同じく遅延後も全到来を使う。
+            phase = np.exp(-2j * np.pi * sl.MODULATION_FREQUENCIES * shift)
+            spectrum += phase[:, None] * one["modulation_sum"]
+            total += one["received_total"]
+        sti = sl.sti_from_modulation_sum(spectrum, total, frequencies, air,
+                                        project.source_power_db, project.noise_level_db)
     return {**first, "echo": echo, "counts": counts, "reverberation": rt, "clarity": clarity,
+            "sti": sti, "modulation_sum": spectrum, "received_total": total,
             "level": level, "impulse": (np.arange(len(wave)) / fs, wave)}, np.asarray(discarded)
 
 
-def _write_ray_average(sub, tags, index):
+def _average_ray_sti(sub, tags, index):
+    """虚像法と同じ算術平均を取り、評価と帯域の備考も平均表に反映する。"""
+    import sound_level as sl
+
+    tables, notes = [], []
+    for tag in tags:
+        path = tagged(sub, tag=tag, receiver_index=index).existing_result_path("ray_method_sti")
+        if not os.path.isfile(path):
+            print(f"[音線法の合成] rec{index}: {tag} の STI が無いため STI の平均を飛ばします")
+            return None
+        rows = _read_csv(path)
+        notes.extend(f"{tag}: {row[2]}" for row in rows if row[0] == "備考")
+        tables.append([row for row in rows if row[0] != "備考"])
+    layout = lambda rows: (rows[0], [(row[:2], len(row)) for row in rows[1:]])
+    if any(not rows or layout(rows) != layout(tables[0]) for rows in tables):
+        print(f"[音線法の合成] rec{index}: STI 表の帯域または項目が異なるため STI の平均を飛ばします")
+        return None
+    rows = _average_rows(tables)
+    value = float(next(row[2] for row in rows if row[:2] == ["総合", "STI"]))
+    for r, row in enumerate(rows[1:], 1):
+        if row[:2] == ["総合", "評価"]:
+            row[2] = sl.sti_rating(value)
+        # どれかの音源で評価できなかった帯域は、平均表でも空欄にする。
+        for c in range(3, len(row)):
+            if any(not table[r][c] for table in tables):
+                row[c] = ""
+    if notes:
+        rows.append(["備考", "重みの調整", "。".join(notes), *([""] * len(sl.STI_BANDS))])
+    return rows
+
+
+def _write_ray_average(sub, tags, index, results):
     import ray_method as rm
 
     averaged = {}
@@ -594,6 +640,10 @@ def _write_ray_average(sub, tags, index):
         if any(not rows or layout(rows) != layout(tables[0]) for rows in tables):
             raise ValueError(f"音線法の {key} 表の帯域または項目が音源間で一致しません")
         averaged[key] = _average_rows(tables, energy=_energy_columns(result_key, tables[0]))
+    if results[0]["modulation_sum"] is not None:
+        sti = _average_ray_sti(sub, tags, index)
+        if sti is not None:
+            averaged["sti"] = sti
     for key, rows in averaged.items():
         _write_csv(sub.result_path("ray_method_" + key), rows)
     rm.write_workbook(sub, averaged)
@@ -626,7 +676,7 @@ def _write_ray_views(project, tags, modes, source_results, verbose):
             try:
                 sub.ensure_dirs()
                 if mode == MIX_AVERAGE:
-                    _write_ray_average(sub, tags, index)
+                    _write_ray_average(sub, tags, index, results)
                 else:
                     result, discarded = superpose_ray(project, results, aligned=mode == MIX_SUM_ALIGNED)
                     if discarded.any():

@@ -504,14 +504,14 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
             "音線法後段", ray_method.calculate, ray_context["source"], receiver_point,
             reflection_history, hits, sphere_radius, max_time, ray_bin_ms, source_power_db,
             rv.measures_with_any(rt_any_start_db, rt_any_end_db), decay_fit or rv.DEFAULT_DECAY_FIT,
-            seed=ray_ir_seed)
+            noise_level_db=noise_level_db, seed=ray_ir_seed)
 
     if calc_method == "ray":
         timing.pairs += 1
         return {"reflection_model": reflection_model, "model": model, "pulses": None,
                 "impulse": ray_result["impulse"], "reverberation": ray_result["reverberation"],
                 "statistical": statistical_result, "clarity": ray_result["clarity"],
-                "level": ray_result["level"], "sti": None, "ray_method": ray_result,
+                "level": ray_result["level"], "sti": ray_result["sti"], "ray_method": ray_result,
                 "frequencies": frequencies, "atmosphere": atmosphere,
                 "soundsource_point": source_placement.original,
                 "receiver_point": np.asarray(receiver_point, dtype=float)}
