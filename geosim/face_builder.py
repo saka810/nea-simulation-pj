@@ -104,7 +104,10 @@ SAME_POINT = 1.0e-6
 PLANE_LIMIT = rd.COPLANAR_DISTANCE
 # 三角形に割ったあとの面積が外周の面積とどれだけ違ったら「交差している」とみなすか
 AREA_MISMATCH = 0.01
-LABEL_LINES = 9
+LABEL_LINES = 10
+CLIP_STEP = 1.0                 # 手前を隠す位置の刻み [m]
+# 手前を隠すときに一緒に切る「重ねて描くもの」（拾った点・作業面・候補の丸は切らない）
+CLIPPED_OVERLAYS = ("free", "tee", "added", "selection", "normals")
 STATUS_LINES = 4                # 下の一言に確保する行数
 STATUS_WIDTH = 20               # その 1 行に入れる文字数（全角で数えて欄に収まる幅）
 CLICK_SLOP = 4                  # これ以上動いたらドラッグ（回転）とみなす [px]
@@ -601,6 +604,14 @@ class FaceBuilder:
         self._pick_seconds = 0.0
         self._hover_time = 0.0
         self.hover = None               # (点, 吸着の種類)。カーソルの下の候補
+        # 手前を隠す（視線に垂直な切断面。視点を回すと付いてくる）。
+        # ★表示だけでなく、クリックの当たりと吸着の候補からも外す
+        #   （見えない手前の壁や頂点を拾わないように）
+        self.clip_front = False
+        self.clip_offset = 0.0          # 切る位置 [m]（注視点から。＋で奥へ）
+        self.clip_control = None
+        self._clip_plane = None
+        self._model_renderer = None
 
     # ---- 状態の表示 ----------------------------------------------------
 
@@ -638,6 +649,8 @@ class FaceBuilder:
                            if self.snap_to_vertex else "なし"),
                  "作業面: " + ("なし" if self.plane is None
                              else ("あり（下絵から自動）" if self.plane_auto else "あり")),
+                 "手前: " + (f"隠す（切る位置 {self.clip_offset:+.1f} m）"
+                           if self.clip_front else "出す"),
                  f"拾った点 {len(self.picked)} 個"
                  + ("（Enter で張る）" if len(self.picked) >= 3 else "")]
         if self.selection:
@@ -688,6 +701,8 @@ class FaceBuilder:
             return
         self.extra[name] = self.plotter.add_mesh(mesh, pickable=False,
                                                  reset_camera=False, **style)
+        if self.clip_front and name in CLIPPED_OVERLAYS and self._clip_plane is not None:
+            self.extra[name].mapper.AddClippingPlane(self._clip_plane)
 
     def rebuild(self, render=True):
         """面を足し引きしたあとに、全部を描き直す。"""
@@ -853,6 +868,78 @@ class FaceBuilder:
         self._draw_edges_and_picks()
         return True
 
+    # ---- 手前を隠す ----------------------------------------------------
+
+    def cut(self):
+        """いまの切断面 (面の上の点, 奥向きの単位ベクトル)。隠していなければ None。"""
+        renderer = self._model_renderer
+        if not self.clip_front or renderer is None:
+            return None
+        camera = renderer.GetActiveCamera()
+        try:
+            return st.front_cut(camera.GetPosition(), camera.GetFocalPoint(),
+                                self.clip_offset)
+        except ValueError:
+            return None
+
+    def _clip_mappers(self):
+        actors = [entry[key] for entry in self.registry.values()
+                  for key in ("face", "edge") if entry.get(key) is not None]
+        if self.underlay_actor is not None:
+            actors.append(self.underlay_actor)
+        actors += [self.extra[name] for name in CLIPPED_OVERLAYS if name in self.extra]
+        return [actor.mapper for actor in actors]
+
+    def _update_clip(self, *_):
+        """描く直前に、切断面をいまの視点に合わせる。"""
+        cut = self.cut()
+        if cut is None or self._clip_plane is None:
+            return
+        origin, direction = cut
+        self._clip_plane.SetOrigin(*origin)
+        self._clip_plane.SetNormal(*direction)
+
+    def _apply_clip(self):
+        if self._clip_plane is None:
+            from vtkmodules.vtkCommonDataModel import vtkPlane
+            self._clip_plane = vtkPlane()
+        for mapper in self._clip_mappers():
+            mapper.RemoveAllClippingPlanes()
+            if self.clip_front:
+                mapper.AddClippingPlane(self._clip_plane)
+        self._update_clip()
+
+    def toggle_clip(self):
+        self.clip_front = not self.clip_front
+        self._apply_clip()
+        self.hover = None
+        self._say("手前を隠しました（視点を回すと付いてきます。[ ] で切る位置）"
+                  if self.clip_front else "手前を出しました")
+        self._draw_edges_and_picks()
+
+    def set_clip_offset(self, value):
+        self.clip_offset = float(value)
+        self._update_clip()
+        self._draw_edges_and_picks()
+
+    def nudge_clip(self, step):
+        if not self.clip_front:
+            self._say("先に t で手前を隠してください")
+            return
+        limit = 0.5 * self.diagonal
+        value = float(np.clip(self.clip_offset + step, -limit, limit))
+        if self.clip_control is not None:
+            self.clip_control["set"](value)
+        self.set_clip_offset(value)
+
+    def _seen(self, points):
+        """隠した手前にある点を、吸着の候補から外す。"""
+        points = np.asarray(points, dtype=float).reshape(-1, 3)
+        cut = self.cut()
+        if cut is None or not len(points):
+            return points
+        return points[st.behind_cut(points, *cut)]
+
     def _projector(self):
         """いまの視点の「世界 ⇔ 画面」（`snap_tools.Projector`）。画面が無ければ None。"""
         renderer = self._renderer
@@ -900,8 +987,9 @@ class FaceBuilder:
         guides = st.guide_lines(self.picked, self.working_plane(),
                                 edges=self._edges_at_anchors())
         point, kind, _distance = st.resolve(
-            screen, projector, base=base, endpoints=np.concatenate(endpoints),
-            midpoints=np.concatenate(midpoints), guides=guides,
+            screen, projector, base=base,
+            endpoints=self._seen(np.concatenate(endpoints)),
+            midpoints=self._seen(np.concatenate(midpoints)), guides=guides,
             pixels=self.snap_pixels, scale=self.diagonal)
         return point, kind
 
@@ -1327,6 +1415,8 @@ class FaceBuilder:
         self.plotter, panel = vg.make_plotter(self.title, window_size, off_screen,
                                               panel=want_panel, screen="builder")
         self.panel = panel
+        self._model_renderer = self.plotter.renderer
+        self._model_renderer.AddObserver("StartEvent", self._update_clip)
         font = vg.japanese_font()
 
         faces = self.faces
@@ -1413,6 +1503,9 @@ class FaceBuilder:
                             ("d", self.delete_selection),
                             ("i", self.flip_selection), ("u", self.undo),
                             ("n", self.toggle_normals),
+                            ("t", self.toggle_clip),
+                            ("bracketleft", lambda: self.nudge_clip(-CLIP_STEP)),
+                            ("bracketright", lambda: self.nudge_clip(CLIP_STEP)),
                             ("s", self._save_and_close)):
             self.plotter.add_key_event(key, action)
 
@@ -1421,6 +1514,8 @@ class FaceBuilder:
         if not off_screen:
             self._watch_clicks()
 
+        if self.clip_front:             # 開く前から「手前を隠す」にしてあったとき
+            self._apply_clip()
         self._draw_edges_and_picks(render=False)
         if panel is not None:
             panel.enable_value_input()
@@ -1468,6 +1563,13 @@ class FaceBuilder:
                          self.set_underlay_opacity, fmt="%.2f", step=0.05)
             panel.button("下絵を出す・隠す（h）", self.toggle_underlay)
 
+        panel.heading("手前を隠す（断面で見る）")
+        panel.button("手前を隠す・出す（t）", self.toggle_clip, colour="#2f6f9f")
+        half = max(1.0, 0.5 * self.diagonal)
+        self.clip_control = panel.slider(
+            "切る位置 [m]（＋で奥へ）", (-half, half), self.clip_offset,
+            self.set_clip_offset, fmt="%.1f", step=CLIP_STEP)
+
         panel.heading("座標を打って点を足す [m]")
         margin = max(1.0, 0.5 * self.diagonal)
         self.entry_controls = []
@@ -1502,6 +1604,7 @@ class FaceBuilder:
             "a  次にクリックした面を作業面にする",
             "下絵を最初にクリックすると、その面が作業面になる",
             "h  下絵を出す・隠す",
+            "t  手前を隠す・出す    [ / ]  切る位置を手前へ・奥へ",
             "Enter / b  拾った点で面を張る",
             "BackSpace  最後の点を取り消す    Esc  全部やめる",
             "k  吸着（あり ⇔ なし）",

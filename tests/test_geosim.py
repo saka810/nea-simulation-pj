@@ -11266,6 +11266,45 @@ def test_snap_tools():
               and set(again.face_layers) == {"RC"}
               and abs(again.surface_area - 1.0) < 1e-9)
 
+    # ---- 手前を隠す（視線に垂直な切断面。2026-12-15）----
+    origin, direction = st.front_cut([10.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    check("手前を隠す面は注視点を通り、奥を向く",
+          np.allclose(origin, 0.0) and np.allclose(direction, [-1.0, 0.0, 0.0]))
+    origin, direction = st.front_cut([10.0, 0.0, 0.0], [0.0, 0.0, 0.0], offset=2.0)
+    check("切る位置を＋にすると奥へ動く", np.allclose(origin, [-2.0, 0.0, 0.0]))
+    kept = st.behind_cut([[5.0, 0, 0], [-2.0, 3, 1], [-9.0, 0, 0]], origin, direction)
+    check("切断面より手前は外れ、面の上と奥は残る", kept.tolist() == [False, True, True])
+    try:
+        st.front_cut([1.0, 2.0, 3.0], [1.0, 2.0, 3.0])
+        check("カメラと注視点が同じなら理由を告げて止まる", False)
+    except ValueError:
+        check("カメラと注視点が同じなら理由を告げて止まる", True)
+
+    class _Camera:
+        def GetPosition(self):
+            return (10.0, 0.5, 0.5)
+
+        def GetFocalPoint(self):
+            return (0.5, 0.5, 0.5)
+
+    class _Renderer:
+        def GetActiveCamera(self):
+            return _Camera()
+
+    box = fb.FaceSet.from_model(rd.read_model(os.path.join(ROOT, "test.dxf"),
+                                              verbose=False))
+    window = fb.FaceBuilder(box)
+    corners = box.vertices()
+    check("隠していなければ吸着の候補は全部残る",
+          window.cut() is None and len(window._seen(corners)) == len(corners))
+    window._model_renderer = _Renderer()
+    window.clip_front = True
+    seen = window._seen(corners)
+    check("手前を隠すと、手前の頂点は吸着の候補から外れる",
+          0 < len(seen) < len(corners) and (seen[:, 0] <= 0.5 + 1e-9).all())
+    window.clip_offset = -20.0
+    check("切る位置を手前へ引けば全部戻る", len(window._seen(corners)) == len(corners))
+
 
 def main():
     print("geosim 数値検証")

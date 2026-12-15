@@ -316,6 +316,27 @@ def resolve(cursor, projector, base=None, endpoints=(), midpoints=(), guides=(),
     return None, NONE, float("inf")
 
 
+def front_cut(camera_position, focal_point, offset=0.0):
+    """手前を隠す切断面。→ (面の上の点, 奥向きの単位ベクトル)
+
+    視線（カメラ → 注視点）に垂直で、注視点から `offset` [m] だけ奥
+    （負なら手前）を通る面。これより手前（カメラの側）を隠す。
+    """
+    camera_position = np.asarray(camera_position, dtype=float)
+    focal_point = np.asarray(focal_point, dtype=float)
+    direction = _unit(focal_point - camera_position)
+    if not np.isfinite(direction).all() or not np.linalg.norm(direction) > 0.0:
+        raise ValueError("カメラと注視点が同じ位置なので、手前を隠す面を決められません")
+    return focal_point + float(offset) * direction, direction
+
+
+def behind_cut(points, origin, direction, tolerance=1.0e-6):
+    """切断面より奥（＝隠されずに見えている側）にある点か。→ 真偽の配列"""
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    return (points - np.asarray(origin, dtype=float)) @ np.asarray(direction, float) \
+        >= -float(tolerance)
+
+
 def edge_midpoints(segments):
     segments = np.asarray(segments, dtype=float).reshape(-1, 2, 3)
     return segments.mean(axis=1)

@@ -77,7 +77,7 @@
 - `requirements.txt` / `requirements-lock.txt` / `.python-version` … 実行環境の定義（下記）
 - `PROGRAM_STRUCTURE.md` … 各モジュールの役割・Fortran との変数対応・実装状況・既知のバグ一覧。
   **コードに手を入れたらこの文書も合わせて更新する。**
-- `tests\test_geosim.py` … 数値検証（1825 項目）。pytest 不要、素の Python で走る。
+- `tests\test_geosim.py` … 数値検証（1832 項目）。pytest 不要、素の Python で走る。
   **数式に関わるコードを変更したら必ず走らせる**：`.venv\Scripts\python tests\test_geosim.py`
 - `TODO.md` … 作業一覧（A〜G にグルーピング）。着手・完了したらチェックボックスを更新する。
 - `docs\技術説明書.md` … フローと数式の解説（根拠は『建築音響物理学』2.2 節）。
@@ -193,6 +193,7 @@
 - 面の選択・操作の単位は面グループ。`face_editor` は「選ぶ → 適用する」の二段階。
 - 面を張る・消すのは `face_builder`（`face_editor` と別の画面）。★元の DXF・`project.json` は書き換えず、別名の DXF（`_編集_NN`）に保存する。吸着は画面上の距離、色は HTML と同じ決め方（`--layer-colors`）、音源・受音点は既定で描かない（試験 [93]）。
 - `face_builder` の下絵（`--underlay`）は触れない・保存しない。`pickle` は読まず、受領データの取り出しは案件の作業フォルダの道具でやる（本体に `rhino3dm` を入れない）。吸着は端点 → 交点 → 中点 → 直角 → 延長 → 軸の順で、計算は `snap_tools.py`（試験 [94]）。
+- `face_builder` の「手前を隠す」（`t`）は視線に垂直な切断面で、表示・クリックの当たり・吸着の候補から同時に外す（見えない物を拾わせない）。
 - レイヤの一括操作は `LayerControls` に 1 つだけ置く。左パネルはタブで切り替え、入りきらなければページ送り。
 - 数値はスピンボックス（その場で入力・キャレットあり）。★**VTK のテクスチャボタンは使わない**（GPU 上限）。
 - ★`plotter.set_background()` は片方だけなら `all_renderers=False`。書体は `font_file=` で渡す。
