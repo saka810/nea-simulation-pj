@@ -11031,8 +11031,9 @@ def test_face_builder():
           refused([ring[0], ring[1], ring[2], ring[1]], "同じ場所"))
     check("交差した外周は張らない",
           refused([ring[0], ring[2], ring[1], ring[3]], "交差"))
-    check("平面に乗らない 4 点は張らない",
-          refused([ring[0], ring[1], ring[2], ring[3] + [0.0, 0.0, 0.5]], "平面"))
+    check("平面から大きくずれた 4 点は張らない（上限を告げる）",
+          refused([ring[0], ring[1], ring[2], ring[3] + [0.0, 0.0, 2.0]],
+                  "そろえて張れるのは"))
     check("一直線の 3 点は張らない",
           refused([ring[0], (ring[0] + ring[1]) / 2, ring[1]], "一直線"))
     check("断ったあとは何も増えていない", len(faces) == 10 and faces.count_added == 0)
@@ -11073,6 +11074,34 @@ def test_face_builder():
           and abs(faces.area(merged) - 2.0 * lid_area) < 1e-9,
           f"張り替え {len(faces.last_replaced)} 枚 / {faces.area(merged):.3f} m2")
     faces.undo()
+    # ★平面から少しずれた 4 点は、頂点を平面にそろえて 1 枚の平らな面にする（折らない）。
+    #   その頂点を使う隣の面も一緒に動かすので、閉じたまま（2026-12-15）
+    lifted = fb.FaceSet.from_model(model, TEST_DXF)
+    corner, raised = np.array([2.0, 3.0, 1.0]), np.array([2.0, 3.0, 1.06])
+    for triangle in lifted.triangles:
+        triangle[np.all(np.isclose(triangle, corner), axis=1)] = raised
+    original = [triangle.copy() for triangle in lifted.triangles]
+    twisted = [np.array([0.0, 0.0, 1.0]), np.array([2.0, 0.0, 1.0]), raised,
+               np.array([0.0, 3.0, 1.0])]
+    flat = lifted.add_polygon(twisted, layer)
+    check("ずれた 4 点は 1 つの平らな面グループになる（折らない）",
+          len(set(lifted.groups()[flat].tolist())) == 1
+          and np.allclose(lifted.normals()[flat], lifted.normals()[flat][0]))
+    check("動かす量は最小（60 mm のねじれを 4 点で 15 mm ずつ）",
+          abs(lifted.last_bend - 0.015) < 1e-4, f"{lifted.last_bend * 1000:.1f} mm")
+    check("隣の面の頂点も一緒に動き、閉じたまま（自由端なし）",
+          lifted.last_moved == 10 and not lifted.edge_report()["free"]
+          and len(lifted) == 12 and len(lifted.last_replaced) == 2)
+    lifted.undo()
+    check("取り消しは 1 回で、動かした頂点も元の位置に戻る",
+          not lifted.dirty and all(np.array_equal(a, b)
+                                   for a, b in zip(original, lifted.triangles)))
+    try:
+        lifted.add_polygon(twisted[:3] + [twisted[3] + [0.0, 0.0, 2.0]], layer)
+        check("張れなかったときは、動かしかけた頂点を元に戻す", False)
+    except ValueError:
+        check("張れなかったときは、動かしかけた頂点を元に戻す",
+              all(np.array_equal(a, b) for a, b in zip(original, lifted.triangles)))
     # 厚みのない板の表と裏（背中合わせ）は二重ではない。張り替えるのは選んだ側だけ
     front = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
     sheet = fb.FaceSet([front, front[[0, 2, 1]]], ["表", "裏"])

@@ -105,6 +105,11 @@ PLANE_LIMIT = rd.COPLANAR_DISTANCE
 # 三角形に割ったあとの面積が外周の面積とどれだけ違ったら「交差している」とみなすか
 AREA_MISMATCH = 0.01
 LABEL_LINES = 10
+# 平面からずれた外周を「頂点を平面にそろえて 1 枚で張る」のを許す上限。ずれが外周の
+# 差し渡しの BEND_RATIO 倍まで、かつ BEND_LIMIT [m] まで。超えたら張らない（拾い間違いを疑う）
+BEND_RATIO = 0.05
+BEND_LIMIT = 0.5
+BEND_ANGLE_COS = 0.94           # そろえて張るとき、張り替えてよい面の向きのずれ（約 20 度まで）
 WELD_LIMIT = 2.0e-6             # いまある頂点に揃える距離 [m]（丸めの誤差ぶん）
 CLIP_STEP = 1.0                 # 手前を隠す位置の刻み [m]
 # 手前を隠すときに一緒に切る「重ねて描くもの」（拾った点・作業面・候補の丸は切らない）
@@ -166,6 +171,10 @@ class FaceSet:
         self._groups = None
         # 直前の `add_polygon` が張り替えた（＝下にあって消した）面のレイヤ名
         self.last_replaced = []
+        # 直前の `add_polygon` が頂点を平面にそろえたときの、動かした最大の距離 [m]
+        # （平らなら 0）と、一緒に動いたいまの面（三角形）の枚数
+        self.last_bend = 0.0
+        self.last_moved = 0
 
     @classmethod
     def from_model(cls, model, dxf_path=None):
@@ -271,10 +280,13 @@ class FaceSet:
             ok = ok & (normal @ np.asarray(facing, dtype=float) > 0.0)
         return bool(np.any(ok & (distance <= tolerance) & inside))
 
-    def under_polygon(self, ring, tolerance=1.0e-4, faces=None):
+    def under_polygon(self, ring, tolerance=1.0e-4, faces=None, slack=0.0):
         """外周 `ring` と同じ平面にあって重なる、いまの面。→ (中に収まる面, はみ出す面)
 
         `faces` を渡せば、その面だけを調べる（画面では表示中のレイヤの面）。
+        `slack` [m] は平面からのずれの許し（外周そのものが平面からずれているとき、
+        そのずれぶん）。許すときは、**向きがほぼ同じ面だけ**を数える（外周の縁に立つ
+        小さな立ち上がりなどを巻き込まないため）。
 
         「中に収まる面」は 3 頂点とも外周の中（辺の上を含む）にある三角形で、
         新しい面に**張り替えて**よいもの。「はみ出す面」は重心か頂点の一部が中に
@@ -286,7 +298,11 @@ class FaceSet:
         normal = _unit(_polygon_normal(ring))
         origin = ring.mean(axis=0)
         t = np.asarray(self.triangles)
-        flat = np.abs((t - origin) @ normal).max(axis=1) <= PLANE_LIMIT
+        flat = np.abs((t - origin) @ normal).max(axis=1) <= PLANE_LIMIT + float(slack)
+        if slack > 0.0:
+            own = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+            size = np.linalg.norm(own, axis=1)
+            flat &= np.abs(own @ normal) >= BEND_ANGLE_COS * np.where(size > 0, size, np.inf)
         if faces is not None:
             allowed = np.zeros(len(t), dtype=bool)
             allowed[[int(j) for j in faces]] = True
@@ -365,8 +381,30 @@ class FaceSet:
         よい面をそれに限る（画面では表示中のレイヤの面。隠した面は消さない）。
         表と裏の面（背中合わせ）が両方とも中に収まるときは、どちらを張り替えるのか
         決められないので張らない。
+
+        ★点が平面から少しずれているとき（隣の面と頂点を共有するとどうしてもずれる）は、
+        **頂点を平面にそろえて 1 枚の平らな面を張る**（2026-12-15 利用者「折らずに
+        素直にその頂点を使って 1 つの面を作ってほしい」）。そろえる先は点にいちばん
+        近い平面（動く量が最小）。★その頂点を使っている**ほかの面の頂点も一緒に動かす**
+        （動かさないと隙間が空く）。動かした最大の距離は `last_bend`、一緒に動いた
+        面の枚数は `last_moved`。取り消しは 1 回で頂点も戻る。ずれが大きすぎるとき・
+        動かすと隣の面がつぶれる（裏返る）ときは張らない。
         """
+        moves = []
+        try:
+            return self._add_polygon(points, layer, toward, replaceable, moves)
+        except ValueError:
+            for j, k, former in reversed(moves):
+                self.triangles[j][k] = former
+            if moves:
+                self._touch()
+            self.last_bend, self.last_moved = 0.0, 0
+            raise
+
+    def _add_polygon(self, points, layer, toward, replaceable, moves):
         self.last_replaced = []
+        self.last_bend = 0.0
+        self.last_moved = 0
         ring = []
         for point in points:
             point = np.asarray(point, dtype=float)[:3]
@@ -390,11 +428,50 @@ class FaceSet:
                 if np.linalg.norm(ring[a] - ring[b]) <= SAME_POINT:
                     raise ValueError(f"{a + 1} 点目と {b + 1} 点目が同じ場所です。"
                                      "外周を一周する順に 1 回ずつ拾ってください")
-        error = dxf_faces.plane_error([tuple(p) for p in ring])
-        if error > PLANE_LIMIT:
-            raise ValueError(f"点が同じ平面に乗っていません（ずれ {error * 1000:.1f} mm）。"
-                             "3 点ずつに分けて張ってください")
-        normal = _polygon_normal(ring)
+        solid = ring                    # 拾った点そのもの（面の頂点になる）
+        normal = _polygon_normal(solid)
+        height = (np.asarray(solid) - np.mean(solid, axis=0)) @ _unit(normal)
+        error = max(float(np.abs(height).max()) if np.isfinite(height).all() else 0.0,
+                    dxf_faces.plane_error([tuple(p) for p in solid]))
+        bent = error > PLANE_LIMIT
+        if bent:
+            span = max(float(np.linalg.norm(a - b)) for a in solid for b in solid)
+            allowed = min(BEND_LIMIT, BEND_RATIO * span)
+            if error > allowed:
+                raise ValueError(
+                    f"点が同じ平面から大きくずれています（ずれ {error * 1000:.0f} mm。"
+                    f"そろえて張れるのは {allowed * 1000:.0f} mm まで）。"
+                    "点の拾い間違いがないか確かめるか、分けて張ってください")
+            # 点にいちばん近い平面（最小二乗）へ、各点をまっすぐ落とす
+            cloud = np.asarray(solid)
+            middle = cloud.mean(axis=0)
+            fitted = np.linalg.svd(cloud - middle)[2][-1]
+            if float(np.dot(fitted, normal)) < 0.0:
+                fitted = -fitted
+            height = (cloud - middle) @ fitted
+            ring = [p - h * fitted for p, h in zip(solid, height)]
+            error = float(np.abs(height).max())
+            # その頂点を使っているいまの面も一緒に動かす（つながりを保つ）
+            touched = {}
+            for j, triangle in enumerate(self.triangles):
+                for k in range(3):
+                    for old, new in zip(solid, ring):
+                        if np.linalg.norm(triangle[k] - old) <= WELD_LIMIT:
+                            touched.setdefault(j, _triangle_normal(triangle))
+                            moves.append((j, k, triangle[k].copy()))
+                            triangle[k] = new
+                            break
+            for j, before in touched.items():
+                after = _triangle_normal(self.triangles[j])
+                # 3 頂点とも外周の点の面（＝これから張り替える面）は、平らになるだけなので見ない
+                if (float(np.linalg.norm(after)) <= 1.0e-12
+                        or float(np.dot(before, after)) <= 0.0):
+                    raise ValueError(
+                        f"頂点を平面にそろえると（最大 {error * 1000:.0f} mm 動かす）、"
+                        "隣の小さな面がつぶれるか裏返ります。その面を先に消すか、"
+                        "分けて張ってください")
+            self._touch()
+            normal = _polygon_normal(ring)
         outline_area = 0.5 * float(np.linalg.norm(normal))
         if outline_area <= 1.0e-12:
             # 外周の面積が 0 でも、点が広がっていれば「8 の字」に交差している
@@ -417,7 +494,8 @@ class FaceSet:
             raise ValueError("外周が交差しています。"
                              "点を外周を一周する順に拾い直してください")
 
-        replaced, partial = self.under_polygon(ring, faces=replaceable)
+        replaced, partial = self.under_polygon(ring, faces=replaceable,
+                                               slack=error if bent else 0.0)
         if replaced:
             side = np.array([float(np.dot(_triangle_normal(self.triangles[j]), normal))
                              for j in replaced])
@@ -468,6 +546,8 @@ class FaceSet:
             raise ValueError("同じ場所にすでに面があります")
 
         first = len(self.triangles)
+        self.last_bend = error if bent else 0.0
+        self.last_moved = len({j for j, _k, _p in moves})
         self.triangles += oriented
         self.layers += [str(layer)] * len(oriented)
         self.added += [True] * len(oriented)
@@ -478,6 +558,10 @@ class FaceSet:
         else:
             self.history.append(("add", len(oriented)))
         self.count_added += len(oriented)
+        if moves:
+            # 頂点を動かしたことも同じ 1 回の取り消しで戻す。★動かした面の番号は
+            # 張り替えで消す**前**のものなので、戻すのは張り替えを戻した**あと**
+            self.history.append(("moved", (list(moves), self.history.pop())))
         self._touch()
         return list(range(first, first + len(oriented)))
 
@@ -559,6 +643,14 @@ class FaceSet:
         if not self.history:
             return None
         kind, data = self.history.pop()
+        if kind == "moved":
+            moves, inner = data
+            self.history.append(inner)
+            message = self.undo()
+            for j, k, former in reversed(moves):
+                self.triangles[j][k] = former
+            self._touch()
+            return message + f"（平面にそろえた頂点も戻しました）"
         if kind == "add":
             del self.triangles[-data:], self.layers[-data:], self.added[-data:]
             self.count_added -= data
@@ -1279,6 +1371,9 @@ class FaceBuilder:
             note = (f"、下にあった {len(swapped)} 枚を張り替え"
                     + (f"（★別レイヤ {'・'.join(others)} も {layer} に変わりました）"
                        if others else ""))
+        if self.faces.last_bend > 0.0:
+            note += (f"、★頂点を最大 {self.faces.last_bend * 1000:.0f} mm 動かして"
+                     f"平らにそろえました（つながる面 {self.faces.last_moved} 枚も一緒に動きます）")
         self._say(f"面を張りました（レイヤ {layer}、{self.faces.area(created):.2f} m2"
                   f"{note}、自由端は残り {len(report['free'])} 本）")
         return True
