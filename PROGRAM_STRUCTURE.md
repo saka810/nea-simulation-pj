@@ -1628,6 +1628,7 @@ ModelTest では 770.328 m³ で、AutoCAD の `MASSPROP`（770.33 m³）と一�
 **下絵・作業面・吸着**（同日追加）：`--underlay` で元の 3D データ（`.npz`＝配列 `triangles` (N,3,3) m／`.dxf`／`.stl` など。`load_underlay()`）を
 薄く出し、その上に面を描く。クリックは作業面（`snap_tools.Plane`）との交点に落ち、`snap_tools.resolve()` が
 端点 → 交点 → 中点 → 直角 → 延長 → 軸の順に吸着を決める（`FaceBuilder.resolve()` が候補を集める）。
+**張り替え**（2026-12-15）：`FaceSet.add_polygon()` は、外周と同じ平面にあって中に収まるいまの面（`under_polygon()`）を消してから張る（履歴は `replace` の 1 件。消したレイヤ名は `last_replaced`）。向きは下にあった面に合わせる。はみ出す同じ向きの面があれば張らない。背中合わせの面（表と裏）は `covered(facing=)` で二重と見なさず、両方が中に入るときは張らない（`replaceable`＝表示中の面で絞る）。`vertices()` は丸めない座標を返し、張る点は 2 µm 以内のいまの頂点に揃える。
 **手前を隠す**（2026-12-15。`t`、切る位置は `[`・`]` か欄）：視線に垂直で注視点を通る切断面（`snap_tools.front_cut()`）を面・輪郭・下絵・自由端などの mapper に付け、描く直前（レンダラの `StartEvent`）に視点へ合わせる。クリックの当たり（`vtkCellPicker` は mapper の切断面に従う）と吸着の候補（`FaceBuilder._seen()`＝`snap_tools.behind_cut()`）からも外す。
 まだ無い DXF の名前を渡すと、何もない所から描き始める（`--unit` と `--underlay` が要る）。
 

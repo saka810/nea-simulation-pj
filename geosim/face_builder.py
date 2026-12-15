@@ -105,6 +105,7 @@ PLANE_LIMIT = rd.COPLANAR_DISTANCE
 # 三角形に割ったあとの面積が外周の面積とどれだけ違ったら「交差している」とみなすか
 AREA_MISMATCH = 0.01
 LABEL_LINES = 10
+WELD_LIMIT = 2.0e-6             # いまある頂点に揃える距離 [m]（丸めの誤差ぶん）
 CLIP_STEP = 1.0                 # 手前を隠す位置の刻み [m]
 # 手前を隠すときに一緒に切る「重ねて描くもの」（拾った点・作業面・候補の丸は切らない）
 CLIPPED_OVERLAYS = ("free", "tee", "added", "selection", "normals")
@@ -163,6 +164,8 @@ class FaceSet:
         self.count_added = 0
         self.count_removed = 0
         self._groups = None
+        # 直前の `add_polygon` が張り替えた（＝下にあって消した）面のレイヤ名
+        self.last_replaced = []
 
     @classmethod
     def from_model(cls, model, dxf_path=None):
@@ -196,12 +199,19 @@ class FaceSet:
         return np.array([_unit(_triangle_normal(t)) for t in self.triangles])
 
     def vertices(self, faces=None):
-        """頂点の一覧（重複なし）(K,3)。`faces` を渡せばその面のものだけ。"""
+        """頂点の一覧（重複なし）(K,3)。`faces` を渡せばその面のものだけ。
+
+        ★座標は**丸めずに元の値のまま**返す（重複の判定だけ 1 µm に丸める）。
+        丸めた点で面を張ると、隣の面の頂点と 1 µm 未満ずれて、辺の突き合わせの
+        桁の境目で「自由端」になることがある（2026-12-15 r57 の張り替えで発覚）。
+        """
         chosen = (self.triangles if faces is None
                   else [self.triangles[j] for j in faces])
         if not chosen:
             return np.zeros((0, 3))
-        return np.unique(np.round(np.concatenate(chosen), 6), axis=0)
+        points = np.concatenate(chosen)
+        _, first = np.unique(np.round(points, 6), axis=0, return_index=True)
+        return points[first].copy()
 
     def snap(self, point, limit=None, faces=None):
         """`point` にいちばん近い頂点。→ (頂点, 距離)。範囲外・頂点なしは (None, 距離)。"""
@@ -229,8 +239,11 @@ class FaceSet:
         group = self.groups()
         return set(np.nonzero(np.isin(group, group[faces]))[0].tolist())
 
-    def covered(self, point, tolerance=1.0e-4):
+    def covered(self, point, tolerance=1.0e-4, facing=None):
         """`point` がいまある面の上に乗っているか（二重に張るのを止めるため）。
+
+        `facing`（向き）を渡せば、**同じ向きの面だけ**を見る。厚みのない板の表と裏
+        （段床と段床裏など。背中合わせで同じ場所にある）は二重ではないので。
 
         ★「同じ 3 点の三角形があるか」では足りない。四角形は対角線の引き方が
         2 通りあり、同じ場所でも違う三角形になる（重なった面が黙って出来る）。
@@ -254,7 +267,64 @@ class FaceSet:
         s = (wu * vv - wv * uv) / det
         r = (wv * uu - wu * uv) / det
         inside = (s >= -1e-9) & (r >= -1e-9) & (s + r <= 1.0 + 1e-9)
+        if facing is not None:
+            ok = ok & (normal @ np.asarray(facing, dtype=float) > 0.0)
         return bool(np.any(ok & (distance <= tolerance) & inside))
+
+    def under_polygon(self, ring, tolerance=1.0e-4, faces=None):
+        """外周 `ring` と同じ平面にあって重なる、いまの面。→ (中に収まる面, はみ出す面)
+
+        `faces` を渡せば、その面だけを調べる（画面では表示中のレイヤの面）。
+
+        「中に収まる面」は 3 頂点とも外周の中（辺の上を含む）にある三角形で、
+        新しい面に**張り替えて**よいもの。「はみ出す面」は重心か頂点の一部が中に
+        入っているのに収まりきらない三角形（張り替えると穴か二重ができる）。
+        """
+        if not self.triangles:
+            return [], []
+        ring = np.asarray(ring, dtype=float)
+        normal = _unit(_polygon_normal(ring))
+        origin = ring.mean(axis=0)
+        t = np.asarray(self.triangles)
+        flat = np.abs((t - origin) @ normal).max(axis=1) <= PLANE_LIMIT
+        if faces is not None:
+            allowed = np.zeros(len(t), dtype=bool)
+            allowed[[int(j) for j in faces]] = True
+            flat &= allowed
+        if not flat.any():
+            return [], []
+        axis_u = _unit(ring[1] - ring[0])
+        axis_v = np.cross(normal, axis_u)
+        ring2 = np.c_[(ring - origin) @ axis_u, (ring - origin) @ axis_v]
+
+        def within(points, margin):
+            """外周の中か。`margin` > 0 なら辺の上も中、< 0 なら辺から離れた内側だけ。"""
+            points = np.asarray(points, dtype=float).reshape(-1, 2)
+            a, b = ring2, np.roll(ring2, -1, axis=0)
+            inside = np.zeros(len(points), dtype=bool)
+            nearest = np.full(len(points), np.inf)
+            for p, q in zip(a, b):
+                d = q - p
+                crosses = (p[1] > points[:, 1]) != (q[1] > points[:, 1])
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    x = p[0] + (points[:, 1] - p[1]) * d[0] / (q[1] - p[1])
+                inside ^= crosses & (points[:, 0] < x)
+                s = np.clip(((points - p) @ d) / max(float(d @ d), 1e-30), 0.0, 1.0)
+                nearest = np.minimum(nearest, np.linalg.norm(points - (p + s[:, None] * d),
+                                                             axis=1))
+            return (inside | (nearest <= margin)) if margin >= 0 else \
+                (inside & (nearest > -margin))
+
+        contained, partial = [], []
+        for j in np.nonzero(flat)[0]:
+            corners = np.c_[(t[j] - origin) @ axis_u, (t[j] - origin) @ axis_v]
+            probes = np.r_[corners, (corners + np.roll(corners, -1, axis=0)) / 2.0,
+                           corners.mean(axis=0)[None]]
+            if within(probes, tolerance).all():
+                contained.append(int(j))
+            elif within(probes, -tolerance).any():
+                partial.append(int(j))
+        return contained, partial
 
     def area(self, faces=None):
         chosen = range(len(self)) if faces is None else faces
@@ -281,12 +351,22 @@ class FaceSet:
     def _touch(self):
         self._groups = None
 
-    def add_polygon(self, points, layer, toward=None):
+    def add_polygon(self, points, layer, toward=None, replaceable=None):
         """外周の点（一周する順）から面を張る。→ 足した三角形の番号のリスト
 
         張れないときは**理由を付けて `ValueError`**（黙って変な面を作らない）。
         向きは `toward`（無ければ `self.toward`）の側。どちらも無ければ拾った順のまま。
+
+        ★外周の中に収まるいまの面は、**新しい面に張り替える**（消してから張る。
+        取り消しは 1 回で両方戻る。消した面のレイヤ名は `last_replaced`）。
+        細かく割れた面を 1 枚にまとめる・角の欠けを一緒にふさぐための動き
+        （2026-12-15 利用者「もう面があるから選べないよってなると困る」）。
+        外周からはみ出す面と重なるときは張らない。`replaceable` を渡せば、張り替えて
+        よい面をそれに限る（画面では表示中のレイヤの面。隠した面は消さない）。
+        表と裏の面（背中合わせ）が両方とも中に収まるときは、どちらを張り替えるのか
+        決められないので張らない。
         """
+        self.last_replaced = []
         ring = []
         for point in points:
             point = np.asarray(point, dtype=float)[:3]
@@ -297,6 +377,14 @@ class FaceSet:
             ring.pop()
         if len(ring) < 3:
             raise ValueError("点が 3 つ要ります（同じ点は 1 つに数えます）")
+        # いまある頂点とほぼ同じ点（丸めた座標・打ち込んだ座標）は、その頂点そのものに揃える
+        existing = self.vertices()
+        if len(existing):
+            for k, point in enumerate(ring):
+                distance = np.linalg.norm(existing - point, axis=1)
+                nearest = int(np.argmin(distance))
+                if distance[nearest] <= WELD_LIMIT:
+                    ring[k] = existing[nearest].copy()
         for a in range(len(ring)):
             for b in range(a + 1, len(ring)):
                 if np.linalg.norm(ring[a] - ring[b]) <= SAME_POINT:
@@ -329,9 +417,23 @@ class FaceSet:
             raise ValueError("外周が交差しています。"
                              "点を外周を一周する順に拾い直してください")
 
+        replaced, partial = self.under_polygon(ring, faces=replaceable)
+        if replaced:
+            side = np.array([float(np.dot(_triangle_normal(self.triangles[j]), normal))
+                             for j in replaced])
+            if (side > 0.0).any() and (side < 0.0).any():
+                raise ValueError("表向きと裏向きの面（背中合わせ）が両方この中にあります。"
+                                 "張り替えない方のレイヤを非表示にしてから張ってください")
+
         target = self.toward if toward is None else np.asarray(toward, dtype=float)
         direction = _unit(normal)
-        if target is None:
+        if replaced:
+            # 張り替えるときは、下にあった面の向き（面積で重みを付けた法線の和）に合わせる
+            former = np.sum([_triangle_normal(self.triangles[j]) for j in replaced], axis=0)
+            if float(np.dot(direction, former)) < 0.0:
+                direction = -direction
+            target = None
+        elif target is None:
             # 音源の無い図面：まず**隣の面の巻き順**に合わせ、隣が無ければ囲まれ具合で決める
             vote = self._neighbour_vote(ring)
             if vote < 0:
@@ -342,19 +444,39 @@ class FaceSet:
             centre = np.mean(ring, axis=0)
             if float(np.dot(direction, target - centre)) < 0.0:
                 direction = -direction
+        # はみ出す面は、新しい面と**同じ向き**のものだけが困る（背中合わせの裏の面は別物）
+        partial = [j for j in partial
+                   if float(np.dot(_triangle_normal(self.triangles[j]), direction)) > 0.0]
+        if partial:
+            raise ValueError(f"いまある面（{len(partial)} 枚）と一部だけ重なっています。"
+                             "その面の頂点まで含めて囲むか、先にその面を消してください")
         oriented = []
         for piece in pieces:
-            if self.covered(piece.mean(axis=0)):
-                raise ValueError("同じ場所にすでに面があります")
             if float(np.dot(_triangle_normal(piece), direction)) < 0.0:
                 piece = piece[[0, 2, 1]]
             oriented.append(piece)
+
+        kept = [(j, self.triangles[j], self.layers[j], self.added[j]) for j in replaced]
+        for j in reversed(replaced):
+            del self.triangles[j], self.layers[j], self.added[j]
+        if any(self.covered(piece.mean(axis=0), facing=direction) for piece in oriented):
+            # 収まる面を除いても、まだ同じ向きの面に乗っている。元に戻して断る
+            for j, triangle, name, flag in kept:
+                self.triangles.insert(j, triangle)
+                self.layers.insert(j, name)
+                self.added.insert(j, flag)
+            raise ValueError("同じ場所にすでに面があります")
 
         first = len(self.triangles)
         self.triangles += oriented
         self.layers += [str(layer)] * len(oriented)
         self.added += [True] * len(oriented)
-        self.history.append(("add", len(oriented)))
+        if kept:
+            self.history.append(("replace", (kept, len(oriented))))
+            self.count_removed += len(kept)
+            self.last_replaced = [name for _j, _t, name, _f in kept]
+        else:
+            self.history.append(("add", len(oriented)))
         self.count_added += len(oriented)
         self._touch()
         return list(range(first, first + len(oriented)))
@@ -441,6 +563,17 @@ class FaceSet:
             del self.triangles[-data:], self.layers[-data:], self.added[-data:]
             self.count_added -= data
             message = f"張った面（三角形 {data} 枚）を取り消しました"
+        elif kind == "replace":
+            kept, count = data
+            del self.triangles[-count:], self.layers[-count:], self.added[-count:]
+            for j, triangle, layer, added in kept:
+                self.triangles.insert(j, triangle)
+                self.layers.insert(j, layer)
+                self.added.insert(j, added)
+            self.count_added -= count
+            self.count_removed -= len(kept)
+            message = (f"張り替え（張った {count} 枚・消した {len(kept)} 枚）を"
+                       "取り消しました")
         elif kind == "remove":
             for j, triangle, layer, added in data:
                 self.triangles.insert(j, triangle)
@@ -1126,7 +1259,9 @@ class FaceBuilder:
             return False
         layer = self.layer_names[self.build_layer]
         try:
-            created = self.faces.add_polygon(self.picked, layer)
+            # 張り替えてよいのは表示中のレイヤの面だけ（隠した面は消さない）
+            created = self.faces.add_polygon(self.picked, layer,
+                                             replaceable=self._visible_faces())
         except ValueError as error:
             self._say(f"張れません：{error}", kind="error")
             return False
@@ -1137,8 +1272,15 @@ class FaceBuilder:
         self.selection = set()
         self.rebuild(render=False)
         report = self.faces.edge_report()
-        self._say(f"面を張りました（レイヤ {layer}、{self.faces.area(created):.2f} m2、"
-                  f"自由端は残り {len(report['free'])} 本）")
+        swapped = self.faces.last_replaced
+        note = ""
+        if swapped:
+            others = sorted(set(swapped) - {layer})
+            note = (f"、下にあった {len(swapped)} 枚を張り替え"
+                    + (f"（★別レイヤ {'・'.join(others)} も {layer} に変わりました）"
+                       if others else ""))
+        self._say(f"面を張りました（レイヤ {layer}、{self.faces.area(created):.2f} m2"
+                  f"{note}、自由端は残り {len(report['free'])} 本）")
         return True
 
     def delete_selection(self):

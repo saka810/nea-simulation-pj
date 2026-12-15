@@ -11048,7 +11048,52 @@ def test_face_builder():
     check("逆回りに拾っても同じ向きになる",
           undone is not None
           and np.allclose(faces.normals()[created], [0.0, 0.0, -1.0]))
-    check("同じ場所に二重には張らない", refused(ring, "すでに面"))
+    # ★同じ場所に張ったら二重にせず、下の面を**張り替える**（2026-12-15）
+    counts = (faces.count_added, faces.count_removed)
+    again = faces.add_polygon(ring, "別のレイヤ")
+    check("同じ場所に張ると二重にならず、下の面を張り替える",
+          len(faces) == 12 and len(again) == 2 and len(faces.last_replaced) == 2
+          and not faces.edge_report()["free"]
+          and all(faces.layers[j] == "別のレイヤ" for j in again))
+    check("張り替えた面は、下にあった面と同じ向き",
+          np.allclose(faces.normals()[again], [0.0, 0.0, -1.0]))
+    faces.undo()
+    check("張り替えの取り消しは 1 回で元に戻る（面もレイヤも数えも）",
+          len(faces) == 12 and faces.layers[created[0]] == layer
+          and (faces.count_added, faces.count_removed) == counts
+          and "別のレイヤ" not in faces.layers)
+    half = [ring[0], ring[1], (ring[1] + ring[2]) / 2.0, (ring[0] + ring[3]) / 2.0]
+    check("いまある面と一部だけ重なる外周は張らない（穴も二重も作らない）",
+          refused(half, "一部だけ重なって") and len(faces) == 12)
+    wide = [ring[0] + (ring[0] - ring[1]), ring[1], ring[2], ring[3] + (ring[3] - ring[2])]
+    lid_area = faces.area(created)     # 張り替えると番号がずれるので先に測る
+    merged = faces.add_polygon(wide, layer)
+    check("いまの面より広く囲むと、収まる面を呑み込んで 1 枚にまとまる",
+          len(faces.last_replaced) == 2
+          and abs(faces.area(merged) - 2.0 * lid_area) < 1e-9,
+          f"張り替え {len(faces.last_replaced)} 枚 / {faces.area(merged):.3f} m2")
+    faces.undo()
+    # 厚みのない板の表と裏（背中合わせ）は二重ではない。張り替えるのは選んだ側だけ
+    front = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    sheet = fb.FaceSet([front, front[[0, 2, 1]]], ["表", "裏"])
+    try:
+        sheet.add_polygon(front, "表")
+        check("表と裏が両方中にあるときは、どちらか決められないので張らない", False)
+    except ValueError as error:
+        check("表と裏が両方中にあるときは、どちらか決められないので張らない",
+              "背中合わせ" in str(error) and len(sheet) == 2)
+    sheet.add_polygon(front, "新", replaceable=[0])
+    check("張り替えてよい面を限ると、その側だけ張り替わり、裏は残る",
+          sorted(sheet.layers) == ["新", "裏"]
+          and np.allclose(sheet.normals()[sheet.layers.index("新")], [0.0, 0.0, 1.0]))
+    # 頂点は丸めずに返す（丸めた点で張ると、隣と 1 µm 未満ずれて自由端になる）
+    fine = fb.FaceSet([front + 0.1234567891], ["表"])
+    check("頂点の一覧は元の座標のまま（丸めない）",
+          np.abs(fine.vertices() - np.round(fine.vertices(), 6)).max() > 0.0)
+    welded = fine.add_polygon(np.round(front[[1, 0, 2]] + [0.1234567891] * 3
+                                       + [[0, 0, 0], [0, 0, 0], [0, -2.0, 0]], 6), "表")
+    check("丸めた座標で張っても、いまある頂点に揃って自由端の数が合う",
+          any(np.array_equal(p, fine.triangles[0][0]) for p in fine.triangles[welded[0]]))
     faces.flip(created)
     check("反転すると法線が逆を向く",
           np.allclose(faces.normals()[created], [0.0, 0.0, 1.0]))
