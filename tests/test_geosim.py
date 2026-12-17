@@ -11562,6 +11562,44 @@ def test_snap_tools():
     check("切る位置を手前へ引けば全部戻る", len(window._seen(corners)) == len(corners))
 
 
+def test_underlay_filter():
+    print("\n[95] 下絵を室内から見える面だけに絞る")
+    import underlay_filter as uf
+
+    model = rd.read_model(TEST_DXF, verbose=False)      # 2×3×1 m の箱
+    box = np.array([face.vertexes for face in model.mesh], dtype=float)
+    probes = np.array([[1.0, 1.5, 0.5], [2.5, 1.5, 0.5], [1.0, 1.5, 1.5], [0.1, 0.1, 0.1]])
+    check("閉じた面の内側・外側を見分ける",
+          uf.inside_mask(box, probes).tolist() == [True, False, False, True])
+    views = uf.interior_viewpoints(box, spacing=0.25, clearance=0.2)
+    check("視点はモデルの内側で、面から決めた距離より離れている",
+          len(views) > 10 and uf.inside_mask(box, views).all()
+          and views.min(axis=0)[0] >= 0.2 and views.max(axis=0)[0] <= 1.8
+          and views.min(axis=0)[2] >= 0.2 and views.max(axis=0)[2] <= 0.8)
+
+    def panel(x, flip=False):
+        """YZ 面の板（三角形 2 枚）。室内（x が小さい側）を向く壁の仕上げのつもり"""
+        a, b, c, d = ([x, 0.2, 0.1], [x, 2.8, 0.1], [x, 2.8, 0.9], [x, 0.2, 0.9])
+        pair = [[a, b, c], [a, c, d]]
+        return [t[::-1] for t in pair] if flip else pair
+    # 室内側の仕上げ（x=1.9）、そのすぐ裏の下地（x=1.95）、壁の外の面（x=2.3）
+    underlay = np.array(panel(1.9) + panel(1.95, flip=True) + panel(2.3), dtype=float)
+    keep, used = uf.interior_only(underlay, box, spacing=0.25, clearance=0.2)
+    check("室内から見える仕上げの面だけが残り、裏の下地と壁の外の面は消える",
+          keep.tolist() == [True, True, False, False, False, False] and len(used) == len(views))
+    # 大きな面の一部だけ見えているとき（重心は隠れている）も残す
+    big = np.array([[[1.95, -3.0, 0.5], [1.95, 9.0, 0.2], [1.95, 9.0, 0.8]]])
+    cover = np.array(panel(1.9))
+    cover[:, :, 1] = cover[:, :, 1] * 0.5 + 3.0     # 重心（y=5）の前だけを覆う板
+    seen = uf.visible_mask(np.concatenate([big, cover]), views)
+    check("一部だけ見える大きな面は残す（重心が隠れていても）", bool(seen[0]))
+    try:
+        uf.interior_viewpoints(box, spacing=0.25, clearance=5.0)
+        check("視点を置けないときは理由を告げて止まる", False)
+    except ValueError as error:
+        check("視点を置けないときは理由を告げて止まる", "視点を置けません" in str(error))
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -11602,7 +11640,7 @@ def main():
                test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope,
                test_ray_ir_low_frequency, test_ray_ir_dense_after_direct, test_ray_source_mix,
                test_ray_sti, test_ray_direct, test_ray_grid, test_ray_conditions,
-               test_face_builder, test_snap_tools):
+               test_face_builder, test_snap_tools, test_underlay_filter):
         fn()
 
     failed = [name for name, ok in _results if not ok]

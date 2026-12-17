@@ -68,13 +68,13 @@
 - `geosim\` … Python 移植版の本体。流れは `procedure.py`／`run_project.py`、
   DXF は `read_dxffile.py`（ACIS は `dxf_faces.py`）、追跡は `loop_reflectionmesh.py`、
   バックトレースは `loop_noredundancy.py`、合成は `impulse.py`、指標は `reverberation.py`・`sound_level.py`、
-  条件表は `condition_table.py`、画面は `app.py`（設定）・`face_editor.py`（面の確認）・`face_builder.py`（面を張る・消す。吸着は `snap_tools.py`）・
+  条件表は `condition_table.py`、画面は `app.py`（設定）・`face_editor.py`（面の確認）・`face_builder.py`（面を張る・消す。吸着は `snap_tools.py`、下絵を室内側だけに絞るのは `underlay_filter.py`）・
   `view_model_gui.py`／`view_rays.py`／`view_images.py`（PyVista）・`view_model.py`（HTML 書き出し）・`wedge_gui.py`（PySide6 の吸音楔計算・条件比較・帳票。`吸音楔計算.bat`→起動画面を先に出す `wedge_entry.py`。入力の注意と標準値は `wedge_help.py` の 1 か所から画面と `docs/吸音楔計算_取説.md` に出す。EXE は `tools/build_wedge_exe.py --deploy` で OneDrive（E ドライブ）の `00_Python\EXE_計算・選定` へ）、
   吸音楔の逆二乗は `wedge_room.py`（計算）・`wedge_room_draw.py`（室図・グラフ）・`wedge_room_page.py`（画面）・`wedge_room_report.py`（帳票・データ出力）。ブラウザ画面は `auralize.py`（可聴化）・`result_viewer.py`（見比べ）。一覧は `PROGRAM_STRUCTURE.md`
 - `requirements.txt` / `requirements-lock.txt` / `.python-version` … 実行環境の定義（下記）
 - `PROGRAM_STRUCTURE.md` … 各モジュールの役割・Fortran との変数対応・実装状況・既知のバグ一覧。
   **コードに手を入れたらこの文書も合わせて更新する。**
-- `tests\test_geosim.py` … 数値検証（1877 項目）。pytest 不要、素の Python で走る。
+- `tests\test_geosim.py` … 数値検証（1882 項目）。pytest 不要、素の Python で走る。
   **数式に関わるコードを変更したら必ず走らせる**：`.venv\Scripts\python tests\test_geosim.py`
 - `TODO.md` … 作業一覧（A〜G にグルーピング）。着手・完了したらチェックボックスを更新する。
 - `docs\技術説明書.md` … フローと数式の解説（根拠は『建築音響物理学』2.2 節）。
@@ -195,6 +195,7 @@
 - `face_builder` は、拾った点が平面から少しずれていたら頂点を最寄りの平面にそろえて 1 枚で張る（折らない）。同じ頂点を使うほかの面も一緒に動かし、動かした量と枚数を画面に出す。上限超え・隣の面がつぶれるときは張らない。
 - `face_builder` の「手前を隠す」（`t`）は視線に垂直な切断面で、表示・クリックの当たり・吸着の候補から同時に外す（見えない物を拾わせない）。
 - `face_builder` は、拾った点の近く（既定 0.3 m）のいまの頂点をその点へ引き寄せ、新しい面の下にある少しずれた面も頂点を角・辺へ寄せてまとめて張り替える（二重に張らない。範囲 0 で漏れる面があれば張らない）。動かす頂点は拾った時点で緑の線で見せる。
+- 下絵を室内側の面だけにするのは `underlay_filter.py`（解析用モデルの内側に置いた視点から見える三角形だけを残す。隙間の奥は残る側に倒す。試験 [95]）。
 - `face_builder` の「見る方向」（`g`・左のボタン）は東西南北＋上下の 6 方向。その方向の面と下絵だけを出し、四隅は両方に出す。出していない物は当たり・吸着・張り替えからも外す（`--north +X` で方角の呼び名）。
 - レイヤの一括操作は `LayerControls` に 1 つだけ置く。左パネルはタブで切り替え、入りきらなければページ送り。
 - 数値はスピンボックス（その場で入力・キャレットあり）。★**VTK のテクスチャボタンは使わない**（GPU 上限）。

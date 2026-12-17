@@ -1643,6 +1643,11 @@ ModelTest では 770.328 m³ で、AutoCAD の `MASSPROP`（770.33 m³）と一�
 箱はいまの面の範囲。呼び名は `--north +X` で東西南北（`direction_names()`）、開いたときの方向は `--direction 東`。下絵は方向を変えるたびに差し替え、当たり判定の探索の木も付け直す。
 
 起動：`python face_builder.py <DXF またはプロジェクトフォルダ> [--unit mm] [--layer-colors 色.json] [--underlay 下絵] [--north +X] [--direction 東] [--points]`（`geosim/` を cwd に）。
+
+**下絵を室内側だけに絞る**（`underlay_filter.py`。2026-12-17。画面なし）：`python underlay_filter.py 下絵.npz モデル.dxf --unit mm -o 出力.npz`。
+`interior_viewpoints()`＝解析用モデルの内側（`inside_mask()`：真上への線が面を奇数回くぐる）に格子（既定 3 m）で視点を置き、面から 1 m 以内は外す。
+`visible_mask()`＝下絵の三角形ごとに重心と「重心と各頂点の中ほど」の 4 点から、近い順に 12 個の視点へ線を引き、ほかの下絵にさえぎられない線が 1 本でもあれば残す（VTK の `vtkStaticCellLocator`）。
+出力は `face_builder.py --underlay` にそのまま渡せる。すでにあるファイルには書かない。試験 [95]。
 色は確認用の HTML と同じ決め方（`layer_colour_map`）。音源・受音点は `--points` を付けたときだけ描く。
 ★元の DXF・`project.json` は書き換えない。★単位が図面から分からない（`$INSUNITS` なし）ときは
 `--unit` かプロジェクトフォルダの指定が要る（推量の単位を新しい DXF に書かないため）。
