@@ -68,13 +68,13 @@
 - `geosim\` … Python 移植版の本体。流れは `procedure.py`／`run_project.py`、
   DXF は `read_dxffile.py`（ACIS は `dxf_faces.py`）、追跡は `loop_reflectionmesh.py`、
   バックトレースは `loop_noredundancy.py`、合成は `impulse.py`、指標は `reverberation.py`・`sound_level.py`、
-  条件表は `condition_table.py`、画面は `app.py`（設定）・`face_editor.py`（面の確認）・
+  条件表は `condition_table.py`、画面は `app.py`（設定）・`face_editor.py`（面の確認）・`face_builder.py`（面を張る・消す。吸着は `snap_tools.py`）・
   `view_model_gui.py`／`view_rays.py`／`view_images.py`（PyVista）・`view_model.py`（HTML 書き出し）・`wedge_gui.py`（PySide6 の吸音楔計算・条件比較・帳票。`吸音楔計算.bat`→起動画面を先に出す `wedge_entry.py`。入力の注意と標準値は `wedge_help.py` の 1 か所から画面と `docs/吸音楔計算_取説.md` に出す。EXE は `tools/build_wedge_exe.py --deploy` で OneDrive（E ドライブ）の `00_Python\EXE_計算・選定` へ）、
   吸音楔の逆二乗は `wedge_room.py`（計算）・`wedge_room_draw.py`（室図・グラフ）・`wedge_room_page.py`（画面）・`wedge_room_report.py`（帳票・データ出力）。ブラウザ画面は `auralize.py`（可聴化）・`result_viewer.py`（見比べ）。一覧は `PROGRAM_STRUCTURE.md`
 - `requirements.txt` / `requirements-lock.txt` / `.python-version` … 実行環境の定義（下記）
 - `PROGRAM_STRUCTURE.md` … 各モジュールの役割・Fortran との変数対応・実装状況・既知のバグ一覧。
   **コードに手を入れたらこの文書も合わせて更新する。**
-- `tests\test_geosim.py` … 数値検証（1788 項目）。pytest 不要、素の Python で走る。
+- `tests\test_geosim.py` … 数値検証（1864 項目）。pytest 不要、素の Python で走る。
   **数式に関わるコードを変更したら必ず走らせる**：`.venv\Scripts\python tests\test_geosim.py`
 - `TODO.md` … 作業一覧（A〜G にグルーピング）。着手・完了したらチェックボックスを更新する。
 - `docs\技術説明書.md` … フローと数式の解説（根拠は『建築音響物理学』2.2 節）。
@@ -189,6 +189,11 @@
 - ビューアは HTML 版（`view_model.py`）と PyVista 版を**どちらか片方に寄せない**。
 - ★**三角形の辺は描かず、計算で使う同一平面パッチの外周だけ**を描く（法線の矢印もパッチごと）。
 - 面の選択・操作の単位は面グループ。`face_editor` は「選ぶ → 適用する」の二段階。
+- 面を張る・消すのは `face_builder`（`face_editor` と別の画面）。★元の DXF・`project.json` は書き換えず、別名の DXF（`_編集_NN`）に保存する。吸着は画面上の距離、色は HTML と同じ決め方（`--layer-colors`）、音源・受音点は既定で描かない（試験 [93]）。
+- `face_builder` の下絵（`--underlay`）は触れない・保存しない。`pickle` は読まず、受領データの取り出しは案件の作業フォルダの道具でやる（本体に `rhino3dm` を入れない）。吸着は端点 → 交点 → 中点 → 直角 → 延長 → 軸の順で、計算は `snap_tools.py`（試験 [94]）。
+- `face_builder` は、張る外周の中に収まるいまの面を新しい面に張り替える（表示中のレイヤだけ・取り消しは 1 回）。はみ出す面と重なるとき・表裏が両方入るときは理由を告げて張らない。頂点は丸めない。
+- `face_builder` は、拾った点が平面から少しずれていたら頂点を最寄りの平面にそろえて 1 枚で張る（折らない）。同じ頂点を使うほかの面も一緒に動かし、動かした量と枚数を画面に出す。上限超え・隣の面がつぶれるときは張らない。
+- `face_builder` の「手前を隠す」（`t`）は視線に垂直な切断面で、表示・クリックの当たり・吸着の候補から同時に外す（見えない物を拾わせない）。
 - レイヤの一括操作は `LayerControls` に 1 つだけ置く。左パネルはタブで切り替え、入りきらなければページ送り。
 - 数値はスピンボックス（その場で入力・キャレットあり）。★**VTK のテクスチャボタンは使わない**（GPU 上限）。
 - ★`plotter.set_background()` は片方だけなら `all_renderers=False`。書体は `font_file=` で渡す。

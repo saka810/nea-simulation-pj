@@ -11090,6 +11090,392 @@ def test_ray_conditions():
               "src1 / 条件B を飛ばします（rec2 の spl_音線法.csv" in log.getvalue())
 
 
+def test_face_builder():
+    print("\n[93] 面の編集（頂点から面を張る・面を消す）")
+    import tempfile
+    import face_builder as fb
+
+    model = rd.read_model(TEST_DXF, orient_normals="auto", verbose=False)
+    faces = fb.FaceSet.from_model(model, TEST_DXF)
+    check("読み込んだ箱は 12 枚・自由端なし",
+          len(faces) == 12 and not faces.edge_report()["free"])
+
+    top = [j for j in range(len(faces)) if np.allclose(faces.triangles[j][:, 2], 1.0)]
+    corners = np.unique(np.concatenate([faces.triangles[j] for j in top]), axis=0)
+    centre = corners.mean(axis=0)
+    ring = corners[np.argsort(np.arctan2(corners[:, 1] - centre[1],
+                                         corners[:, 0] - centre[0]))]
+    check("面グループで広げると天井の 2 枚になる", faces.expand(top[:1]) == set(top))
+    vertex, distance = faces.snap(ring[0] + [0.01, -0.02, 0.0], limit=0.1)
+    check("近くの頂点に吸い付く", vertex is not None and np.allclose(vertex, ring[0])
+          and abs(distance - np.hypot(0.01, 0.02)) < 1e-9)
+    check("範囲の外では吸い付かない", faces.snap(centre, limit=0.1)[0] is None)
+
+    faces.remove(top)
+    check("天井を消すと 10 枚・自由端 4 本",
+          len(faces) == 10 and len(faces.edge_report()["free"]) == 4)
+
+    def refused(points, word):
+        try:
+            faces.add_polygon(points, "x")
+        except ValueError as error:
+            return word in str(error)
+        return False
+
+    check("2 点では張らない", refused(ring[:2], "3 つ"))
+    check("同じ点を 2 回拾ったら張らない",
+          refused([ring[0], ring[1], ring[2], ring[1]], "同じ場所"))
+    check("交差した外周は張らない",
+          refused([ring[0], ring[2], ring[1], ring[3]], "交差"))
+    check("平面から大きくずれた 4 点は張らない（上限を告げる）",
+          refused([ring[0], ring[1], ring[2], ring[3] + [0.0, 0.0, 2.0]],
+                  "そろえて張れるのは"))
+    check("一直線の 3 点は張らない",
+          refused([ring[0], (ring[0] + ring[1]) / 2, ring[1]], "一直線"))
+    check("断ったあとは何も増えていない", len(faces) == 10 and faces.count_added == 0)
+
+    layer = model.face_layers[0]
+    created = faces.add_polygon(ring, layer)
+    check("4 点で張ると三角形 2 枚が足され、閉じる",
+          len(created) == 2 and len(faces) == 12 and not faces.edge_report()["free"])
+    check("張った面の法線は音源の側（室内）を向く",
+          np.allclose(faces.normals()[created], [0.0, 0.0, -1.0]))
+    undone = faces.undo()
+    created = faces.add_polygon(ring[::-1], layer)
+    check("逆回りに拾っても同じ向きになる",
+          undone is not None
+          and np.allclose(faces.normals()[created], [0.0, 0.0, -1.0]))
+    # ★同じ場所に張ったら二重にせず、下の面を**張り替える**（2026-12-15）
+    counts = (faces.count_added, faces.count_removed)
+    again = faces.add_polygon(ring, "別のレイヤ")
+    check("同じ場所に張ると二重にならず、下の面を張り替える",
+          len(faces) == 12 and len(again) == 2 and len(faces.last_replaced) == 2
+          and not faces.edge_report()["free"]
+          and all(faces.layers[j] == "別のレイヤ" for j in again))
+    check("張り替えた面は、下にあった面と同じ向き",
+          np.allclose(faces.normals()[again], [0.0, 0.0, -1.0]))
+    faces.undo()
+    check("張り替えの取り消しは 1 回で元に戻る（面もレイヤも数えも）",
+          len(faces) == 12 and faces.layers[created[0]] == layer
+          and (faces.count_added, faces.count_removed) == counts
+          and "別のレイヤ" not in faces.layers)
+    half = [ring[0], ring[1], (ring[1] + ring[2]) / 2.0, (ring[0] + ring[3]) / 2.0]
+    check("いまある面と一部だけ重なる外周は張らない（穴も二重も作らない）",
+          refused(half, "一部だけ重なって") and len(faces) == 12)
+    wide = [ring[0] + (ring[0] - ring[1]), ring[1], ring[2], ring[3] + (ring[3] - ring[2])]
+    lid_area = faces.area(created)     # 張り替えると番号がずれるので先に測る
+    merged = faces.add_polygon(wide, layer)
+    check("いまの面より広く囲むと、収まる面を呑み込んで 1 枚にまとまる",
+          len(faces.last_replaced) == 2
+          and abs(faces.area(merged) - 2.0 * lid_area) < 1e-9,
+          f"張り替え {len(faces.last_replaced)} 枚 / {faces.area(merged):.3f} m2")
+    faces.undo()
+    # ★平面から少しずれた 4 点は、頂点を平面にそろえて 1 枚の平らな面にする（折らない）。
+    #   その頂点を使う隣の面も一緒に動かすので、閉じたまま（2026-12-15）
+    lifted = fb.FaceSet.from_model(model, TEST_DXF)
+    corner, raised = np.array([2.0, 3.0, 1.0]), np.array([2.0, 3.0, 1.06])
+    for triangle in lifted.triangles:
+        triangle[np.all(np.isclose(triangle, corner), axis=1)] = raised
+    original = [triangle.copy() for triangle in lifted.triangles]
+    twisted = [np.array([0.0, 0.0, 1.0]), np.array([2.0, 0.0, 1.0]), raised,
+               np.array([0.0, 3.0, 1.0])]
+    flat = lifted.add_polygon(twisted, layer)
+    check("ずれた 4 点は 1 つの平らな面グループになる（折らない）",
+          len(set(lifted.groups()[flat].tolist())) == 1
+          and np.allclose(lifted.normals()[flat], lifted.normals()[flat][0]))
+    check("動かす量は最小（60 mm のねじれを 4 点で 15 mm ずつ）",
+          abs(lifted.last_bend - 0.015) < 1e-4, f"{lifted.last_bend * 1000:.1f} mm")
+    check("隣の面の頂点も一緒に動き、閉じたまま（自由端なし）",
+          lifted.last_moved == 10 and not lifted.edge_report()["free"]
+          and len(lifted) == 12 and len(lifted.last_replaced) == 2)
+    lifted.undo()
+    check("取り消しは 1 回で、動かした頂点も元の位置に戻る",
+          not lifted.dirty and all(np.array_equal(a, b)
+                                   for a, b in zip(original, lifted.triangles)))
+    try:
+        lifted.add_polygon(twisted[:3] + [twisted[3] + [0.0, 0.0, 2.0]], layer)
+        check("張れなかったときは、動かしかけた頂点を元に戻す", False)
+    except ValueError:
+        check("張れなかったときは、動かしかけた頂点を元に戻す",
+              all(np.array_equal(a, b) for a, b in zip(original, lifted.triangles)))
+    # 厚みのない板の表と裏（背中合わせ）は二重ではない。張り替えるのは選んだ側だけ
+    front = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    sheet = fb.FaceSet([front, front[[0, 2, 1]]], ["表", "裏"])
+    try:
+        sheet.add_polygon(front, "表")
+        check("表と裏が両方中にあるときは、どちらか決められないので張らない", False)
+    except ValueError as error:
+        check("表と裏が両方中にあるときは、どちらか決められないので張らない",
+              "背中合わせ" in str(error) and len(sheet) == 2)
+    sheet.add_polygon(front, "新", replaceable=[0])
+    check("張り替えてよい面を限ると、その側だけ張り替わり、裏は残る",
+          sorted(sheet.layers) == ["新", "裏"]
+          and np.allclose(sheet.normals()[sheet.layers.index("新")], [0.0, 0.0, 1.0]))
+    # 頂点は丸めずに返す（丸めた点で張ると、隣と 1 µm 未満ずれて自由端になる）
+    fine = fb.FaceSet([front + 0.1234567891], ["表"])
+    check("頂点の一覧は元の座標のまま（丸めない）",
+          np.abs(fine.vertices() - np.round(fine.vertices(), 6)).max() > 0.0)
+    welded = fine.add_polygon(np.round(front[[1, 0, 2]] + [0.1234567891] * 3
+                                       + [[0, 0, 0], [0, 0, 0], [0, -2.0, 0]], 6), "表")
+    check("丸めた座標で張っても、いまある頂点に揃って自由端の数が合う",
+          any(np.array_equal(p, fine.triangles[0][0]) for p in fine.triangles[welded[0]]))
+    faces.flip(created)
+    check("反転すると法線が逆を向く",
+          np.allclose(faces.normals()[created], [0.0, 0.0, 1.0]))
+    faces.undo()
+    faces.undo()
+    faces.undo()
+    check("元に戻すを繰り返すと最初の 12 枚に戻る",
+          len(faces) == 12 and not faces.dirty and faces.count_added == 0
+          and faces.count_removed == 0
+          and all(np.allclose(a, b) for a, b in
+                  zip(faces.triangles, fb.FaceSet.from_model(model).triangles)))
+
+    faces.remove(top)
+    faces.add_polygon(ring, layer)
+    with tempfile.TemporaryDirectory() as folder:
+        source = os.path.join(folder, "箱.dxf")
+        with open(TEST_DXF, "rb") as src, open(source, "wb") as dst:
+            dst.write(src.read())
+        before = open(source, "rb").read()
+        path = fb.next_save_path(source)
+        check("保存先は元と同じフォルダの別名（_編集_01）",
+              os.path.basename(path) == "箱_編集_01.dxf")
+        faces.save(path)
+        check("元の DXF は書き換えない", open(source, "rb").read() == before)
+        try:
+            faces.save(path)
+            overwrote = True
+        except FileExistsError:
+            overwrote = False
+        check("すでにあるファイルには書かない", not overwrote)
+        check("編集した版をさらに編集しても名前が伸びない",
+              os.path.basename(fb.next_save_path(path)) == "箱_編集_02.dxf")
+        again = rd.read_model(path, orient_normals="cad", verbose=False)
+        check("保存した DXF を読み直すと 12 枚・閉・容積 6 m3",
+              len(again.mesh) == 12 and again.is_closed
+              and abs(again.volume - 6.0) < 1e-9)
+        check("音源・受音点が引き継がれる",
+              np.allclose(again.source_points, model.source_points)
+              and np.allclose(again.receiver_points, model.receiver_points))
+        check("法線は CAD の巻き順のままで内向き（反転 0 枚）",
+              not rd.read_model(path, orient_normals="auto",
+                                verbose=False).flipped_faces)
+        open(os.path.join(folder, "normals.json"), "w").close()
+        check("面番号で持つ指定が同じフォルダにあれば知らせる",
+              fb.stale_face_files(source) == ["normals.json"])
+    # 音源の無い図面（形だけを触るときの材料別の図面）でも、張った面は室内を向く
+    bare = fb.FaceSet.from_model(model)
+    bare.toward = None
+    bare.remove(top)
+    made = bare.add_polygon(ring, layer)
+    forward = bare.normals()[made]
+    bare.undo()
+    made = bare.add_polygon(ring[::-1], layer)
+    check("音源が無くても、張った面の法線は囲まれている側（室内）を向く",
+          np.allclose(forward, [0.0, 0.0, -1.0])
+          and np.allclose(bare.normals()[made], [0.0, 0.0, -1.0]))
+
+    import view_model as vm
+    names = ["RC", "席", "GW32K_t25", "GW32K_t25_AS500_1F_西", "GW32K_t25_2F_東", "その他"]
+    colours = fb.layer_colour_map(names, {"GW32K_t25": "C9B400",
+                                          "GW32K_t25_AS500": "#FFE600", "RC": "#9A9A9A"})
+    check("色の指定があるレイヤはその色（# が無くても受ける）",
+          colours["RC"] == "#9A9A9A" and colours["GW32K_t25"] == "#C9B400")
+    check("階・方位を付けたレイヤは、いちばん長く一致する指定の色になる",
+          colours["GW32K_t25_AS500_1F_西"] == "#FFE600"
+          and colours["GW32K_t25_2F_東"] == "#C9B400")
+    order = sorted(names)
+    check("指定の無いレイヤは HTML と同じく名前順に配る",
+          colours["席"] == vm.LAYER_PALETTE[order.index("席") % len(vm.LAYER_PALETTE)]
+          and colours["その他"] == vm.LAYER_PALETTE[order.index("その他")
+                                                   % len(vm.LAYER_PALETTE)])
+    check("m で書けない単位は m に直して書く（$INSUNITS が引けない）",
+          fb.insunits_for(0.001) == 4 and fb.insunits_for(1.0) == 6
+          and fb.insunits_for(0.123) is None)
+
+
+def test_snap_tools():
+    print("\n[94] 作図の吸着と作業面（直角・延長・交点・下絵）")
+    import tempfile
+    import face_builder as fb
+    import snap_tools as st
+
+    # 真上から見下ろす正射影（1 m = 100 px、原点が画面の (400, 300)）
+    matrix = np.diag([1.0 / 4.0, 1.0 / 3.0, -1.0 / 50.0, 1.0])
+    view = st.Projector(matrix, (0.0, 0.0, 1.0, 1.0), (800, 600))
+    screen, _depth, front = view.to_screen([[0.0, 0.0, 0.0], [1.0, -1.0, 2.0]])
+    check("世界 → 画面（原点が中央、1 m が 100 px）",
+          np.allclose(screen, [[400.0, 300.0], [500.0, 200.0]]) and front.all())
+    start, end = view.ray(500.0, 200.0)
+    check("画面 → 視線（同じ x・y を通る鉛直の線）",
+          np.allclose(start[:2], [1.0, -1.0]) and np.allclose(end[:2], [1.0, -1.0])
+          and abs(start[2] - end[2]) > 1.0)
+
+    floor = st.Plane.horizontal([0.0, 0.0, 1.5])
+    check("水平な作業面と視線の交点", np.allclose(floor.intersect(start, end),
+                                               [1.0, -1.0, 1.5]))
+    check("面に平行な線とは交わらない（None）",
+          floor.intersect([0, 0, 0], [1, 0, 0]) is None)
+    wall = st.Plane.vertical([0.0, 0.0, 0.0], [2.0, 2.0, 5.0])
+    check("2 点を通る鉛直の面（法線は水平、面の中の水平と上向きが取れる）",
+          abs(wall.normal[2]) < 1e-12 and abs(wall.distance([2.0, 2.0, 5.0])) < 1e-12
+          and abs(wall.u[2]) < 1e-12 and abs(abs(wall.v[2]) - 1.0) < 1e-12)
+    slope = st.Plane.from_points([[0, 0, 0], [2, 0, 0], [2, 1, 1], [0, 1, 1]])
+    check("3 点以上を通る面（斜面でも面の中の水平の向きが X）",
+          abs(slope.distance([1.0, 0.5, 0.5])) < 1e-12
+          and np.allclose(np.abs(slope.u), [1.0, 0.0, 0.0]))
+
+    def refused(call):
+        try:
+            call()
+        except ValueError:
+            return True
+        return False
+
+    check("一直線の点・真上に並ぶ 2 点では作業面を作らない（理由つきで断る）",
+          refused(lambda: st.Plane.from_points([[0, 0, 0], [1, 0, 0], [2, 0, 0]]))
+          and refused(lambda: st.Plane.vertical([0, 0, 0], [0, 0, 3])))
+
+    check("2 直線の交点", np.allclose(
+        st.line_intersection([0, 0, 0], [1, 0, 0], [2, -1, 0], [0, 1, 0]), [2, 0, 0]))
+    check("平行・ねじれの位置の直線は交点なし",
+          st.line_intersection([0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 0, 0]) is None
+          and st.line_intersection([0, 0, 0], [1, 0, 0], [0, 1, 1], [0, 1, 0]) is None)
+
+    plane = st.Plane.horizontal([0.0, 0.0, 0.0])
+    first, second = np.array([0.0, 0.0, 0.0]), np.array([2.0, 1.0, 0.0])   # 斜めの辺
+    guides = st.guide_lines([first, second], plane)
+    kinds = [kind for kind, _point, _direction in guides]
+    check("ガイドは最後の点と最初の点の両方から出る（直角・延長・軸）",
+          kinds.count(st.PERPENDICULAR) == 2 and kinds.count(st.EXTENSION) == 2
+          and kinds.count(st.AXIS) == 4)
+    along = (second - first) / np.linalg.norm(second - first)
+    across = np.array([-along[1], along[0], 0.0])
+
+    def snap(point, offset=(0.0, 0.0), **options):
+        """`point` の少しずれた所にカーソルを置いて吸着させる。"""
+        cursor = view.to_screen([point])[0][0] + offset
+        base = plane.intersect(*view.ray(*cursor))
+        return st.resolve(cursor, view, base=base, guides=guides, scale=10.0, **options)
+
+    point, kind, _distance = snap(second + 1.5 * across, offset=(5.0, 3.0))
+    check("直前の辺に直角の線に吸い付く",
+          kind == st.PERPENDICULAR and abs(np.dot(point - second, along)) < 1e-9
+          and abs(point[2]) < 1e-9)
+    point, kind, _distance = snap(second + 1.2 * along, offset=(-4.0, 4.0))
+    check("直前の辺の延長に吸い付く",
+          kind == st.EXTENSION and abs(np.dot(point - second, across)) < 1e-9)
+    corner = second + 1.5 * across
+    third_guides = st.guide_lines([first, second, corner], plane)
+    cursor = view.to_screen([first + 1.5 * across])[0][0] + (6.0, -5.0)
+    point, kind, _distance = st.resolve(cursor, view, guides=third_guides, scale=10.0,
+                                        base=plane.intersect(*view.ray(*cursor)))
+    check("長方形の 4 つ目の角（最後の点と最初の点からの直角の交点）",
+          kind == st.CROSS and np.allclose(point, first + 1.5 * across))
+    point, kind, _distance = snap([3.0, -2.0, 0.0], endpoints=[[3.05, -2.05, 0.0]],
+                                  midpoints=[[3.0, -2.0, 0.0]])
+    check("端点は中点より優先", kind == st.END and np.allclose(point, [3.05, -2.05, 0.0]))
+    point, kind, _distance = snap([3.0, -2.0, 0.0], midpoints=[[3.02, -2.0, 0.0]])
+    check("中点に吸い付く", kind == st.MID and np.allclose(point, [3.02, -2.0, 0.0]))
+    point, kind, _distance = snap([3.3, -2.6, 0.0])
+    check("近くに候補が無ければ作業面の上の点そのまま",
+          kind == st.FREE and np.allclose(point, [3.3, -2.6, 0.0]))
+    point, kind, _distance = st.resolve([10.0, 10.0], view)
+    check("面も作業面も無い所は拾わない", point is None and kind == st.NONE)
+    upright = st.guide_lines([[1.0, 1.0, 0.0]], None)
+    check("作業面が無ければ X・Y・Z の軸のガイド",
+          [k for k, _p, _d in upright] == [st.AXIS] * 3)
+    edges = [([2.0, 1.0, 0.0], [2.0, 4.0, 0.0])]
+    kinds = [(kind, tuple(np.round(np.abs(direction), 6)))
+             for kind, _point, direction in st.guide_lines([second], plane, edges=edges)]
+    check("拾った点に付いている既存の辺は、延長と直角のガイドになる",
+          (st.EXTENSION, (0.0, 1.0, 0.0)) in kinds
+          and (st.PERPENDICULAR, (1.0, 0.0, 0.0)) in kinds)
+
+    # 下絵の読み込みと、何もない所から描く入れ物
+    with tempfile.TemporaryDirectory() as folder:
+        triangles = np.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]], dtype=float)
+        good = os.path.join(folder, "下絵.npz")
+        np.savez(good, triangles=triangles)
+        loaded = fb.load_underlay(good)
+        check("下絵（.npz）を float32 の (N,3,3) で読む",
+              loaded.shape == (1, 3, 3) and loaded.dtype == np.float32)
+        bad = os.path.join(folder, "bad.npz")
+        np.savez(bad, other=triangles)
+        nan = os.path.join(folder, "nan.npz")
+        np.savez(nan, triangles=triangles * np.nan)
+        check("配列の無い下絵・数でない値の下絵・無いファイルは理由つきで断る",
+              refused(lambda: fb.load_underlay(bad))
+              and refused(lambda: fb.load_underlay(nan))
+              and refused(lambda: fb.load_underlay(os.path.join(folder, "無い.npz"))))
+        box = fb.load_underlay(TEST_DXF)
+        check("下絵に DXF も使える（m に直して読む）",
+              box.shape == (12, 3, 3) and np.allclose(box.reshape(-1, 3).max(axis=0),
+                                                      [2.0, 3.0, 1.0]))
+        check("新しく描き始めるときは単位と下絵が要る（無ければ断る）",
+              refused(lambda: fb.build(os.path.join(folder, "新規.dxf"), underlay=loaded))
+              and refused(lambda: fb.build(os.path.join(folder, "新規.dxf"), unit="mm")))
+        empty = fb.FaceSet([], [], unit_scale=0.001)
+        window = fb.FaceBuilder(empty, dxf_path=os.path.join(folder, "新規.dxf"),
+                                layer_colors={"RC": "#9A9A9A", "席": "#FF33B4"},
+                                underlay=loaded)
+        check("面が無くても、色の指定のレイヤ名と下絵があれば開ける",
+              window.layer_names == ["RC", "席"] and window.diagonal > 1.0)
+        check("面もレイヤ名も無ければ開かない",
+              refused(lambda: fb.FaceBuilder(fb.FaceSet([], []), underlay=loaded)))
+        window.picked = [np.array(p, dtype=float) for p in
+                         ([0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0])]
+        window.plotter = None
+        created = empty.add_polygon(window.picked, "RC")
+        path = empty.save(fb.next_save_path(window.dxf_path))
+        again = rd.read_model(path, verbose=False)
+        check("何もない所から張った面を保存して読み直せる（mm・レイヤ RC・1 m2）",
+              len(created) == 2 and os.path.basename(path) == "新規_編集_01.dxf"
+              and abs(again.unit_scale - 0.001) < 1e-12
+              and set(again.face_layers) == {"RC"}
+              and abs(again.surface_area - 1.0) < 1e-9)
+
+    # ---- 手前を隠す（視線に垂直な切断面。2026-12-15）----
+    origin, direction = st.front_cut([10.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    check("手前を隠す面は注視点を通り、奥を向く",
+          np.allclose(origin, 0.0) and np.allclose(direction, [-1.0, 0.0, 0.0]))
+    origin, direction = st.front_cut([10.0, 0.0, 0.0], [0.0, 0.0, 0.0], offset=2.0)
+    check("切る位置を＋にすると奥へ動く", np.allclose(origin, [-2.0, 0.0, 0.0]))
+    kept = st.behind_cut([[5.0, 0, 0], [-2.0, 3, 1], [-9.0, 0, 0]], origin, direction)
+    check("切断面より手前は外れ、面の上と奥は残る", kept.tolist() == [False, True, True])
+    try:
+        st.front_cut([1.0, 2.0, 3.0], [1.0, 2.0, 3.0])
+        check("カメラと注視点が同じなら理由を告げて止まる", False)
+    except ValueError:
+        check("カメラと注視点が同じなら理由を告げて止まる", True)
+
+    class _Camera:
+        def GetPosition(self):
+            return (10.0, 0.5, 0.5)
+
+        def GetFocalPoint(self):
+            return (0.5, 0.5, 0.5)
+
+    class _Renderer:
+        def GetActiveCamera(self):
+            return _Camera()
+
+    box = fb.FaceSet.from_model(rd.read_model(os.path.join(ROOT, "test.dxf"),
+                                              verbose=False))
+    window = fb.FaceBuilder(box)
+    corners = box.vertices()
+    check("隠していなければ吸着の候補は全部残る",
+          window.cut() is None and len(window._seen(corners)) == len(corners))
+    window._model_renderer = _Renderer()
+    window.clip_front = True
+    seen = window._seen(corners)
+    check("手前を隠すと、手前の頂点は吸着の候補から外れる",
+          0 < len(seen) < len(corners) and (seen[:, 0] <= 0.5 + 1e-9).all())
+    window.clip_offset = -20.0
+    check("切る位置を手前へ引けば全部戻る", len(window._seen(corners)) == len(corners))
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -11129,7 +11515,8 @@ def main():
                test_ray_recording_selection, test_parallel_calculation,
                test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope,
                test_ray_ir_low_frequency, test_ray_ir_dense_after_direct, test_ray_source_mix,
-               test_ray_sti, test_ray_direct, test_ray_grid, test_ray_conditions):
+               test_ray_sti, test_ray_direct, test_ray_grid, test_ray_conditions,
+               test_face_builder, test_snap_tools):
         fn()
 
     failed = [name for name, ok in _results if not ok]
