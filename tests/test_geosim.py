@@ -11198,6 +11198,92 @@ def test_face_builder():
     except ValueError:
         check("張れなかったときは、動かしかけた頂点を元に戻す",
               all(np.array_equal(a, b) for a, b in zip(original, lifted.triangles)))
+    # ★拾った点がいまの頂点と少し違う場所のとき、近くの頂点をその点へ引き寄せてから張る
+    #   （2026-12-17。引き寄せないと、隣の面が付いてこずに自由端になる）
+    pulled = fb.FaceSet.from_model(model, TEST_DXF)
+    original = [triangle.copy() for triangle in pulled.triangles]
+    higher = np.array([2.0, 3.0, 1.2])
+    lid = [np.array([0.0, 0.0, 1.0]), np.array([2.0, 0.0, 1.0]), higher,
+           np.array([0.0, 3.0, 1.0])]
+    loose = fb.FaceSet.from_model(model, TEST_DXF)
+    try:
+        loose.add_polygon(lid, layer)
+        open_edges = len(loose.edge_report()["free"])
+    except ValueError:
+        open_edges = -1                 # 引き寄せなしでは張れない（それでもよい）
+    targets = pulled.pull_targets(lid, 0.5)
+    check("引き寄せる頂点は、いまの頂点でない点にだけ・範囲の中でいちばん近いもの",
+          [t is None for t in targets] == [True, True, False, True]
+          and np.allclose(targets[2], [2.0, 3.0, 1.0])
+          and pulled.pull_targets(lid, 0.1)[2] is None)
+    made = pulled.add_polygon(lid, layer, pull=0.5)
+    check("引き寄せて張ると、隣の面も付いてきて閉じたまま（自由端なし）",
+          open_edges != 0 and not pulled.edge_report()["free"]
+          and not pulled.edge_report()["tee"] and len(pulled) == 12,
+          f"引き寄せなしの自由端 {open_edges} 本")
+    check("張った面は 1 つの平らな面グループ（三角に分かれない）",
+          len(set(pulled.groups()[made].tolist())) == 1
+          and len(pulled.last_pulled) == 1 and pulled.last_moved > 0)
+    # 角を 200 mm 上げたあと 4 点を平面にそろえるので、4 つの角が斜めに動き、壁 4 面とも折れる
+    check("頂点が動いて折れ目が入ったほかの面の数を数える（箱の壁 4 面。床は数えない）",
+          pulled.last_creased == 4, f"{pulled.last_creased} か所")
+    pulled.undo()
+    check("引き寄せの取り消しは 1 回で、頂点も元の位置に戻る",
+          not pulled.dirty and all(np.array_equal(a, b)
+                                   for a, b in zip(original, pulled.triangles)))
+    # ★新しい面の下に「少しずれた面」があるとき（r57 の実例：4 つの頂点で張ったら、下の面が
+    #   50 mm ずれていて張り替えから漏れ、二重になって対角線が自由端になった）。
+    #   範囲 0 なら理由を告げて張らない。範囲があれば、下の面の頂点を角・辺へ寄せて張り替える
+    def tent():
+        """2×2 の屋根。天井は 4 枚の三角形で、まん中の頂点だけ 40 mm 高い。隅に細い面"""
+        a, b, c, d = (np.array(p, dtype=float) for p in
+                      ([0, 0, 1], [2, 0, 1.06], [2, 2, 1], [0, 2, 1]))
+        mid, near = np.array([1.0, 1.0, 1.055]), np.array([1.9, 0.0, 1.057])
+        roof = [[a, near, mid], [near, b, mid], [b, c, mid], [c, d, mid], [d, a, mid]]
+        wall = [[a, np.array([0.0, 0.0, 0.0]), near], [near, np.array([2.0, 0.0, 0.0]), b]]
+        return fb.FaceSet([np.array(t) for t in roof + wall], ["屋根"] * 5 + ["壁"] * 2), \
+            [a, b, c, d]
+    roofed, corners = tent()
+    try:
+        roofed.add_polygon(corners, "屋根")
+        check("下に少しずれた面が残るなら、範囲 0 では張らない（黙って二重にしない）", False)
+    except ValueError as error:
+        check("下に少しずれた面が残るなら、範囲 0 では張らない（黙って二重にしない）",
+              "少しずれた面" in str(error) and len(roofed) == 7 and not roofed.dirty)
+    made = roofed.add_polygon(corners, "屋根", pull=0.2)
+    check("範囲があれば、下の面を全部張り替えて 1 つの平らな面になる（二重にならない）",
+          len(set(roofed.groups()[made].tolist())) == 1 and len(made) == 2
+          and roofed.layers.count("屋根") == 2
+          # 開いた模型なので縁は自由端（屋根の 3 辺＋壁の 2 辺）。屋根の中には 1 本も無い
+          and len(roofed.edge_report()["free"]) == 5 and not roofed.edge_report()["tee"],
+          f"自由端 {len(roofed.edge_report()['free'])} 本 / 残り {len(roofed)} 枚")
+    check("角の近くの頂点は角へ寄せ、つぶれた細い面は消える（壁は 1 枚残って付いてくる）",
+          roofed.last_absorbed[0] == 1 and roofed.layers.count("壁") == 1
+          and len(roofed) == 3, f"寄せた数 {roofed.last_absorbed}")
+    roofed.undo()
+    fresh = tent()[0]
+    check("寄せて張り替えた取り消しは 1 回で、消えた面も頂点も元に戻る",
+          not roofed.dirty and len(roofed) == 7
+          and all(np.array_equal(a, b) for a, b in zip(fresh.triangles, roofed.triangles)))
+    both = [lid[0], lid[1], np.array([2.0, 3.0, 1.0]), np.array([1.9, 3.0, 1.0])]
+    check("拾った点そのものが頂点のとき、その頂点をほかの点へは引き寄せない",
+          all(t is None or not np.allclose(t, [2.0, 3.0, 1.0])
+              for t in pulled.pull_targets(both, 0.5)))
+    # 見る方向：箱の中心から見て、その方向にいちばん寄っている面だけ。隅は両方に出す
+    box_lo, box_hi = np.zeros(3), np.array([2.0, 3.0, 1.0])
+    probes = np.array([[[2.0, 1.4, 0.4], [2.0, 1.6, 0.4], [2.0, 1.5, 0.6]],     # +X の壁の中ほど
+                       [[1.0, 1.4, 1.0], [1.1, 1.6, 1.0], [0.9, 1.5, 1.0]],     # 天井の中ほど
+                       [[1.9, 2.9, 0.5], [2.0, 2.8, 0.5], [1.95, 2.95, 0.6]]])  # +X と +Y の隅
+    scores = fb.direction_scores(probes, box_lo, box_hi)
+    shown = [fb.direction_mask(scores, k).tolist() for k in range(6)]
+    check("壁の中ほどの面はその方向だけ、天井は「上」だけに出る",
+          [row[0] for row in shown] == [True, False, False, False, False, False]
+          and [row[1] for row in shown] == [False, False, False, False, True, False])
+    check("隅の面は、取り合う両方の方向に出る",
+          [row[2] for row in shown] == [True, False, True, False, False, False])
+    check("北の向きを渡すと東西南北で呼ぶ（北 = +X なら 東 = -Y）",
+          [name[0] for name in fb.direction_names("+X")] == ["北", "南", "西", "東", "上", "下"]
+          and fb.direction_names() == ["+X", "-X", "+Y", "-Y", "上", "下"])
     # 厚みのない板の表と裏（背中合わせ）は二重ではない。張り替えるのは選んだ側だけ
     front = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
     sheet = fb.FaceSet([front, front[[0, 2, 1]]], ["表", "裏"])

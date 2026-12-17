@@ -51,6 +51,24 @@
 - **何もない所から描く**：まだ無い DXF の名前を渡す（`--unit` と `--underlay` が要る）。
   レイヤ名は `--layer-colors` の名前から取る。
 
+## 頂点の引き寄せ・見る方向（2026-12-17 追加）
+
+- **頂点の引き寄せ**：拾った点がいまの頂点でないとき（下絵＝元の形に合わせて拾うと
+  そうなる）、張るときに**近くのいまの頂点をその点へ動かす**。その頂点を使っている
+  ほかの面も一緒に動くので、自由端にならない。動かす頂点は拾った時点で緑の線で見せる。
+  範囲は左の欄（既定 0.3 m。0 で引き寄せない）。そのあと平面からずれていれば、
+  従来どおり平面にそろえて 1 枚で張る。
+- **下の面を寄せて張り替える**（同じ範囲）：新しい面の平面からその範囲にあって向きが
+  ほぼ同じ面は「同じ面」とみなし、その頂点を新しい面の**角へ**（遠ければ**辺の上へ**）
+  寄せてから、まとめて張り替える。角へ寄せてつぶれた細い面は消える。
+  きっかけ：r57 で 4 つの頂点を拾って張ったら、下の面が 47〜55 mm ずれていて張り替えから
+  漏れ、新しい面と二重になって対角線まで赤（自由端）になった。範囲が 0 のときは、
+  漏れる面があれば張らずに知らせる。
+- **見る方向**：東西南北と上下の 6 方向（`--north +X` で東西南北の呼び名。無ければ軸の名）。
+  室の箱の中心から見て、その方向にいちばん寄っている面と下絵だけを出す。四隅など
+  どちらとも言える面は両方に出す（`DIRECTION_MARGIN`）。★出していない面は、クリックの
+  当たり・吸着の候補・張り替え・引き寄せからも外す（見えない物を触らせない）。
+
 ## 操作
 
     クリック      点を拾う（外周を一周する順に 3 点以上）
@@ -59,6 +77,7 @@
     Enter / b     拾った点で面を張る
     BackSpace     最後の点を取り消す      Esc  拾った点を全部やめる
     k             吸着の切り替え（あり ⇔ なし）
+    g             見る方向を順に切り替える（全体 → 6 方向。左の欄のボタンでも）
     l             張る面のレイヤを、最後にクリックした面のレイヤにする
     r             枠で面を選ぶ（もう一度押すと解除）    0  選択を解除
     y             選ぶ単位（面グループ ⇔ 三角形）
@@ -114,7 +133,16 @@ WELD_LIMIT = 2.0e-6             # いまある頂点に揃える距離 [m]（丸
 CLIP_STEP = 1.0                 # 手前を隠す位置の刻み [m]
 # 手前を隠すときに一緒に切る「重ねて描くもの」（拾った点・作業面・候補の丸は切らない）
 CLIPPED_OVERLAYS = ("free", "tee", "added", "selection", "normals")
-STATUS_LINES = 4                # 下の一言に確保する行数
+STATUS_LINES = 8                # 下の一言に確保する行数（4 行では「頂点を動かした」が切れた）
+# 張るとき、拾った点へ引き寄せる（動かす）いまの頂点を探す範囲の既定 [m]。0 なら引き寄せない
+PULL_LIMIT = 0.3
+PULL_COLOR = "#7CFC9A"          # 引き寄せる頂点から拾った点への線
+# 見る方向（6 方向）。室の箱の中心から見て、その方向にいちばん寄っている面だけを出す。
+# 隣の方向との境（四隅・壁と天井の取り合い）は、この幅ぶん両方に出す
+#（箱の中心 0 〜 壁 1 に直した座標での幅）
+DIRECTION_MARGIN = 0.3
+DIRECTIONS = ((0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0))
+AXIS_NAMES = ("+X", "-X", "+Y", "-Y", "上", "下")
 STATUS_WIDTH = 20               # その 1 行に入れる文字数（全角で数えて欄に収まる幅）
 CLICK_SLOP = 4                  # これ以上動いたらドラッグ（回転）とみなす [px]
 
@@ -136,6 +164,47 @@ def _polygon_normal(points):
     return np.array([np.sum((p[:, 1] - q[:, 1]) * (p[:, 2] + q[:, 2])),
                      np.sum((p[:, 2] - q[:, 2]) * (p[:, 0] + q[:, 0])),
                      np.sum((p[:, 0] - q[:, 0]) * (p[:, 1] + q[:, 1]))])
+
+
+def direction_scores(triangles, lo, hi):
+    """三角形ごとの、6 方向（`DIRECTIONS` の順）への寄り具合 (N,6)。
+
+    重心を「箱の中心 0 〜 壁 1」に直した座標。東の壁の面なら東の値が 1 に近い。
+    """
+    triangles = np.asarray(triangles, dtype=float).reshape(-1, 3, 3)
+    lo, hi = np.asarray(lo, dtype=float), np.asarray(hi, dtype=float)
+    half = np.maximum((hi - lo) / 2.0, 1.0e-9)
+    u = (triangles.mean(axis=1) - (lo + hi) / 2.0) / half
+    return np.stack([sign * u[:, axis] for axis, sign in DIRECTIONS], axis=1)
+
+
+def direction_mask(scores, direction, margin=DIRECTION_MARGIN):
+    """`direction`（`DIRECTIONS` の番号）で出す三角形 (N,) の真偽。
+
+    その方向にいちばん寄っている面と、いちばん寄っている方向との差が `margin`
+    以内の面（＝四隅など、どちらとも言える面。2026-12-17 利用者「四隅とかは
+    微妙なラインなので表示する」）。
+    """
+    scores = np.asarray(scores, dtype=float).reshape(-1, 6)
+    if not len(scores):
+        return np.zeros(0, dtype=bool)
+    return scores[:, int(direction)] >= scores.max(axis=1) - float(margin)
+
+
+def direction_names(north=None):
+    """6 方向の呼び名。`north`（"+X" など）を渡せば東西南北で呼ぶ。
+
+    東は、上から見て北から時計回りに 90 度（北 = +X なら 東 = -Y）。
+    """
+    if north is None:
+        return list(AXIS_NAMES)
+    key = str(north).strip().upper()
+    if key not in ("+X", "-X", "+Y", "-Y"):
+        raise ValueError(f"北の向きは +X / -X / +Y / -Y のどれかです: {north!r}")
+    east = {"+X": "-Y", "-Y": "-X", "-X": "+Y", "+Y": "+X"}[key]
+    opposite = {"+X": "-X", "-X": "+X", "+Y": "-Y", "-Y": "+Y"}
+    compass = {key: "北", opposite[key]: "南", east: "東", opposite[east]: "西"}
+    return [f"{compass[name]}（{name}）" for name in AXIS_NAMES[:4]] + ["上", "下"]
 
 
 def insunits_for(scale):
@@ -175,6 +244,13 @@ class FaceSet:
         # （平らなら 0）と、一緒に動いたいまの面（三角形）の枚数
         self.last_bend = 0.0
         self.last_moved = 0
+        # 直前の `add_polygon` が拾った点へ引き寄せた頂点 [(元の位置, 動かした先), …] と、
+        # 頂点を動かしたせいで平らでなくなった（折れ目が入った）ほかの面グループの数
+        self.last_pulled = []
+        self.last_creased = 0
+        # 直前の `add_polygon` が、下にあった面の頂点を新しい面の角へ寄せた数・辺の上へ
+        # 寄せた数・寄せられずに中に残した数（残すと、そこにつながる面が自由端になる）
+        self.last_absorbed = (0, 0, 0)
 
     @classmethod
     def from_model(cls, model, dxf_path=None):
@@ -232,6 +308,35 @@ class FaceSet:
         if limit is not None and distance[nearest] > float(limit):
             return None, float(distance[nearest])
         return vertices[nearest].copy(), float(distance[nearest])
+
+    def pull_targets(self, points, limit, faces=None):
+        """拾った点ごとに、そこへ**引き寄せる（動かす）いまの頂点**。→ [頂点 | None, …]
+
+        拾った点がいまの頂点でないとき、`limit` [m] 以内でいちばん近い頂点を
+        その点へ動かす（2026-12-17 利用者「頂点をいい感じに調整して、指定した頂点で
+        1 枚の面を作成してほしい」。下絵＝元の形に合わせて点を拾うと、いまの頂点と
+        少し違う場所になる。動かさずに張ると、隣の面が付いてこずに自由端になる）。
+        ★拾った点そのものが頂点のもの・ほかの点がもう取った頂点は選ばない。
+        `faces` を渡せば、その面の頂点だけから探す（画面では表示中の面）。
+        """
+        points = [np.asarray(p, dtype=float)[:3] for p in points]
+        targets = [None] * len(points)
+        vertices = self.vertices(faces)
+        if not len(vertices) or float(limit) <= 0.0 or not points:
+            return targets
+        cloud = np.asarray(points)
+        gap = np.linalg.norm(vertices[:, None, :] - cloud[None, :, :], axis=2)   # (V, P)
+        on_vertex = gap.min(axis=0) <= WELD_LIMIT         # 拾った点が頂点そのもの
+        taken = gap.min(axis=1) <= WELD_LIMIT             # 拾った点になっている頂点
+        order = sorted((float(gap[:, k].min()), k) for k in range(len(points))
+                       if not on_vertex[k])
+        for _nearest, k in order:                          # 近い組から先に決める
+            distance = np.where(taken, np.inf, gap[:, k])
+            best = int(np.argmin(distance))
+            if distance[best] <= float(limit):
+                targets[k] = vertices[best].copy()
+                taken[best] = True
+        return targets
 
     def groups(self):
         """面グループ（同一平面で連結した三角形）の番号 (M,)。"""
@@ -367,7 +472,8 @@ class FaceSet:
     def _touch(self):
         self._groups = None
 
-    def add_polygon(self, points, layer, toward=None, replaceable=None):
+    def add_polygon(self, points, layer, toward=None, replaceable=None,
+                    pull=0.0, pull_faces=None):
         """外周の点（一周する順）から面を張る。→ 足した三角形の番号のリスト
 
         張れないときは**理由を付けて `ValueError`**（黙って変な面を作らない）。
@@ -389,22 +495,147 @@ class FaceSet:
         （動かさないと隙間が空く）。動かした最大の距離は `last_bend`、一緒に動いた
         面の枚数は `last_moved`。取り消しは 1 回で頂点も戻る。ずれが大きすぎるとき・
         動かすと隣の面がつぶれる（裏返る）ときは張らない。
+
+        ★`pull` [m] > 0 なら、いまの頂点でない点について、その範囲でいちばん近い
+        **いまの頂点をその点へ動かしてから**張る（`pull_targets`。つながる面も一緒に
+        動くので自由端にならない。2026-12-17）。動かした組は `last_pulled`、
+        そのせいで平らでなくなったほかの面グループの数は `last_creased`。
         """
         moves = []
         try:
-            return self._add_polygon(points, layer, toward, replaceable, moves)
+            return self._add_polygon(points, layer, toward, replaceable, moves,
+                                     pull, pull_faces)
         except ValueError:
             for j, k, former in reversed(moves):
                 self.triangles[j][k] = former
             if moves:
                 self._touch()
             self.last_bend, self.last_moved = 0.0, 0
+            self.last_pulled, self.last_creased = [], 0
+            self.last_absorbed = (0, 0, 0)
             raise
 
-    def _add_polygon(self, points, layer, toward, replaceable, moves):
+    def _absorb(self, ring, reach, tight, faces, moves):
+        """新しい面の下にある「少しずれた面」を、張り替えられる形に寄せる。
+
+        → (中に収まる面, はみ出す面, つぶれた面, (角へ寄せた数, 辺へ寄せた数, 残した数))
+
+        外周 `ring` の平面から `reach` [m] 以内にあって向きがほぼ同じ面は、新しい面と
+        **同じ面を表している**とみなす（2026-12-17 r57：下の面が 47〜55 mm ずれていて
+        張り替えの対象から漏れ、新しい面と二重になって対角線が自由端になった）。
+        それらの頂点のうち外周の角でないものを、`reach` 以内なら**いちばん近い角へ**、
+        角が遠ければ**いちばん近い辺の上へ**動かす（その頂点を使うほかの面も一緒に動く）。
+        角へ寄せてつぶれた面（細い三角形）は消す。どちらにも届かない頂点は動かさない。
+        裏向きの面は、`tight` [m]（もとの許し）より離れていれば別の面として触らない。
+        """
+        corners = np.asarray(ring, dtype=float)
+        ends = np.roll(corners, -1, axis=0)
+        normal = _unit(_polygon_normal(corners))
+        origin = corners.mean(axis=0)
+
+        def under():
+            contained, partial = self.under_polygon(corners, faces=faces,
+                                                    slack=max(reach, tight))
+            found = contained + partial
+            if not found:
+                return [], []
+            side = np.array([float(np.dot(_triangle_normal(self.triangles[j]), normal))
+                             for j in found])
+            front = 1.0 if side.sum() >= 0.0 else -1.0
+            keep = set()
+            for j, value in zip(found, side):
+                off = float(np.abs((self.triangles[j] - origin) @ normal).max())
+                if value * front > 0.0 or off <= PLANE_LIMIT + tight:
+                    keep.add(j)
+            return ([j for j in contained if j in keep], [j for j in partial if j in keep])
+
+        def destination(vertex):
+            gap = np.linalg.norm(corners - vertex, axis=1)
+            if gap.min() <= WELD_LIMIT:
+                return None, None               # もう角にいる
+            if gap.min() <= reach:
+                return corners[int(np.argmin(gap))].copy(), "corner"
+            best, where = np.inf, None
+            for a, b in zip(corners, ends):
+                along = b - a
+                t = float(np.clip(((vertex - a) @ along) / max(float(along @ along), 1e-30),
+                                  0.0, 1.0))
+                foot = a + t * along
+                distance = float(np.linalg.norm(vertex - foot))
+                if distance < best:
+                    best, where = distance, foot
+            if best <= WELD_LIMIT:
+                return None, None               # もう辺の上にいる
+            if best <= reach:
+                return where, "edge"
+            return None, "left"
+
+        contained, partial = under()
+        counts = {"corner": 0, "edge": 0, "left": 0}
+        pairs, seen = [], set()
+        for j in contained + partial:
+            for vertex in self.triangles[j]:
+                key = tuple(np.round(vertex, 6))
+                if key in seen:
+                    continue
+                seen.add(key)
+                target, kind = destination(vertex)
+                if kind is not None:
+                    counts[kind] += 1
+                if target is not None:
+                    pairs.append((vertex.copy(), target))
+        if not pairs:
+            return contained, partial, [], (0, 0, counts["left"])
+        touched = {}
+        for j, triangle in enumerate(self.triangles):
+            for k in range(3):
+                for old, new in pairs:
+                    if np.linalg.norm(triangle[k] - old) <= WELD_LIMIT:
+                        touched.setdefault(j, _triangle_normal(triangle))
+                        moves.append((j, k, triangle[k].copy()))
+                        triangle[k] = new.copy()
+                        break
+        self._touch()
+        contained, partial = under()
+        inside = set(contained)
+        crushed = []
+        for j, before in touched.items():
+            after = _triangle_normal(self.triangles[j])
+            if float(np.linalg.norm(after)) <= 1.0e-9:
+                crushed.append(j)               # 角や辺へ寄せてつぶれた面。消す
+            elif j not in inside and float(np.dot(before, after)) <= 0.0:
+                raise ValueError(
+                    "下にある面の頂点を新しい面の角・辺へ寄せると、つながる面が裏返ります。"
+                    "「引き寄せる範囲」を小さくするか、その面を先に消してください")
+        return (contained, [j for j in partial if j not in crushed], sorted(crushed),
+                (counts["corner"], counts["edge"], counts["left"]))
+
+    def _crease_count(self, groups_before, touched, skip):
+        """頂点を動かしたせいで平らでなくなった面グループの数（`skip` の面は数えない）。"""
+        if groups_before is None or not touched:
+            return 0
+        skip = set(skip)
+        count = 0
+        for group in {int(groups_before[j]) for j in touched if j not in skip}:
+            members = [j for j in np.nonzero(groups_before == group)[0] if j not in skip]
+            if len(members) < 2:
+                continue
+            biggest = max(members, key=lambda j: float(np.linalg.norm(
+                _triangle_normal(self.triangles[j]))))
+            normal = _unit(_triangle_normal(self.triangles[biggest]))
+            cloud = np.concatenate([self.triangles[j] for j in members])
+            if float(np.abs((cloud - self.triangles[biggest][0]) @ normal).max()) > PLANE_LIMIT:
+                count += 1
+        return count
+
+    def _add_polygon(self, points, layer, toward, replaceable, moves,
+                     pull=0.0, pull_faces=None):
         self.last_replaced = []
         self.last_bend = 0.0
         self.last_moved = 0
+        self.last_pulled = []
+        self.last_creased = 0
+        self.last_absorbed = (0, 0, 0)
         ring = []
         for point in points:
             point = np.asarray(point, dtype=float)[:3]
@@ -428,6 +659,33 @@ class FaceSet:
                 if np.linalg.norm(ring[a] - ring[b]) <= SAME_POINT:
                     raise ValueError(f"{a + 1} 点目と {b + 1} 点目が同じ場所です。"
                                      "外周を一周する順に 1 回ずつ拾ってください")
+        # 拾った点へ、近くのいまの頂点を引き寄せる（つながる面ごと動かす）
+        groups_before = None
+        if float(pull) > 0.0 and self.triangles:
+            groups_before = np.asarray(self.groups()).copy()
+            targets = self.pull_targets(ring, pull, faces=pull_faces)
+            pairs = [(old, new) for old, new in zip(targets, ring) if old is not None]
+            if pairs:
+                touched = {}
+                for j, triangle in enumerate(self.triangles):
+                    for k in range(3):
+                        for old, new in pairs:
+                            if np.linalg.norm(triangle[k] - old) <= WELD_LIMIT:
+                                touched.setdefault(j, _triangle_normal(triangle))
+                                moves.append((j, k, triangle[k].copy()))
+                                triangle[k] = new.copy()
+                                break
+                far = max(float(np.linalg.norm(new - old)) for old, new in pairs)
+                for j, before in touched.items():
+                    after = _triangle_normal(self.triangles[j])
+                    if (float(np.linalg.norm(after)) <= 1.0e-12
+                            or float(np.dot(before, after)) <= 0.0):
+                        raise ValueError(
+                            f"拾った点へ頂点を引き寄せると（最大 {far * 1000:.0f} mm 動かす）、"
+                            "つながる面がつぶれるか裏返ります。引き寄せる範囲を小さくするか、"
+                            "その面を先に消してください")
+                self.last_pulled = [(old.copy(), new.copy()) for old, new in pairs]
+                self._touch()
         solid = ring                    # 拾った点そのもの（面の頂点になる）
         normal = _polygon_normal(solid)
         height = (np.asarray(solid) - np.mean(solid, axis=0)) @ _unit(normal)
@@ -494,8 +752,23 @@ class FaceSet:
             raise ValueError("外周が交差しています。"
                              "点を外周を一周する順に拾い直してください")
 
-        replaced, partial = self.under_polygon(ring, faces=replaceable,
-                                               slack=error if bent else 0.0)
+        tight = error if bent else 0.0
+        if float(pull) > 0.0:
+            replaced, partial, crushed, self.last_absorbed = self._absorb(
+                ring, float(pull), tight, replaceable, moves)
+            replaced = sorted(set(replaced) | set(crushed))
+        else:
+            replaced, partial = self.under_polygon(ring, faces=replaceable, slack=tight)
+            if bent:
+                # ★そろえる許しの幅まで広げて見て、張り替えから漏れる面があれば止める
+                #   （黙って二重に張らない。引き寄せを使えばその面ごと張り替えられる）
+                wider = self.under_polygon(ring, faces=replaceable, slack=allowed)
+                missed = (set(wider[0]) | set(wider[1])) - set(replaced) - set(partial)
+                if missed:
+                    raise ValueError(
+                        f"下に、少しずれた面が {len(missed)} 枚あります（張り替えの対象から"
+                        "漏れて二重になります）。「引き寄せる範囲」を 0 より大きくして"
+                        "張るか、その面を先に消してください")
         if replaced:
             side = np.array([float(np.dot(_triangle_normal(self.triangles[j]), normal))
                              for j in replaced])
@@ -535,6 +808,7 @@ class FaceSet:
             oriented.append(piece)
 
         kept = [(j, self.triangles[j], self.layers[j], self.added[j]) for j in replaced]
+        creased = self._crease_count(groups_before, {j for j, _k, _p in moves}, replaced)
         for j in reversed(replaced):
             del self.triangles[j], self.layers[j], self.added[j]
         if any(self.covered(piece.mean(axis=0), facing=direction) for piece in oriented):
@@ -545,6 +819,7 @@ class FaceSet:
                 self.added.insert(j, flag)
             raise ValueError("同じ場所にすでに面があります")
 
+        self.last_creased = creased
         first = len(self.triangles)
         self.last_bend = error if bent else 0.0
         self.last_moved = len({j for j, _k, _p in moves})
@@ -650,7 +925,7 @@ class FaceSet:
             for j, k, former in reversed(moves):
                 self.triangles[j][k] = former
             self._touch()
-            return message + f"（平面にそろえた頂点も戻しました）"
+            return message + "（動かした頂点も戻しました）"
         if kind == "add":
             del self.triangles[-data:], self.layers[-data:], self.added[-data:]
             self.count_added -= data
@@ -764,7 +1039,7 @@ class FaceBuilder:
 
     def __init__(self, faces, dxf_path=None, title="面の編集",
                  source_points=(), receiver_points=(), layer_colors=None,
-                 underlay=None):
+                 underlay=None, north=None, direction=None):
         self.faces = faces
         # 下絵（三角形 (N,3,3) [m]）。受領した元の 3D データを薄く出して、
         # その上に簡略化した面を描く。編集も保存もしない
@@ -837,6 +1112,22 @@ class FaceBuilder:
         self.clip_control = None
         self._clip_plane = None
         self._model_renderer = None
+        # 張るとき、拾った点へ近くのいまの頂点を引き寄せる範囲 [m]（0 で引き寄せない）
+        self.pull_limit = PULL_LIMIT
+        # 見る方向（`DIRECTIONS` の番号。None は全体）。その方向の面と下絵だけを出し、
+        # ★出していない物はクリックの当たり・吸着の候補・張り替えからも外す
+        self.direction_names = direction_names(north)
+        self.direction = None
+        # 方向を分ける箱は**いまの面**の範囲（下絵は室の外まで広がっていることがある）
+        if len(faces):
+            cloud = np.concatenate(faces.triangles)
+            self.box = (cloud.min(axis=0), cloud.max(axis=0))
+        else:
+            self.box = (self.lo, self.hi)
+        self._underlay_scores = None
+        self._locator = None
+        if direction is not None:
+            self.direction = self._direction_index(direction)
 
     # ---- 状態の表示 ----------------------------------------------------
 
@@ -876,6 +1167,10 @@ class FaceBuilder:
                              else ("あり（下絵から自動）" if self.plane_auto else "あり")),
                  "手前: " + (f"隠す（切る位置 {self.clip_offset:+.1f} m）"
                            if self.clip_front else "出す"),
+                 "方向: " + ("全体" if self.direction is None
+                            else self.direction_names[self.direction])
+                 + (f" / 引き寄せ {self.pull_limit:.2f} m" if self.pull_limit > 0.0
+                    else " / 引き寄せなし"),
                  f"拾った点 {len(self.picked)} 個"
                  + ("（Enter で張る）" if len(self.picked) >= 3 else "")]
         if self.selection:
@@ -939,8 +1234,10 @@ class FaceBuilder:
                                       faces.normals(), faces.layers)
                   if len(faces) else np.zeros(0, dtype=np.int64))
         labels = np.asarray(labels)
+        shown = self._direction_shown()
         for k, name in enumerate(self.layer_names):
-            members = np.nonzero(layer_of == k)[0]
+            members = np.nonzero((layer_of == k) if shown is None
+                                 else ((layer_of == k) & shown))[0]
             entry = self.registry[name]
             entry["face"].mapper.SetInputData(self._surface(members, colours))
             if entry["edge"] is not None:
@@ -1000,8 +1297,8 @@ class FaceBuilder:
 
     def _draw_picks(self):
         if not self.picked:
-            self._overlay("pick_points", None)
-            self._overlay("pick_lines", None)
+            for name in ("pick_points", "pick_lines", "pull_lines", "pull_points"):
+                self._overlay(name, None)
             return
         points = np.array(self.picked)
         self._overlay("pick_points", pv.PolyData(points), color=PICK_COLOR,
@@ -1013,6 +1310,15 @@ class FaceBuilder:
                           color=PICK_COLOR, line_width=3, lighting=False)
         else:
             self._overlay("pick_lines", None)
+        # 張るときに動かす頂点（元の位置 → 拾った点）を先に見せる（黙って動かさない）
+        pulls = [(old, new) for old, new in zip(self._pull_targets(), self.picked)
+                 if old is not None]
+        self._overlay("pull_lines", _line_mesh(pulls) if pulls else None,
+                      color=PULL_COLOR, line_width=4, lighting=False)
+        self._overlay("pull_points",
+                      pv.PolyData(np.array([old for old, _new in pulls])) if pulls else None,
+                      color=PULL_COLOR, point_size=12, render_points_as_spheres=True,
+                      lighting=False)
 
     def _draw_selection(self):
         if not self.selection:
@@ -1068,9 +1374,109 @@ class FaceBuilder:
     def _visible_faces(self):
         hidden = {name for name, entry in self.registry.items()
                   if entry.get("visible") is False}
-        if not hidden:
+        shown = self._direction_shown()
+        if not hidden and shown is None:
             return None
-        return [j for j, name in enumerate(self.faces.layers) if name not in hidden]
+        return [j for j, name in enumerate(self.faces.layers)
+                if name not in hidden and (shown is None or shown[j])]
+
+    # ---- 見る方向 ------------------------------------------------------
+
+    def _direction_index(self, value):
+        """方向の指定（番号・"東"・"+X"・"上" など）→ `DIRECTIONS` の番号 | None（全体）"""
+        if value is None:
+            return None
+        if isinstance(value, (int, np.integer)):
+            if not 0 <= int(value) < len(DIRECTIONS):
+                raise ValueError(f"方向の番号は 0〜5 です: {value}")
+            return int(value)
+        key = str(value).strip()
+        if key in ("全体", "all", ""):
+            return None
+        for k, (axis_name, name) in enumerate(zip(AXIS_NAMES, self.direction_names)):
+            if key.upper() == axis_name.upper() or key == name or key == name[0]:
+                return k
+        raise ValueError(f"方向が分かりません: {value!r}（"
+                         + " / ".join(self.direction_names) + " / 全体）")
+
+    def _direction_shown(self):
+        """いまの方向で出す面 (M,) の真偽。全体なら None。"""
+        if self.direction is None or not len(self.faces):
+            return None
+        return direction_mask(direction_scores(self.faces.triangles, *self.box),
+                              self.direction)
+
+    def _underlay_shown(self):
+        """いまの方向で出す下絵の三角形 (N,3,3)。"""
+        if self.underlay is None or self.direction is None:
+            return self.underlay
+        if self._underlay_scores is None:
+            self._underlay_scores = direction_scores(
+                self.underlay, *self.box).astype(np.float32)
+        return self.underlay[direction_mask(self._underlay_scores, self.direction)]
+
+    def _underlay_mesh(self):
+        triangles = self._underlay_shown()
+        count = len(triangles)
+        if not count:
+            return pv.PolyData()
+        cells = np.c_[np.full(count, 3), np.arange(3 * count).reshape(count, 3)]
+        return pv.PolyData(np.asarray(triangles).reshape(-1, 3),
+                           faces=cells.ravel().astype(np.int64))
+
+    def _attach_locator(self):
+        """下絵に当てる判定の探索の木を、いま出している下絵に付け直す。"""
+        if self._picker is None:
+            return
+        self._picker.RemoveAllLocators()
+        self._locator = None
+        if self.underlay_data is None or self.underlay_data.n_cells == 0:
+            return
+        # 下絵は三角形が多いので、当てる判定に探索の木を付ける（無いと 1 回が秒単位）
+        from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
+        locator = vtkStaticCellLocator()
+        locator.SetDataSet(self.underlay_data)
+        locator.BuildLocator()
+        self._picker.AddLocator(locator)
+        self._locator = locator
+
+    def set_direction(self, value):
+        """見る方向を切り替える（None・"全体" で全部出す）。"""
+        try:
+            self.direction = self._direction_index(value)
+        except ValueError as error:
+            self._say(str(error), kind="error")
+            return False
+        self.hover = None
+        self.selection = set()          # 隠れた面を選んだままにしない
+        if self.underlay_actor is not None:
+            self.underlay_data = self._underlay_mesh()
+            self.underlay_actor.mapper.SetInputData(self.underlay_data)
+            self._attach_locator()
+        self.rebuild(render=False)
+        shown = self._direction_shown()
+        count = len(self.faces) if shown is None else int(shown.sum())
+        under = "" if self.underlay is None else f"、下絵 {len(self._underlay_shown()):,} 枚"
+        name = "全体" if self.direction is None else self.direction_names[self.direction]
+        self._say(f"方向：{name}（面 {count} 枚{under}）"
+                  + ("" if self.direction is None
+                     else "。ほかの方向の面は隠し、クリックにも当てません"))
+        return True
+
+    def cycle_direction(self):
+        order = [None] + list(range(len(DIRECTIONS)))
+        self.set_direction(order[(order.index(self.direction) + 1) % len(order)])
+
+    def set_pull_limit(self, value):
+        self.pull_limit = max(0.0, float(value))
+        self._draw_edges_and_picks()
+
+    def _pull_targets(self):
+        """拾った点ごとの、張るときに引き寄せる頂点（無ければ None）。"""
+        if self.pull_limit <= 0.0 or not self.picked:
+            return [None] * len(self.picked)
+        return self.faces.pull_targets(self.picked, self.pull_limit,
+                                       faces=self._visible_faces())
 
     def add_point(self, point, snapped=None, kind=None):
         point = np.asarray(point, dtype=float)[:3]
@@ -1088,6 +1494,10 @@ class FaceBuilder:
         if self.plane is not None and abs(self.plane.distance(point)) > PLANE_LIMIT:
             how += f"（作業面から {abs(self.plane.distance(point)) * 1000:.0f} mm 離れた点）"
         self.hover = None
+        target = self._pull_targets()[-1]
+        if target is not None:
+            how += (f"。★張るとき、近くの頂点を {np.linalg.norm(point - target) * 1000:.0f} mm "
+                    "ここへ動かします（緑の線。つながる面も一緒に動きます）")
         self._say(f"{len(self.picked)} 点目 "
                   f"({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f}){how}")
         self._draw_edges_and_picks()
@@ -1352,8 +1762,9 @@ class FaceBuilder:
         layer = self.layer_names[self.build_layer]
         try:
             # 張り替えてよいのは表示中のレイヤの面だけ（隠した面は消さない）
-            created = self.faces.add_polygon(self.picked, layer,
-                                             replaceable=self._visible_faces())
+            visible = self._visible_faces()
+            created = self.faces.add_polygon(self.picked, layer, replaceable=visible,
+                                             pull=self.pull_limit, pull_faces=visible)
         except ValueError as error:
             self._say(f"張れません：{error}", kind="error")
             return False
@@ -1366,6 +1777,11 @@ class FaceBuilder:
         report = self.faces.edge_report()
         swapped = self.faces.last_replaced
         note = ""
+        pulled = self.faces.last_pulled
+        if pulled:
+            far = max(float(np.linalg.norm(new - old)) for old, new in pulled)
+            note += (f"、★頂点 {len(pulled)} 個を拾った点へ最大 {far * 1000:.0f} mm "
+                     "動かしました")
         if swapped:
             others = sorted(set(swapped) - {layer})
             note = (f"、下にあった {len(swapped)} 枚を張り替え"
@@ -1373,9 +1789,21 @@ class FaceBuilder:
                        if others else ""))
         if self.faces.last_bend > 0.0:
             note += (f"、★頂点を最大 {self.faces.last_bend * 1000:.0f} mm 動かして"
-                     f"平らにそろえました（つながる面 {self.faces.last_moved} 枚も一緒に動きます）")
-        self._say(f"面を張りました（レイヤ {layer}、{self.faces.area(created):.2f} m2"
-                  f"{note}、自由端は残り {len(report['free'])} 本）")
+                     "平らにそろえました")
+        to_corner, to_edge, left = self.faces.last_absorbed
+        if to_corner or to_edge:
+            note += (f"、★下にあった面の頂点を、角へ {to_corner} 個・辺の上へ {to_edge} 個"
+                     "寄せました")
+        if left:
+            note += (f"、★中に残った頂点 {left} 個（寄せる範囲の外。そこにつながる面が"
+                     "赤い線になります）")
+        if self.faces.last_moved:
+            note += f"（つながる面 {self.faces.last_moved} 枚も一緒に動きました）"
+        if self.faces.last_creased:
+            note += (f"、★頂点が動いて、ほかの面 {self.faces.last_creased} か所に"
+                     "折れ目が入りました（気になれば、その面も囲んで張り直す）")
+        self._say(f"面を張りました（自由端は残り {len(report['free'])} 本、"
+                  f"レイヤ {layer}、{self.faces.area(created):.2f} m2{note}）")
         return True
 
     def delete_selection(self):
@@ -1620,14 +2048,7 @@ class FaceBuilder:
         interactor.AddObserver("MouseMoveEvent", hover, 4.0)
         self._renderer = renderer
         self._picker = picker
-        if self.underlay_data is not None:
-            # 下絵は三角形が多いので、当てる判定に探索の木を付ける（無いと 1 回が秒単位）
-            from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
-            locator = vtkStaticCellLocator()
-            locator.SetDataSet(self.underlay_data)
-            locator.BuildLocator()
-            picker.AddLocator(locator)
-            self._locator = locator
+        self._attach_locator()
 
     def _rubber_band(self, picked):
         if picked is None:
@@ -1663,6 +2084,7 @@ class FaceBuilder:
                   if len(faces) else np.zeros(0, dtype=np.int64))
         # まだ面の無いレイヤ（色の指定だけにある名前）も、あとで面を足せるように入れ物を作る
         if self.underlay is not None:
+            # 入れ物は全体で作り（空だと描けない）、方向があればすぐ差し替える
             count = len(self.underlay)
             cells = np.c_[np.full(count, 3), np.arange(3 * count).reshape(count, 3)]
             self.underlay_data = pv.PolyData(self.underlay.reshape(-1, 3),
@@ -1670,6 +2092,9 @@ class FaceBuilder:
             self.underlay_actor = self.plotter.add_mesh(
                 self.underlay_data, color=UNDERLAY_COLOR, opacity=self.underlay_opacity,
                 show_edges=False, smooth_shading=False)
+            if self.direction is not None:
+                self.underlay_data = self._underlay_mesh()
+                self.underlay_actor.mapper.SetInputData(self.underlay_data)
         self.registry = {}
         for name in self.layer_names:
             members = np.array([j for j, layer in enumerate(faces.layers)
@@ -1741,6 +2166,7 @@ class FaceBuilder:
                             ("i", self.flip_selection), ("u", self.undo),
                             ("n", self.toggle_normals),
                             ("t", self.toggle_clip),
+                            ("g", self.cycle_direction),
                             ("bracketleft", lambda: self.nudge_clip(-CLIP_STEP)),
                             ("bracketright", lambda: self.nudge_clip(CLIP_STEP)),
                             ("s", self._save_and_close)):
@@ -1753,6 +2179,8 @@ class FaceBuilder:
 
         if self.clip_front:             # 開く前から「手前を隠す」にしてあったとき
             self._apply_clip()
+        if self.direction is not None:  # 開く前から方向を決めてあったとき
+            self.rebuild(render=False)
         self._draw_edges_and_picks(render=False)
         if panel is not None:
             panel.enable_value_input()
@@ -1786,6 +2214,14 @@ class FaceBuilder:
                                 self._draw_edges_and_picks()),
                      fmt="%.0f", step=1)
         panel.button("吸着を切り替える（k）", self.toggle_snap)
+
+        panel.slider("引き寄せる範囲 [m]", (0.0, 5.0), self.pull_limit,
+                     self.set_pull_limit, fmt="%.2f", step=0.05)
+
+        panel.heading("見る方向（g で順に）")
+        panel.button("全体", lambda: self.set_direction(None), colour="#2f6f9f")
+        for k, name in enumerate(self.direction_names):
+            panel.button(name, lambda k=k: self.set_direction(k))
 
         panel.heading("作業面（クリックが落ちる面）")
         panel.button("クリックした面を作業面にする（a）", self.arm_plane_pick,
@@ -1842,6 +2278,8 @@ class FaceBuilder:
             "下絵を最初にクリックすると、その面が作業面になる",
             "h  下絵を出す・隠す",
             "t  手前を隠す・出す    [ / ]  切る位置を手前へ・奥へ",
+            "g  見る方向を順に切り替える（全体 → 6 方向）",
+            "緑の線＝張るときに拾った点へ動かす頂点（引き寄せる範囲 0 でなし）",
             "Enter / b  拾った点で面を張る",
             "BackSpace  最後の点を取り消す    Esc  全部やめる",
             "k  吸着（あり ⇔ なし）",
@@ -1914,7 +2352,8 @@ def load_underlay(path, unit=None):
 
 
 def build(dxf_path, unit=None, model=None, off_screen=False, screenshot=None,
-          title=None, layer_colors=None, show_points=False, underlay=None):
+          title=None, layer_colors=None, show_points=False, underlay=None,
+          north=None, direction=None):
     """DXF を開いて面を張る・消す。→ 保存した新しい DXF のパス（保存しなければ None）
 
     `dxf_path` のファイルが**まだ無い**ときは、何もない所から描き始める
@@ -1933,7 +2372,8 @@ def build(dxf_path, unit=None, model=None, off_screen=False, screenshot=None,
         faces = FaceSet([], [], unit_scale=rd.UNIT_ALIAS[key])
         window = FaceBuilder(faces, dxf_path=dxf_path,
                              title=title or f"{name} — 面の編集（下絵から描く）",
-                             layer_colors=layer_colors, underlay=underlay)
+                             layer_colors=layer_colors, underlay=underlay,
+                             north=north, direction=direction)
         return window.show(off_screen=off_screen, screenshot=screenshot)
     if model is None:
         model = rd.read_model(dxf_path, unit=unit, orient_normals="auto",
@@ -1953,7 +2393,8 @@ def build(dxf_path, unit=None, model=None, off_screen=False, screenshot=None,
                          #   描かなくても、保存する DXF には元の POINT を引き継ぐ
                          source_points=model.source_points if show_points else (),
                          receiver_points=model.receiver_points if show_points else (),
-                         layer_colors=layer_colors, underlay=underlay)
+                         layer_colors=layer_colors, underlay=underlay,
+                         north=north, direction=direction)
     return window.show(off_screen=off_screen, screenshot=screenshot)
 
 
@@ -1973,6 +2414,11 @@ def main():
                    help="下絵（元の 3D データなど。.npz / .dxf / .stl / .obj / .ply）。"
                         "薄く出して、その上に面を描く。保存はしない")
     p.add_argument("--underlay-unit", help="下絵の単位（.npz は m 固定なので不要）")
+    p.add_argument("--north", choices=["+X", "-X", "+Y", "-Y"],
+                   help="北の向き。渡すと「見る方向」のボタンを東西南北で呼ぶ"
+                        "（無ければ +X / -X / +Y / -Y / 上 / 下）")
+    p.add_argument("--direction",
+                   help="開いたときの見る方向（東・+X・上 など。無ければ全体）")
     p.add_argument("--points", action="store_true",
                    help="音源・受音点も描く（既定は描かない）")
     p.add_argument("--screenshot", help="画像に書き出して終了（確認用）")
@@ -2011,7 +2457,7 @@ def main():
         saved = build(dxf_path, unit=unit, model=model,
                       off_screen=a.screenshot is not None, screenshot=a.screenshot,
                       layer_colors=layer_colors, show_points=a.points,
-                      underlay=underlay)
+                      underlay=underlay, north=a.north, direction=a.direction)
     except ValueError as error:
         raise SystemExit(f"[face_builder] {error}")
     if saved:

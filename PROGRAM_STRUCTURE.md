@@ -1633,7 +1633,16 @@ ModelTest では 770.328 m³ で、AutoCAD の `MASSPROP`（770.33 m³）と一�
 **手前を隠す**（2026-12-15。`t`、切る位置は `[`・`]` か欄）：視線に垂直で注視点を通る切断面（`snap_tools.front_cut()`）を面・輪郭・下絵・自由端などの mapper に付け、描く直前（レンダラの `StartEvent`）に視点へ合わせる。クリックの当たり（`vtkCellPicker` は mapper の切断面に従う）と吸着の候補（`FaceBuilder._seen()`＝`snap_tools.behind_cut()`）からも外す。
 まだ無い DXF の名前を渡すと、何もない所から描き始める（`--unit` と `--underlay` が要る）。
 
-起動：`python face_builder.py <DXF またはプロジェクトフォルダ> [--unit mm] [--layer-colors 色.json] [--underlay 下絵] [--points]`（`geosim/` を cwd に）。
+**頂点の引き寄せ・下の面を寄せて張り替える**（2026-12-17。範囲は左の欄「引き寄せる範囲」、既定 `PULL_LIMIT` = 0.3 m、0 でなし）：
+`FaceSet.add_polygon(..., pull=範囲, pull_faces=表示中の面)`。①拾った点がいまの頂点でなければ、範囲でいちばん近い頂点をその点へ動かす（`pull_targets()`。画面は拾った時点で緑の線）。
+②平面にそろえる（従来どおり）。③新しい面の平面から範囲以内で向きがほぼ同じ面を「同じ面」とみなし、その頂点を新しい面の角へ（遠ければ辺の上へ）寄せてから張り替える（`_absorb()`。つぶれた細い面は消す）。
+結果は `last_pulled`・`last_absorbed`（角へ・辺へ・残した数）・`last_creased`（頂点が動いて折れ目が入ったほかの面グループの数）。取り消しは 1 回。範囲 0 で、そろえの幅の中に張り替えから漏れる面があれば張らない（二重に張らない）。
+
+**見る方向**（2026-12-17。`g` で順に、左の欄にボタン 7 つ）：`direction_scores()`（重心を「箱の中心 0 〜 壁 1」に直した 6 方向への寄り具合）と `direction_mask()`
+（いちばん寄っている方向との差が `DIRECTION_MARGIN` = 0.3 以内なら出す＝四隅は両方に出る）。面と下絵の両方を絞り、`_visible_faces()` に入れてあるので当たり・吸着・張り替え・引き寄せからも外れる。
+箱はいまの面の範囲。呼び名は `--north +X` で東西南北（`direction_names()`）、開いたときの方向は `--direction 東`。下絵は方向を変えるたびに差し替え、当たり判定の探索の木も付け直す。
+
+起動：`python face_builder.py <DXF またはプロジェクトフォルダ> [--unit mm] [--layer-colors 色.json] [--underlay 下絵] [--north +X] [--direction 東] [--points]`（`geosim/` を cwd に）。
 色は確認用の HTML と同じ決め方（`layer_colour_map`）。音源・受音点は `--points` を付けたときだけ描く。
 ★元の DXF・`project.json` は書き換えない。★単位が図面から分からない（`$INSUNITS` なし）ときは
 `--unit` かプロジェクトフォルダの指定が要る（推量の単位を新しい DXF に書かないため）。
