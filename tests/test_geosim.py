@@ -8841,6 +8841,14 @@ def test_wedge_room():
         project.room.source_mode = wp.CUSTOM_SOURCE
         wp.save_project(path, project)
         check("版 2 の山数・室設定・面の割り当てが往復一致", wp.load_project(path) == project)
+        old = asdict(project)
+        del old["room"]["reflection_plane"], old["room"]["reflection_offset_mm"]
+        path.write_text(json.dumps({"version": 2, **old}), encoding="utf-8")
+        check("反射面のない版 2 は従来の楔先端", wp.load_project(path).room.reflection_plane == wp.TIP_PLANE)
+        project.room.reflection_plane = wp.CUSTOM_PLANE
+        project.room.reflection_offset_mm = "42.5"
+        wp.save_project(path, project)
+        check("任意反射面と小数 mm が往復一致", wp.load_project(path) == project)
     for invalid in ("0", "-1", "1.5"):
         try:
             wp.reflection_arguments(replace(single, ridges=invalid))
@@ -8941,6 +8949,53 @@ def test_wedge_room():
                   and np.allclose(first.deviations[0], second.deviations[0], atol=1e-12))
             check(f"床上音源と反射壁 1 面：4 経路の解析解に一致（{summation}）",
                   np.allclose(first.deviations[0][:, 0], 10*np.log10(total/direct), atol=1e-12))
+    # 一次反射だけを残し、直接音との干渉を解析解で検査。楔温度と室温を意図的に変える。
+    probe = wp.Project([single, reflecting], room=wp.RoomSettings(
+        room_kind=wp.ANECHOIC, face_keys={"X の低い壁": reflecting.key},
+        room_frequency=wp.ROOM_SINGLE, room_f_min="500", room_f_max="500",
+        reflection_order="1", traces=[1, 4], air_absorption=False,
+        room_temperature="32", reference=wp.DIRECT))
+    with patch.object(wa, "wedge_reflection", side_effect=lambda f, **kw:
+                      np.full_like(f, kw["flow_resistance"] == 7000)):
+        original = wr.calculate(probe)
+        probe.room.reflection_plane = wp.MID_PLANE
+        moved = wr.calculate(probe)
+    check("反射面を移しても音源・測点・評価範囲は楔先端基準のまま",
+          np.array_equal(original.geometry.source, moved.geometry.source)
+          and all(np.array_equal(a.points, b.points) and np.array_equal(a.evaluate, b.evaluate)
+                  for a, b in zip(original.geometry.traces, moved.geometry.traces)))
+    k = 2*np.pi*ab.exact_midband(original.frequencies)[0] / original.sound_speed
+    for i, trace in enumerate(original.geometry.traces):
+        r0 = trace.distances
+        r1 = np.linalg.norm(trace.points - [.6-3., 2.4, 2.], axis=1)
+        r2 = np.linalg.norm(trace.points - [.4-3., 2.4, 2.], axis=1)
+        def analytic(distance, phase_distance):
+            return 20*np.log10(abs(1 + r0/distance * np.exp(-1j*k*(phase_distance-r0))))
+        check(f"既定は楔先端の一次反射の解析解（{trace.name}）",
+              np.allclose(original.deviations[i][:, 0], analytic(r1, r1), atol=1e-11, rtol=0))
+        if i == 0:
+            check("垂直入射は経路増分 2d と位相進みが相殺し、距離減衰だけが変化",
+                  np.allclose(r2-r1, .2) and np.allclose(moved.deviations[i][:, 0],
+                                                         analytic(r2, r1), atol=1e-11, rtol=0))
+        else:
+            check("斜入射は 2d と経路増分が異なり位相差が残る",
+                  not np.allclose(analytic(r2, r1), analytic(r2, r2-.2))
+                  and np.allclose(moved.deviations[i][:, 0], analytic(r2, r2-.2), atol=1e-11, rtol=0))
+
+    # 直交する低い壁 2 面を反射率 1 とし、二次像 1 個を含む 4 経路を直接合成する。
+    probe.room.face_keys["Y の低い壁"] = reflecting.key
+    probe.room.reflection_order = "2"
+    with patch.object(wa, "wedge_reflection", side_effect=lambda f, **kw:
+                      np.full_like(f, kw["flow_resistance"] == 7000)):
+        twice = wr.calculate(probe)
+    trace = twice.geometry.traces[1]
+    paths = np.array([[3., 2.4, 2.], [-2.6, 2.4, 2.], [3., -2., 2.], [-2.6, -2., 2.]])
+    lengths = np.linalg.norm(trace.points[:, None, :] - paths, axis=2)
+    pressure = (np.exp(-1j*k*(lengths - [0., .2, .2, .4])) / lengths).sum(axis=1)
+    check("直交二面の二次反射は各面の位相進みを加えた解析解に一致",
+          np.allclose(twice.deviations[1][:, 0], 20*np.log10(abs(pressure)*trace.distances),
+                      atol=1e-11, rtol=0))
+
     # 天井も反射する場合：重なる像の対は必ず同じ位置で、床反射だけが 1 回違う（Excel 突き合わせで見つけた組み違いの再発防止）
     size, src = np.array([4., 3., 2.5]), np.array([1.3, 1.1, 0.])
     paired = True
@@ -8975,6 +9030,28 @@ def test_wedge_room():
     check("面別に旧 EXE の残存テーパと 1 山幅を反映",
           np.isclose(g.lower[0], .55) and np.isclose(g.lower[1], .3)
           and np.isclose(g.faces[0].args["width"], .2))
+    slab = wp.Condition(taper_length="0", base_length="80", air_length="10")
+    mixed = wp.Project([single, other, slab], room=wp.RoomSettings(
+        face_keys={"X の低い壁": other.key, "天井": slab.key}, reflection_plane=wp.MID_PLANE))
+    check("中央は面別の残存テーパの半分、平板と剛床は 0",
+          np.allclose(wr.geometry_for(mixed).offsets, [.225, .1, .1, .1, 0, 0]))
+    mixed.room.reflection_plane = wp.SHELL_PLANE
+    shell = wr.geometry_for(mixed)
+    check("躯体面は面別の全奥行き、反射箱は躯体内寸",
+          np.allclose(shell.offsets, [.55, .3, .3, .3, 0, .09])
+          and np.allclose(shell.reflection_lower, 0) and np.allclose(shell.reflection_upper, shell.shell))
+    mixed.room.reflection_plane = wp.CUSTOM_PLANE
+    mixed.room.reflection_offset_mm = "90"
+    check("任意は最薄面と同じ距離まで可、剛床は固定",
+          np.allclose(wr.geometry_for(mixed).offsets, [.09, .09, .09, .09, 0, .09]))
+    for value, reason in (("91", "天井"), ("-1", "0 mm 以上"), ("nan", "有限")):
+        mixed.room.reflection_offset_mm = value
+        try:
+            wr.geometry_for(mixed)
+        except ValueError as error:
+            check(f"任意 {value} mm は理由を付けて停止", reason in str(error))
+        else:
+            check(f"任意 {value} mm を拒否", False)
     project.room.room_f_max = "3150"
     try:
         wr.calculate(project)
@@ -9009,6 +9086,7 @@ def test_wedge_room():
             check("無響室に切り替えると室の中心と全 7 測線を初期選択",
                   project.room.source_mode == wp.ROOM_CENTER and project.room.traces == list(range(7)))
             panel.kind_inputs[wp.HEMI].click()
+            panel.inputs["reflection_plane"].setCurrentText(wp.MID_PLANE)
             panel.calculate_button.click()
             loop = QEventLoop()
             panel.thread.finished.connect(loop.quit)
@@ -9043,6 +9121,10 @@ def test_wedge_room():
             check("平面・断面入りの帳票に最大偏差と指定範囲への未到達を表示",
                   len(figure.axes) >= 4 and len(tables[-1].get_celld()) == 6 * 5
                   and any("未到達の測線" in t.get_text() for t in figure.texts))
+            check("帳票に面別の反射面、平面・断面の破線、中央の定義を表示",
+                  any("楔中央（d = X低 0、X高 100" in c.get_text().get_text() for c in tables[0].get_celld().values())
+                  and sum(p.get_linestyle() == "--" for ax in figure.axes for p in ax.patches) == 2
+                  and any("残存テーパの中間" in t.get_text() for t in figure.texts))
             window._step_preview(1)
             graphs = window.preview.canvas.figure.axes
             check("逆二乗の帯域別グラフは距離軸を揃え、赤破線と成立範囲までの許容線を表示",
@@ -9107,6 +9189,10 @@ def test_wedge_room():
                     summary = book["最大偏差と許容"]
                     with next(Path(folder).glob("*.csv")).open(encoding="utf-8-sig", newline="") as handle:
                         exported = list(csv.reader(handle))
+                    plane_row = next(row for row in exported if row and row[0] == "反射面")
+                    check("Excel・CSV の計算条件に反射面と面別距離を同じ値で出力",
+                          "楔中央（d = X低 0、X高 100" in plane_row[1]
+                          and tuple(plane_row) in list(book["計算条件"].values))
                     check("Excel・CSV の最大偏差に実評価範囲・数値の点数・未到達・横並びの帯域",
                           [summary.cell(11, col).value for col in (3, 4, 5)] == [expected[0], 3, expected[2]]
                           and summary["F1"].value == "dL_63Hz"
@@ -9135,6 +9221,16 @@ def test_wedge_room():
                 check("古い PNG の削除を承認すると超過ページだけが削除される",
                       question.call_count == 2 and all(not path.exists() for path in stale)
                       and unrelated.read_bytes() == b"old" and current_png.exists())
+            offset = panel.inputs["reflection_offset_mm"]
+            check("楔中央では任意距離を無効化", not offset.isEnabled())
+            panel.inputs["reflection_plane"].setCurrentText(wp.CUSTOM_PLANE)
+            window.redraw_preview()
+            check("反射面変更で結果・出力を無効化し任意距離を有効化",
+                  offset.isEnabled() and panel.current_result is None and not window.pages
+                  and not window.export_button.isEnabled())
+            key = wr.calculation_key(project)
+            offset.setText("15")
+            check("任意距離も結果照合に含める", key != wr.calculation_key(project))
             panel.inputs["evaluation_range"].setText("1.5")
             window.redraw_preview()
             check("逆二乗の入力変更後は古いと表示しプレビューと出力を停止",

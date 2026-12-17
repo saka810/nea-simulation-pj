@@ -172,6 +172,8 @@ class RoomPage(QWidget):
         self.add_input(form, "source_mode", (model.FLOOR_CENTER, model.ROOM_CENTER, model.CUSTOM_SOURCE))
         for axis in "xyz":
             self.add_input(form, f"source_{axis}", step=100)
+        self.add_input(form, "reflection_plane", model.REFLECTION_PLANES)
+        self.add_input(form, "reflection_offset_mm", step=10)
         self.add_input(form, "reflection_order", integer=True)
         self.add_input(form, "summation", (model.COMPLEX_SUM, model.ENERGY_SUM))
         self.add_input(form, "room_frequency", (model.BAND, model.ROOM_SINGLE))
@@ -289,6 +291,7 @@ class RoomPage(QWidget):
         self.window._touch()
 
     def settings_changed(self):
+        self.inputs["reflection_offset_mm"].setEnabled(self.settings.reflection_plane == model.CUSTOM_PLANE)
         custom = self.settings.source_mode == model.CUSTOM_SOURCE
         for axis in "xyz":
             for control in (self.labels[f"source_{axis}"], self.rows[f"source_{axis}"]):
@@ -330,7 +333,7 @@ class RoomPage(QWidget):
         self.canvas.setMinimumHeight(max(350, 145*rows + 30))
         self.result_trace.setVisible(showing_result and result is not None)
         self.table.setVisible(showing_result and result is not None)
-        self.note.setText(" ".join(room.NOTES[:2]))
+        self.note.setText(" ".join(room.notes(self.settings)[:2]))
         try:
             geometry = result.geometry if result else room.geometry_for(self.window.project)
             self.dimensions.setText("楔先端間　" + " × ".join(f"{v*1000:g}" for v in geometry.size) + " mm")
@@ -357,7 +360,7 @@ class RoomPage(QWidget):
                     "表の着色は許容偏差の超過を示します（参考）。",
                     f"指定の成立範囲 {boundary:g} m に未到達の測線　" + "、".join(short) if short else ""))))
             else:
-                self.note.setText("\n".join(filter(None, (warnings, *room.NOTES[:2]))))
+                self.note.setText("\n".join(filter(None, (warnings, *room.notes(self.settings)[:2]))))
         except ValueError as error:
             self.dimensions.setText(str(error))
             self.figure.text(.5, .5, "室の入力を確認してください", ha="center")

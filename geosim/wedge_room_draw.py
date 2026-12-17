@@ -6,11 +6,13 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 
 from wedge_absorber import _taper_fraction
+from wedge_project import TIP_PLANE
 from wedge_room import TRACE_NAMES
 
 
 COLORS = ("#087b78", "#76339d", "#286b24", "#155db8", "#ab2973", "#3c4550", "#416900")
 FILL, INK, TIP = "#e2c89a", "#5a4220", "#b43832"
+REFLECTION = "#1256b0"
 FLOOR = "#e5eaed"
 MAX_DRAW_RIDGES = 15000
 
@@ -94,8 +96,11 @@ def _legend(fig, box, geometry, compact):
     handles = [Line2D([], [], color=COLORS[t.index], lw=1.5, label=t.name) for t in geometry.traces]
     handles += [Line2D([], [], color=TIP, marker="o", lw=0, label="音源"),
                 Line2D([], [], color=TIP, ls="-.", lw=1, label="楔先端")]
+    if geometry.reflection_plane != TIP_PLANE:
+        handles.append(Line2D([], [], color=REFLECTION, ls="--", lw=.8, label="反射面"))
     fig.legend(handles=handles, loc="lower center", bbox_to_anchor=_box(box, 0, 0, 1, .18),
-               ncols=3, frameon=False, fontsize=6 if compact else 8, columnspacing=1.0)
+               ncols=4 if len(handles) > 9 else 3, frameon=False,
+               fontsize=6 if compact else 8, columnspacing=1.0)
 
 
 def _arrows(ax, geometry, project, *, compact=False):
@@ -151,6 +156,10 @@ def _section(ax, geometry, *, plan, compact):
     _strip(ax, (0, height), (1, 0), (0, -1), x, faces[axis*2+1], 0)
     ax.add_patch(Rectangle((lo[0], lo[axis]), hi[0]-lo[0], hi[axis]-lo[axis],
                            fill=False, linewidth=.85, ls="-.", edgecolor=TIP, zorder=4))
+    if geometry.reflection_plane != TIP_PLANE:
+        low, high = geometry.reflection_lower, geometry.reflection_upper
+        ax.add_patch(Rectangle((low[0], low[axis]), high[0]-low[0], high[axis]-low[axis],
+                               fill=False, linewidth=.75, ls="--", edgecolor=REFLECTION, zorder=5))
     size_label = f"躯体内寸 {x*1000:g} × {height*1000:g} mm"
     ax.text(x/2, -thickness*1.45, size_label, ha="center", va="top", fontsize=6 if compact else 8)
     ax.set(xlim=(-3*thickness, x+3*thickness), ylim=(-3.5*thickness, height+2*thickness), aspect="equal")

@@ -5,7 +5,7 @@ import csv
 import numpy as np
 
 import wedge_project as model
-from wedge_room import NOTES, TRACE_NAMES
+from wedge_room import notes, TRACE_NAMES
 from wedge_room_draw import BANDS_PER_PAGE, deviation_legend, draw_deviation_grid, draw_room
 from wedge_absorber import BAND_SAMPLE_COUNT
 
@@ -33,6 +33,12 @@ def _mm(values):
     return " × ".join(f"{v*1000:g}" for v in values)
 
 
+def _reflection_row(geometry):
+    names = ("X低", "X高", "Y低", "Y高", "床", "天井")
+    values = "、".join(f"{name} {d*1000:.10g}" for name, d in zip(names, geometry.offsets))
+    return "反射面", f"{geometry.reflection_plane}（d = {values} mm）"
+
+
 def specifications(result):
     g, r = result.geometry, result.settings
     rows = [
@@ -45,6 +51,7 @@ def specifications(result):
         ("基準・周波数", f"{r.reference}・{r.room_frequency} {result.frequencies[0]:g}〜{result.frequencies[-1]:g} Hz"),
         ("温度・湿度・空気吸収", f"{r.room_temperature} ℃・{r.humidity} %・{'あり' if r.air_absorption else 'なし'}"),
         ("音速 [m/s]", f"{result.sound_speed:.3f}"),
+        _reflection_row(g),
         ("測定／成立範囲 [m]", f"{r.measurement_range}／{r.evaluation_range}（始点・刻み 0.1 m）"),
     ]
     for name, face in zip(model.FACE_NAMES, g.faces):
@@ -65,7 +72,7 @@ def tables(result):
     settings.extend([["周波数の入力下限 [Hz]", float(r.room_f_min)],
                      ["周波数の入力上限 [Hz]", float(r.room_f_max)],
                      ["帯域内の計算点数", BAND_SAMPLE_COUNT if r.room_frequency == model.BAND else 1]])
-    for i, note in enumerate(NOTES, 1):
+    for i, note in enumerate(notes(r), 1):
         settings.append([f"注記 {i}", note])
     for trace, delta, maximum in zip(result.geometry.traces, result.deviations, result.maximum):
         deviations.extend([trace.name, round(float(r), 10), *map(float, point*1000), bool(ok), *map(float, row)]
@@ -79,7 +86,8 @@ def tables(result):
                          f"{trace.distances[0]:g}〜{trace.distances[-1]:g}"])
         if trace.warning:
             settings.append([f"{trace.name}の範囲調整", trace.warning])
-    for face_name, face in zip(model.FACE_NAMES, result.geometry.faces):
+    for face_name, face, d in zip(model.FACE_NAMES, result.geometry.faces, result.geometry.offsets):
+        settings.append([f"{face_name}　反射面の距離 d [mm]", float(d*1000)])
         if face:
             for label, key, scale in (("残存テーパ [mm]", "taper_length", 1000),
                                       ("ベース [mm]", "base_length", 1000),
@@ -184,8 +192,13 @@ def _draw_overview(fig, doc, result, report):
         ("音源 X・Y・Z [mm]", f"{r.source_mode}　{_mm(g.source)}"),
         ("測定方向", directions),
         ("対象帯域", f"{r.room_frequency}　{result.frequencies[0]:g}〜{result.frequencies[-1]:g} Hz"),
+        _reflection_row(g),
         ("測定／成立範囲 [m]", f"{r.measurement_range}／{r.evaluation_range}"),
     ]
+    # 小数の桁数が多い場合も面名と距離が離れない位置で折り返す。
+    for i, (label, value) in enumerate(settings):
+        if label == "反射面" and len(value) > 60:
+            settings[i] = (label, value.replace("、Y高", "、\nY高"))
     ax = fig.add_axes((.07, .682, .86, .172))
     ax.axis("off")
     table = ax.table(cellText=settings, cellLoc="left", colWidths=(.25, .75), bbox=(0, 0, 1, 1))
@@ -194,7 +207,7 @@ def _draw_overview(fig, doc, result, report):
         cell.set_fontsize(min(doc.font_size, 8))
         cell.set_linewidth(.4)
         cell.PAD = .04
-        if row == 5 and len(direction_names) > 4:
+        if "\n" in settings[row][1]:
             cell.set_height(cell.get_height()*1.65)
         if col == 0:
             cell.set_facecolor("#edf1f5")
@@ -203,7 +216,8 @@ def _draw_overview(fig, doc, result, report):
     top = .397
     fig.text(.5, .658, "図-1  平面・断面（矢印は測定方向の投影）", ha="center", fontsize=doc.font_size)
     draw_room(fig, g, box=(.065, .443, .87, .198), compact=True, side_by_side=True)
-    fig.text(.5, .429, "※吸音材の割り付けはイメージです。", ha="center", fontsize=7)
+    fig.text(.5, .429, "※吸音材の割り付けはイメージです。d は楔先端から躯体側への距離。"
+             "楔中央は残存テーパの中間（平板は 0 mm）。", ha="center", fontsize=7)
     fig.text(.5, .409, "表-2  最大 |ΔL| [dB]（着色は許容超過・参考）", ha="center", fontsize=doc.font_size)
     n_bands = len(result.frequencies)
     blocks = np.array_split(np.arange(n_bands), (n_bands + 12)//13)

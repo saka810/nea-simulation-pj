@@ -1,4 +1,4 @@
-"""直方体の楔先端面で反射させる逆二乗計算。座標と距離の内部単位は m。"""
+"""直方体の反射面を選べる逆二乗計算。座標と距離の内部単位は m。"""
 
 from dataclasses import asdict, dataclass, replace
 from itertools import product
@@ -19,12 +19,19 @@ TARGETS = np.array(((.5, 1, .5), (1, .5, .5), (.5, 1, 1), (1, .5, 1),
 CLEARANCE = STEP = .1
 MAX_ORDER = 10
 NOTES = ("斜め入射にも垂直入射の複素反射率を使用します（寺尾ら 2002 では 30° 以下で大差なし）。",
-         "位相の基準面は楔先端です。各条件の「位相の基準面」は使いません。",
+         "位相の基準面は{plane}です。各条件の「位相の基準面」は使いません。",
          "半無響室の床上音源は、重なる像の対を低い方の反射次数で判定し、両方を採用します。",
          "許容偏差は JIS Z 8732 の値を使った参考評価です。",
          "社内 Excel は反射 3 次（直接音込み 63 像）・楔先端間の直接入力・全面同じ材料の旧 EXE の反射率と位相を使用。",
          "旧 EXE の位相は ±π/2 に折り返されます。本計算は楔先端での複素反射率を面ごとに求めます。",
          "社内 Excel は音速 340 m/s・空気吸収なし・直接音基準で、半無響の床の像を省きます。")
+
+
+def notes(room):
+    plane = room.reflection_plane
+    if plane == model.CUSTOM_PLANE:
+        plane = f"任意（楔先端から躯体側へ {room.reflection_offset_mm} mm）"
+    return tuple(note.format(plane=plane) for note in NOTES)
 
 
 @dataclass
@@ -72,6 +79,16 @@ class Geometry:
     source: np.ndarray
     faces: tuple
     traces: list[Trace]
+    reflection_plane: str
+    offsets: np.ndarray  # FACE_NAMES 順。先端から躯体側へ正 [m]
+
+    @property
+    def reflection_lower(self):
+        return self.lower - self.offsets[::2]
+
+    @property
+    def reflection_upper(self):
+        return self.upper + self.offsets[1::2]
 
     @property
     def size(self):
@@ -112,6 +129,30 @@ def calculation_key(project):
         if c is not None else None for c in assigned_conditions(project)]
 
 
+def reflection_offsets(room, faces):
+    plane = room.reflection_plane
+    if plane not in model.REFLECTION_PLANES:
+        raise ValueError(f"反射面の指定が不明です（{plane}）")
+    offsets = np.zeros(len(faces))
+    if plane == model.CUSTOM_PLANE:
+        d = number(room.reflection_offset_mm, "反射面の距離 [mm]") / 1000
+        if d < 0:
+            raise ValueError("反射面の距離は 0 mm 以上にしてください")
+    for i, face in enumerate(faces):
+        if face is None:
+            continue
+        if plane == model.MID_PLANE:
+            offsets[i] = face.args["taper_length"] / 2
+        elif plane == model.SHELL_PLANE:
+            offsets[i] = face.depth
+        elif plane == model.CUSTOM_PLANE:
+            if d > face.depth + 1e-12:
+                raise ValueError(f"{model.FACE_NAMES[i]}の奥行きは {face.depth*1000:g} mm です。"
+                                 f"反射面の距離 {d*1000:g} mm が超えています")
+            offsets[i] = min(d, face.depth)
+    return offsets
+
+
 def geometry_for(project):
     room = project.room
     shell = np.array([number(getattr(room, f"room_{axis}"), f"躯体内寸 {axis.upper()}")
@@ -146,7 +187,8 @@ def geometry_for(project):
     traces = make_traces(room, lower, upper, source)
     if np.any(source >= upper) or np.any(source[:2] <= lower[:2]) or (not hemi and source[2] <= lower[2]):
         raise ValueError("音源を楔先端の面より室内側に置いてください")
-    return Geometry(shell, lower, upper, source, tuple(faces), traces)
+    return Geometry(shell, lower, upper, source, tuple(faces), traces, room.reflection_plane,
+                    reflection_offsets(room, faces))
 
 
 def make_traces(room, lower, upper, source):
@@ -191,7 +233,7 @@ def make_traces(room, lower, upper, source):
 
 
 def images(source, size, order, *, floor_source=False):
-    """先端間の低い角を原点に、像の座標と各面の反射回数を返す。直接音が先頭。"""
+    """反射面の箱の低い角を原点に、像の座標と各面の反射回数を返す。直接音が先頭。"""
     cells = [(0, 0, 0)]
     axis = range(-order, order + 1)
     # z＝0 の音源では鉛直添字 2m−1 と 2m（高さ +2mL）、−2m と −2m−1（高さ −2mL）、0 と −1 が重なり、
@@ -291,15 +333,21 @@ def calculate(project):
             except (ValueError, ArithmeticError, np.linalg.LinAlgError) as error:
                 raise ValueError(f"{face.condition.name}（{model.FACE_NAMES[index]}）の反射率計算で停止しました。{error}") from error
         coefficients[:, index] = cache[key]
-    source = geometry.source - geometry.lower
+        # 室内伝搬と同じ波数で、垂直入射時の往復経路増分 2d の位相遅れを相殺する。
+        d = geometry.offsets[index]
+        if d:
+            coefficients[:, index] *= np.exp(4j * np.pi * frequencies * d / air.sound_velocity)
+    origin = geometry.reflection_lower
+    source = geometry.source - origin
     floor_source = hemi and source[2] == 0.
-    positions, counts = images(source, geometry.size, order, floor_source=floor_source)
+    positions, counts = images(source, geometry.reflection_upper - origin, order,
+                               floor_source=floor_source)
     coherent = room.summation == model.COMPLEX_SUM
     spectra = path_spectra(frequencies, coefficients, counts, air,
                            coherent=coherent, absorb=room.air_absorption)
     deviations, maximum = [], []
     for trace in geometry.traces:
-        points = trace.points - geometry.lower
+        points = trace.points - origin
         ranges = np.linalg.norm(points[:, None, :] - positions, axis=2)
         power, direct = pressure_energy(ranges, *spectra, coherent=coherent)
         # 床上の音源では直接像と 1 次床像が同じ位置。半自由音場の基準にも両方を含める。

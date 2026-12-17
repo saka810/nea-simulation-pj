@@ -35,6 +35,7 @@ ROOM_CENTER, FLOOR_CENTER, CUSTOM_SOURCE = "室の中心", "床の中心", "任�
 COMPLEX_SUM, ENERGY_SUM = "複素和", "エネルギー和"
 ROOM_SINGLE = "単一周波数（1/3 中心）"
 LEAST_SQUARES, DIRECT = "最小二乗", "直接音"
+REFLECTION_PLANES = TIP_PLANE, MID_PLANE, SHELL_PLANE, CUSTOM_PLANE = ("楔先端", "楔中央", "躯体面", "任意")
 FACE_NAMES = ("X の低い壁", "X の高い壁", "Y の低い壁", "Y の高い壁", "床", "天井")
 
 
@@ -108,6 +109,8 @@ class RoomSettings:
     measurement_range: str = "3.0"
     evaluation_range: str = "2.0"
     reference: str = LEAST_SQUARES
+    reflection_plane: str = TIP_PLANE
+    reflection_offset_mm: str = "0"
 
     def __post_init__(self):
         hemi = self.room_kind == HEMI
@@ -226,6 +229,7 @@ def load_project(path):
     room = project.room
     if (room.room_kind not in (HEMI, ANECHOIC)
             or room.source_mode not in (ROOM_CENTER, FLOOR_CENTER, CUSTOM_SOURCE)
+            or room.reflection_plane not in REFLECTION_PLANES
             or room.summation not in (COMPLEX_SUM, ENERGY_SUM)
             or room.room_frequency not in (BAND, ROOM_SINGLE)
             or room.reference not in (LEAST_SQUARES, DIRECT)
