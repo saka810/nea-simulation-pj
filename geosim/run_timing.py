@@ -155,11 +155,14 @@ class Estimate:
         return rows
 
 
-def _efficiency(previous, workers, receivers):
+def _efficiency(previous, workers, receivers, backend="Python"):
     if workers == 1:
         return 1.0, ""
     try:
-        if (previous.get("PC 名") == platform.node()
+        # ★前回と追跡の実装が違えば並列の伸びも違うので使わない（「本追跡の実装」の行が無い
+        #   昔の計算情報は従来の追跡）
+        if (previous.get("本追跡の実装", "Python") == backend
+                and previous.get("PC 名") == platform.node()
                 and int(previous["使ったコア数"]) == workers
                 and int(previous["概算の受音判定点数（音源あたり）"]) == receivers
                 and int(previous["追跡の実行回数"]) == int(previous["音源数"])):
@@ -178,12 +181,23 @@ def _efficiency(previous, workers, receivers):
     #   12 コア 5.8 倍・24 コア 4.4 倍。ネアシムと無関係な単純計算でもこの PC は
     #   12 個同時で 6〜7.5 倍までしか伸びない（性能コア 8 ＋効率コア 8）。
     #   そこで「コア数 × 0.9、ただし 5.5 倍まで」とする。PC が違えば上限も違うので暫定
+    if backend == "Numba":
+        # 2026-12-21、HBN230137（Core i7-12700・物理 12 コア・論理 20）、川崎アリーナ 431 パッチ・
+        # 40 万本の実測。スレッドで回すので親プロセスの 1 コア処理が残りにくい：
+        # 2 スレッド 1.97 倍・5 で 4.64 倍・10 で 8.17 倍・14 で 9.18 倍・20 で 11.0 倍。
+        # 追跡のあと Python のリストへ直す部分は 1 スレッドなので控えめに「× 0.8、8 倍まで」。暫定
+        speedup = min(0.8 * workers, 8.0)
+        return speedup / workers, f"、並列の伸びは暫定 {speedup:.1f} 倍"
     speedup = min(0.9 * workers, 5.5)
     return speedup / workers, f"、並列の伸びは暫定 {speedup:.1f} 倍"
 
 
-def estimate(project, sources, pairs, info_file, *, sample=None, workers=1, receivers=0):
-    """対象モデルの試し追跡と、利用できる前回の計算情報から秒数を見積もる。"""
+def estimate(project, sources, pairs, info_file, *, sample=None, workers=1, receivers=0,
+             backend="Python"):
+    """対象モデルの試し追跡と、利用できる前回の計算情報から秒数を見積もる。
+
+    `backend` は本追跡に使う実装（"Python"／"Numba"）。試し追跡も同じ実装で測ったものを渡す。
+    """
     previous = _previous(project, info_file)
     if project.direct_only:
         try:
@@ -202,7 +216,7 @@ def estimate(project, sources, pairs, info_file, *, sample=None, workers=1, rece
 
     seconds_per_ray, segments = sample
     serial = seconds_per_ray * project.rays * sources
-    efficiency, basis = _efficiency(previous, workers, receivers)
+    efficiency, basis = _efficiency(previous, workers, receivers, backend)
     trace = serial / (workers * efficiency)
     rest = None
     try:

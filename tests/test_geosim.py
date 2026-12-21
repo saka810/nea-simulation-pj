@@ -10278,11 +10278,14 @@ def test_shared_ray_method():
         dxf.write_bytes(b"\n".join(lines) + b"\n")
         p.dxf, p.source, p.receiver = str(dxf), None, None
         p.calc_method, p.source_combination = "both", "個別のみ"
-        with redirect_stdout(StringIO()), patch.object(lr, "loop", wraps=lr.loop) as trace:
+        # ★共有追跡は Numba 版が入っていればそちらを通る（2026-12-21）。どちらを通っても数える
+        import numba_trace as nt
+        with redirect_stdout(StringIO()), patch.object(lr, "loop", wraps=lr.loop) as trace, \
+                patch.object(nt, "loop", wraps=nt.loop) as fast:
             rp.run(p, verbose=False, make_figures=False)
-            calls = trace.call_count
+            calls = trace.call_count + fast.call_count
             rp.run(p, verbose=False, make_figures=False)
-            reused_calls = trace.call_count
+            reused_calls = trace.call_count + fast.call_count
         check("両方・2 音源×2 受音点で追跡を音源ごとに 1 回共有し、再計算は経路を再利用",
               calls == reused_calls == 2)
         root = Path(p.path(pj.RESULT_DIR))
@@ -11624,6 +11627,166 @@ def test_underlay_filter():
         check("視点を置けないときは理由を告げて止まる", "視点を置けません" in str(error))
 
 
+def test_numba_trace():
+    print("\n[96] Numba の共有追跡（従来の追跡とビット単位で同じ・切り替え・再利用）")
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import numba_trace as nt
+    import project as pj
+    import run_project as rp
+    import run_timing as rt
+    from ray_recorder import RayRecorder
+
+    if not nt.available(verbose=False):
+        check("Numba が入っている（`pip install -r requirements.txt`）", False,
+              "無くても計算は従来の追跡で動くが、照合はできない")
+        return
+
+    box = rd.read_model(TEST_DXF, verbose=False).mesh                       # 2×3×1 m の箱
+    opened = rd.read_model(os.path.join(ROOT, "test2.dxf"), verbose=False).mesh   # 開いたモデル
+    source = np.array([0.45, 1.02, 0.48])
+    receivers = np.array([[1., 1., .5], [.6, 2.5, .25], [.25, .75, .3]])
+    # 軸に平行な音線（箱の木で 1/0 が出る）と、角・辺へ向かう同点の音線を混ぜる
+    dirs = np.vstack((np.eye(3), -np.eye(3), sr.soundray_generator(573)))
+
+    def same(mesh, nref, radius, *, length=None, both=False, incoming=True, recorder=False,
+             workers=3, receive_hits=True, start=source):
+        def run(fn, threads):
+            stats = {}
+            log = RayRecorder(total_rays=len(dirs), max_rays=7) if recorder else None
+            with redirect_stdout(StringIO()):
+                result = fn(start, receivers, dirs, nref, mesh, radius, ray_chunk=127,
+                            max_length=length, two_sided=both, workers=threads,
+                            receive_hits=receive_hits, arrival_directions=incoming,
+                            recorder=log, stats=stats)
+            return result, stats, log.summary() if log is not None else None
+
+        expected, counts, summary = run(lr.loop, 1)
+        actual, stats, recorded = run(nt.loop, workers)
+        if stats != counts or recorded != summary:
+            return False, 0
+        if not receive_hits:
+            return actual == expected, sum(map(len, expected))
+        ok = actual[0] == expected[0] and len(actual[1]) == len(receivers)
+        for ref, got in zip(expected[1], actual[1]):
+            for name in ("ray_id", "distance", "chord", "direction"):
+                a, b = getattr(got, name), getattr(ref, name)
+                ok = ok and ((a is None and b is None) or np.array_equal(a, b))
+        return ok, sum(map(len, expected[0]))
+
+    for name, args, options in (
+            ("反射面の並び・距離・球内距離・入射方向・打ち切り本数・軌跡", (box, 34, .23),
+             dict(length=16., recorder=True)),
+            ("直接音だけ（反射 0 回・入射方向なし）", (box, 0, .25), dict(length=.3, incoming=False, workers=1)),
+            ("両面判定と、入れ物が足りないときのやり直し", (box, 14, 4.), dict(both=True)),
+            ("面が 1 枚だけ（壁に当たらず抜ける音線）", (box[:1], 8, .32), dict(length=7.)),
+            ("履歴だけ（受音情報なし）", (box, 8, .25), dict(receive_hits=False)),
+            ("開いたモデル（9 角形＋壁 2 面）", (opened, 12, .4),
+             dict(length=40., start=np.mean([f.vertexes for f in opened], axis=(0, 1))
+                  + np.array([.11, .07, .23])))):
+        ok, count = same(*args, **options)
+        check(f"従来の追跡と一致: {name}", ok and count > 0, f"受音 {count} 件")
+
+    try:
+        with redirect_stdout(StringIO()):
+            nt.loop(source, receivers, [[0, 0, 0]], 8, box, .3)
+        check("長さ 0 の音線は理由を告げて止まる", False)
+    except ValueError as error:
+        check("長さ 0 の音線は理由を告げて止まる", "不正" in str(error))
+
+    # ── どの実装を使うか
+    flagged = SimpleNamespace(_keep_ray_hits=True)
+    with patch.dict(os.environ, GEOSIM_CPP_TRACE="0", GEOSIM_NUMBA_TRACE="1"):
+        check("通常の複数受音点は Numba を使う", rp._shared_trace_backend(flagged) == "Numba")
+        check("格子・開口・直接音のみは従来の追跡",
+              rp._shared_trace_backend(SimpleNamespace(_keep_ray_hits=False)) == "Python")
+        log = StringIO()
+        with patch.object(nt, "_IMPORT_ERROR", ImportError("試験用")), \
+                patch.object(nt, "_told", False), redirect_stdout(log):
+            fallback = rp._shared_trace_backend(flagged)
+            rp._shared_trace_backend(flagged)
+        check("Numba を読み込めなければ理由を 1 回告げて従来の追跡に戻る",
+              fallback == "Python" and log.getvalue().count("従来の追跡を使います") == 1)
+    with patch.dict(os.environ, GEOSIM_CPP_TRACE="0", GEOSIM_NUMBA_TRACE="0"):
+        check("GEOSIM_NUMBA_TRACE=0 で従来の追跡に戻せる", rp._shared_trace_backend(flagged) == "Python")
+    with patch.dict(os.environ, GEOSIM_CPP_TRACE="1", GEOSIM_NUMBA_TRACE="1"):
+        check("GEOSIM_CPP_TRACE=1 を明示したときだけ C++", rp._shared_trace_backend(flagged) == "C++")
+
+    # ── 時間の見積もり：同じ実装で測り、前回の実装が違えば並列効率を引き継がない
+    faces = mm.collision_arrays(box)
+    seconds, segments = nt.timed_sample(source, receivers, sr.soundray_generator(512), 20, box,
+                                        faces, .25, 12.)
+    check("試し追跡は 1 本あたりの秒数と区間数を返す", 0 < seconds < 1 and 1 <= segments <= 21,
+          f"{seconds * 1e6:.1f} μs/本、{segments:.1f} 区間/本")
+    import platform
+    previous = {"PC 名": platform.node(), "使ったコア数": "4", "概算の受音判定点数（音源あたり）": "3",
+                "追跡の実行回数": "1", "音源数": "1", "追跡の直列換算 [s]": "8", "追跡 [s]": "4"}
+    check("前回が従来の追跡なら、その並列効率を Numba の見積もりに使わない",
+          rt._efficiency(previous, 4, 3, "Python")[0] == 0.5
+          and rt._efficiency(previous, 4, 3, "Numba")[0] == 0.8
+          and rt._efficiency(dict(previous, **{"本追跡の実装": "Numba"}), 4, 3, "Numba")[0] == 0.5)
+
+    # ── プロジェクトとして回す：結果ファイルが従来の追跡と同じ・保存した経路から再開できる
+    with TemporaryDirectory() as root:
+        lines = Path(TEST_DXF).read_bytes().splitlines()
+        at = next(i for i, line in enumerate(lines) if line.strip() == b"POINT") - 1
+        lines[at:at] = b"0 POINT 8 rec 10 1350 20 2100 30 450".split()
+        projects = {}
+        for name, switch in (("Numba", "1"), ("Python", "0")):
+            folder = Path(root, name)
+            folder.mkdir()
+            dxf = folder / "箱.dxf"
+            dxf.write_bytes(b"\n".join(lines) + b"\n")
+            projects[name] = p = pj.Project(str(folder), dxf=str(dxf), rays=600, nref=16, radius=.28,
+                                            max_time=.07, cpu_mode="manual", cpu_count=1,
+                                            calc_method="both", raylog_max_rays=7)
+            with patch.dict(os.environ, GEOSIM_CPP_TRACE="0", GEOSIM_NUMBA_TRACE=switch), \
+                    redirect_stdout(StringIO()):
+                rp.run(p, verbose=False, make_figures=False)
+        info = {name: rp.saved_info(p) for name, p in projects.items()}
+        check("計算情報に本追跡の実装を残す",
+              info["Numba"].get("本追跡の実装") == "Numba" and info["Python"].get("本追跡の実装") == "Python")
+        check("概算も出ている（Numba でも見積もりを省かない）", "概算 [s]" in info["Numba"])
+
+        def result_files(p, pattern):
+            base = Path(p.result_dir())
+            return {f.relative_to(base).as_posix(): f for f in base.rglob(pattern)}
+
+        differing = []
+        left, right = (result_files(projects[n], "*.npz") for n in ("Numba", "Python"))
+        for key in sorted(set(left) | set(right)):
+            if key not in left or key not in right:
+                differing.append(key)
+                continue
+            with np.load(left[key], allow_pickle=False) as a, np.load(right[key], allow_pickle=False) as b:
+                if set(a.files) != set(b.files) or any(
+                        a[k].dtype != b[k].dtype or not np.array_equal(a[k], b[k], equal_nan=a[k].dtype.kind == "f")
+                        for k in a.files):
+                    differing.append(key)
+        check("保存した経路（npz）が従来の追跡とすべて同じ", len(left) >= 4 and not differing,
+              f"{len(left)} ファイル" + (f" / 相違 {differing[:3]}" if differing else ""))
+        left, right = (result_files(projects[n], "*.wav") for n in ("Numba", "Python"))
+        check("可聴化の波形（wav）が従来の追跡とすべて同じ",
+              len(left) > 0 and set(left) == set(right)
+              and all(left[k].read_bytes() == right[k].read_bytes() for k in left), f"{len(left)} ファイル")
+
+        p = projects["Numba"]
+        p.calc_method = "image"
+        with patch.dict(os.environ, GEOSIM_CPP_TRACE="0", GEOSIM_NUMBA_TRACE="1"), \
+                patch.object(nt, "loop", side_effect=AssertionError("不要な追跡")), \
+                patch.object(lr, "loop", side_effect=AssertionError("不要な追跡")), \
+                redirect_stdout(StringIO()):
+            rp.run(p, verbose=False, make_figures=False)
+        again = rp.saved_info(p)
+        check("Numba で保存した経路から、追跡なしで再計算できる",
+              again.get("追跡の実行回数") == "0" and again.get("経路再利用の組数") == "2",
+              f"追跡 {again.get('追跡の実行回数')} 回 / 再利用 {again.get('経路再利用の組数')} 組")
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -11664,7 +11827,7 @@ def main():
                test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope,
                test_ray_ir_low_frequency, test_ray_ir_dense_after_direct, test_ray_source_mix,
                test_ray_sti, test_ray_direct, test_ray_grid, test_ray_conditions,
-               test_face_builder, test_snap_tools, test_underlay_filter):
+               test_face_builder, test_snap_tools, test_underlay_filter, test_numba_trace):
         fn()
 
     failed = [name for name, ok in _results if not ok]

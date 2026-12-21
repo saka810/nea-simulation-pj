@@ -16,9 +16,11 @@ idna==3.18
 imageio-ffmpeg==0.6.0
 imageio==2.37.4
 kiwisolver==1.5.0
+llvmlite==0.50.0
 markdown-it-py==4.2.0
 matplotlib==3.10.9
 mdurl==0.1.2
+numba==0.68.1
 numpy==2.2.6
 openpyxl==3.1.5
 packaging==26.3

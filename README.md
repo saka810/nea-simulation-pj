@@ -309,9 +309,30 @@ python procedure.py ..\test.dxf --absorption ..\absorption.csv --absorption-kind
 `結果/recN/` に受音点ごとの CSV、`結果/` 直下に受音点に依らないものが入り、
 あわせて `図/recN/` に PNG が出る。名前の頭にはプロジェクト名が付く）
 
+### 音線追跡の高速化（Numba。既定）
+
+通常の受音点が複数ある計算では、追跡を Numba 版（`geosim/numba_trace.py`）で行う。
+`pip install -r requirements.txt` で入る `numba` があれば自動で使い、追加の操作は要らない。
+結果は従来の追跡とビット単位で同じ（`tests\test_geosim.py` の試験 [96]）。
+初回だけ変換に数秒かかり、2 回目以降は保存した変換結果（`geosim/__pycache__`）を使う。
+Numba が無い環境では、その旨を表示して従来の追跡で計算する（結果は同じで、時間がかかる）。
+単一受音点、受音点格子、開口、反射上限・音線数を決める試し追跡、音線エコーグラムは従来どおり。
+
+従来の追跡に戻して比べたいときは、環境変数 `GEOSIM_NUMBA_TRACE` を `0` にする。
+どちらで追跡したかは計算情報 CSV の「本追跡の実装」に残る。
+
+```powershell
+$env:GEOSIM_NUMBA_TRACE = '0'
+try {
+    .venv\Scripts\python.exe geosim\run_project.py "C:\...\プロジェクト" --no-figures
+} finally {
+    Remove-Item Env:GEOSIM_NUMBA_TRACE
+}
+```
+
 ### C++ で複数受音点の共有追跡を行う（任意）
 
-既定の Python 版はそのまま使える。C++ 版は、通常の受音点が複数あり、保存経路を使わずに追跡する場合に選べる。
+既定は上の Numba 版。C++ 版は `GEOSIM_CPP_TRACE=1` を明示したときだけ使う。C++ 版は、通常の受音点が複数あり、保存経路を使わずに追跡する場合に選べる。
 単一受音点、受音点格子、開口、散乱を含む別計算の音線エコーグラムは従来どおり。
 Windows では 64 ビット版の g++（C++17）を用意し、リポジトリ直下で実行する。
 

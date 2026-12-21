@@ -66,7 +66,7 @@
 ## リポジトリ構成
 
 - `geosim\` … Python 移植版の本体。流れは `procedure.py`／`run_project.py`、
-  DXF は `read_dxffile.py`（ACIS は `dxf_faces.py`）、追跡は `loop_reflectionmesh.py`、
+  DXF は `read_dxffile.py`（ACIS は `dxf_faces.py`）、追跡は `loop_reflectionmesh.py`（速い版は `numba_trace.py`）、
   バックトレースは `loop_noredundancy.py`、合成は `impulse.py`、指標は `reverberation.py`・`sound_level.py`、
   条件表は `condition_table.py`、画面は `app.py`（設定）・`face_editor.py`（面の確認）・`face_builder.py`（面を張る・消す。吸着は `snap_tools.py`、下絵を室内側だけに絞るのは `underlay_filter.py`）・
   `view_model_gui.py`／`view_rays.py`／`view_images.py`（PyVista）・`view_model.py`（HTML 書き出し）・`wedge_gui.py`（PySide6 の吸音楔計算・条件比較・帳票。`吸音楔計算.bat`→起動画面を先に出す `wedge_entry.py`。入力の注意と標準値は `wedge_help.py` の 1 か所から画面と `docs/吸音楔計算_取説.md` に出す。EXE は `tools/build_wedge_exe.py --deploy` で OneDrive（E ドライブ）の `00_Python\EXE_計算・選定` へ）、
@@ -74,7 +74,7 @@
 - `requirements.txt` / `requirements-lock.txt` / `.python-version` … 実行環境の定義（下記）
 - `PROGRAM_STRUCTURE.md` … 各モジュールの役割・Fortran との変数対応・実装状況・既知のバグ一覧。
   **コードに手を入れたらこの文書も合わせて更新する。**
-- `tests\test_geosim.py` … 数値検証（1886 項目）。pytest 不要、素の Python で走る。
+- `tests\test_geosim.py` … 数値検証（1905 項目）。pytest 不要、素の Python で走る。
   **数式に関わるコードを変更したら必ず走らせる**：`.venv\Scripts\python tests\test_geosim.py`
 - `TODO.md` … 作業一覧（A〜G にグルーピング）。着手・完了したらチェックボックスを更新する。
 - `docs\技術説明書.md` … フローと数式の解説（根拠は『建築音響物理学』2.2 節）。
@@ -128,7 +128,8 @@
 - 直接音のみは `direct_only` で追跡を省き、`受音点格子.json` の点は通常の受音点と同じ流れで計算する。段階別の秒数と経路再利用は計算情報 CSV に残す。
 - DXF 読込 → 音線生成 → 鏡面追跡を共有し、`calc_method` で虚像法（既定）・音線法・両方を選ぶ。推奨音線数は方式ごとに求める。
 - 複数受音点の虚像法は点ごとに虚像経路を優先し、一致する全受音履歴からも再開する。両方が使えない点があれば、その音源で共有追跡する（試験 [92]）。
-- 通常の複数受音点の共有追跡は `GEOSIM_CPP_TRACE=1` で C++ を選べる。Python 版を既定・参照実装として残し、両者は `tests/test_cpp_trace.py` で照合する。
+- ★★通常の複数受音点の共有追跡は **Numba 版（`numba_trace.py`）が既定**（2026-12-21 ユーザー判断「Python をベースに Numba で高速化」。C++ を混ぜると EXE 化・配布・保守に支障）。結果は従来の追跡（`loop_reflectionmesh.loop`＝参照実装）とビット単位で同じ（試験 [96]）。Numba が無ければ理由を告げて従来に戻る。`GEOSIM_NUMBA_TRACE=0` で従来、`GEOSIM_CPP_TRACE=1` で C++（任意。`tests/test_cpp_trace.py`）。
+  追跡の中身（判定の順・同点の決め方・積和の順）を直すときは 3 つとも揃え、計算情報の「本追跡の実装」で見分ける。格子・開口・単一受音点・試し追跡は従来のまま。
 - 音線法も直接音のみ・受音点格子・開口に対応する。格子は帯域別の受音エネルギーで全音源を合算し、出力に「音線法」を付けて波形を省く。開口の収支は共通の追跡から従来の方法で求める。
 - 音線法の可聴化は `ray_ir_method = "envelope"` が既定。直接音と分離できる反射はパルスとし、下端周波数の 1 周期未満で近接する反射は帯域別の雑音に回す。雑音の利得は励振がある窓で求める。`comsol` は参照用。
 - 追跡・反射上限の試し追跡・バックトレースは論理コアの半分が既定。実行前の概算と実測は計算情報 CSV に残す。

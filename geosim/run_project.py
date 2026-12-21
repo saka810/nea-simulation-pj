@@ -470,6 +470,26 @@ def _cpp_shared_trace(project):
             and getattr(project, "_keep_ray_hits", False))
 
 
+def _shared_trace_backend(project):
+    """共有追跡（通常の複数受音点）に使う実装の名前。"Python"／"Numba"／"C++"。
+
+    ★2026-12-21 ユーザー判断「Python をベースに Numba で高速化」。Numba が入っていれば
+    Numba 版（`numba_trace.py`）を使う。結果は従来とビット単位で同じ（試験 [96]）。
+    - `GEOSIM_CPP_TRACE=1` を明示したときだけ C++ 版（任意。DLL のビルドが要る）
+    - `GEOSIM_NUMBA_TRACE=0` で従来の追跡に戻せる（照合・切り分け用）
+    - Numba を読み込めなければ、理由を告げて従来の追跡を使う（黙って遅くしない）
+    格子と開口は従来の経路を使う（C++ 版と同じ範囲）。
+    """
+    if not getattr(project, "_keep_ray_hits", False):
+        return "Python"
+    if _cpp_shared_trace(project):
+        return "C++"
+    if os.environ.get("GEOSIM_NUMBA_TRACE") == "0":
+        return "Python"
+    import numba_trace
+    return "Numba" if numba_trace.available() else "Python"
+
+
 def _estimate_run(project, model, sources, progress):
     """結果の消去や本計算の前に、対象モデルで追跡時間を測る。"""
     receivers = _receivers(project)
@@ -486,6 +506,8 @@ def _estimate_run(project, model, sources, progress):
         return
     sample = None
     timing = project._timing
+    # ★本追跡と同じ実装で試す（従来の追跡で測ると Numba の時間を数十倍長く見積もる）
+    backend = _shared_trace_backend(project) if count > 1 else "Python"
     if not project.direct_only:
         import loop_reflectionmesh as lr
         import mesh_method as mm
@@ -505,11 +527,17 @@ def _estimate_run(project, model, sources, progress):
                  mm.collision_arrays(_tracing_mesh(project, model), project.two_sided))
         # 自動の 10 万本の試し追跡を待たず、設定した応答の長さで先に概算を出す。
         nref = rc.NREF_CAP if project.nref_mode == rc.NREF_AUTO else project.nref
-        sample = lr.timed_sample(placement.point, receivers, directions, nref, faces,
-                                 project.radius, air.sound_velocity * project.max_time)
+        if backend == "Numba":
+            import numba_trace as nt
+            sample = nt.timed_sample(placement.point, receivers, directions, nref,
+                                     _tracing_mesh(project, model), faces,
+                                     project.radius, air.sound_velocity * project.max_time)
+        else:
+            sample = lr.timed_sample(placement.point, receivers, directions, nref, faces,
+                                     project.radius, air.sound_velocity * project.max_time)
     forecast = timing.estimate = estimate(
         project, len(sources), max(1, count) * len(sources), RUN_INFO_FILE,
-        sample=sample, workers=timing.workers, receivers=count)
+        sample=sample, workers=timing.workers, receivers=count, backend=backend)
     print(forecast.message)
     if progress:
         progress(forecast.message, None)
@@ -1393,9 +1421,13 @@ def _trace_once(project, receivers, verbose=True, progress=None):
         #   修正版の改善 3）。`procedure.process(limit_length=True)` と揃える
         trace_stats = {}
         trace = lr.loop
-        if _cpp_shared_trace(project):
+        backend = _shared_trace_backend(project)
+        if backend == "C++":
             from cpp_trace import RAY_CHUNK, loop as trace
-            timing.trace_backend = "C++"
+        elif backend == "Numba":
+            from numba_trace import RAY_CHUNK, loop as trace
+        if backend != "Python":
+            timing.trace_backend = backend
             timing.trace_threads = min(timing.workers, (len(rays) + RAY_CHUNK - 1) // RAY_CHUNK)
         histories = timing.call("追跡", trace, np.asarray(source, dtype=float),
                             np.asarray(receivers, dtype=float), rays,
