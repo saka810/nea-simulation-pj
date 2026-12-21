@@ -301,6 +301,7 @@ def load_ray_hits(filename, mark, *, legacy=None, verbose=True, check_only=False
                   require_direction=True):
     """必要な受音情報が揃い、指紋が合うときだけ経路を使う。"""
     from loop_reflectionmesh import ReceiveHits
+    from zipfile import BadZipFile
 
     if not os.path.isfile(filename):
         if verbose and legacy and os.path.isfile(legacy):
@@ -315,8 +316,6 @@ def load_ray_hits(filename, mark, *, legacy=None, verbose=True, check_only=False
             reason = compare({key: data[f"fp_{key}"].tolist() for key in FINGERPRINT_KEYS}, mark)
             if reason:
                 raise ValueError(reason)
-            if check_only:
-                return True
             hits = ReceiveHits(data["distance"], data["chord"], data["ray_id"], data.get("direction"))
             offsets, walls = data["offsets"], data["walls"]
             if (len(offsets) != len(hits.distance) + 1 or offsets[0] != 0 or
@@ -330,8 +329,10 @@ def load_ray_hits(filename, mark, *, legacy=None, verbose=True, check_only=False
                     hits.direction.shape != (len(hits.distance), 3)
                     or not np.all(np.isfinite(hits.direction))):
                 raise ValueError("受音履歴と入射方向の配列が一致しません")
+            if check_only:
+                return True
             histories = [walls[start:stop].tolist() for start, stop in zip(offsets[:-1], offsets[1:])]
             return histories, hits, os.path.basename(str(data.get("raylog", "")))
-    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+    except (OSError, ValueError, KeyError, TypeError, IndexError, BadZipFile, EOFError) as error:
         print(f"[音線法] 経路キャッシュを使えないので追跡し直します（{error}）")
         return None

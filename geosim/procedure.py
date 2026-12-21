@@ -510,6 +510,7 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     if ray_result is not None and calc_method == "ray":
         pulses = None
     elif reused is not None:
+        timing.image_cache_hits += 1
         pulses = reused
     else:
         # 重複経路の削除

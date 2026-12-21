@@ -17,6 +17,7 @@ class StageTimes:
         self.seconds = dict.fromkeys(STAGES, 0.0)
         self.calls = dict.fromkeys(STAGES, 0)
         self.cache_hits = 0
+        self.image_cache_hits = 0
         self.echogram_seconds = 0.0
         self.echogram_rays = 0
         self.opening_seconds = 0.0
@@ -47,6 +48,8 @@ class StageTimes:
                 ("コア数の指定の仕方", self.cpu_label),
                 ("音源数", sources), ("音源×受音点の組数", self.pairs),
                 ("経路再利用の組数", self.cache_hits),
+                ("虚像経路再利用の組数", self.image_cache_hits),
+                ("バックトレースの実行回数", self.calls["バックトレース"]),
                 ("追跡の実行回数", self.calls["追跡"]),
                 ("本計算前の準備 [s]", self.preparation)]
         if self.estimate is not None:
@@ -63,8 +66,8 @@ class StageTimes:
             state = "実測" if self.calls[stage] else "未実行"
             if stage == "DXF読込" and not self.calls[stage]:
                 state = "モデル再利用"
-            cacheable = STAGES[1:3] if project.calc_method == "ray" else STAGES[1:5]
-            if stage in cacheable and self.cache_hits:
+            if ((stage in STAGES[1:3] and self.cache_hits) or
+                    (stage in STAGES[3:5] and self.image_cache_hits)):
                 state = "一部再利用" if self.calls[stage] else "再利用"
             rows.extend([(stage + " [s]", self.seconds[stage]),
                          (stage + " の状態", state),

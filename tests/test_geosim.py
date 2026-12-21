@@ -11074,6 +11074,30 @@ def test_ray_conditions():
                           list(rows[0]) == head and any(isinstance(row[3], float) for row in rows[1:]))
                     book.close()
 
+        # 2 音源 × 2 点。音線法の全受音履歴だけを残して虚像法へ切り替える。
+        refs = [sx.tagged(p, tag=tag, receiver_index=i)
+                for tag in ("src1", "src2") for i in (1, 2)]
+        for sub in refs:
+            Path(sub.paths_cache()).unlink(missing_ok=True)
+        p.calc_method = "image"
+        with patch.object(lr, "loop", side_effect=AssertionError("再追跡")), \
+                patch.object(ln, "loop", wraps=ln.loop) as backtrace:
+            with redirect_stdout(StringIO()):
+                result = rp.run_conditions(p, image_inputs, verbose=False, make_figures=False)
+            check("受音履歴から初回だけバックトレースし、次の吸音条件で虚像経路を再利用",
+                  backtrace.call_count == 4 and all(Path(sub.paths_cache()).exists() for sub in refs))
+            check("保存履歴からの虚像法と新規追跡の比較表が全棚で一致",
+                  {tag: Path(path).read_bytes() for tag, path in result["comparisons"].items()} == image_tables)
+            Path(refs[1].paths_cache()).unlink()
+            with redirect_stdout(StringIO()):
+                rp.run_conditions(p, image_inputs[:1], verbose=False, make_figures=False)
+            check("虚像経路の欠けた点だけ受音履歴から再開", backtrace.call_count == 5)
+        Path(refs[1].paths_cache()).unlink()
+        Path(refs[1].existing_result_path("ray_paths")).unlink()
+        with redirect_stdout(StringIO()), patch.object(rp, "_trace_once", wraps=rp._trace_once) as trace:
+            rp.run_conditions(p, image_inputs[:1], verbose=False, make_figures=False)
+        check("両方の履歴が欠けた音源だけ共有追跡を1回実行", trace.call_count == 1)
+        p.calc_method = "ray"
         run = rp.run
         def with_missing_result(project, **kwargs):
             result = run(project, **kwargs)

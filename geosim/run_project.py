@@ -680,7 +680,7 @@ def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths,
         return result
 
     # ★保存した経路が全受音点ぶんそろっていれば、音線追跡そのものを省く（F-9）。
-    #   吸音材だけ変えた計算はここで終わり（あとはエネルギーの掛け算だけ）
+    #   虚像経路がまだ無い点は、保存した全受音履歴からバックトレースする。
     if not has_opening_points and (project.direct_only or
                              (reuse_paths and _paths_ready(project, receivers, verbose=verbose))):
         results, shared_statistical = [], getattr(project, "_statistical", None)
@@ -811,7 +811,7 @@ def _paths_ready(project, receivers, verbose=True):
 
     ★ここで確かめてから音線追跡を省く。1 点でも使えなければ
     従来どおり「1 回の追跡を全受音点で共有」する（F-6）ほうが速いので、
-    **部分的な使い回しはしない**（点ごとに追跡し直すと共有の利点が消える）。
+    虚像法では、点ごとに虚像経路と全受音履歴のどちらで再開してもよい。
 
     指紋（モデルの形・法線・パッチの分け方・音源・受音点・音線数・
     最大反射回数・受音球）が全部合ったときだけ True。
@@ -820,13 +820,7 @@ def _paths_ready(project, receivers, verbose=True):
     import path_cache as pc
 
     try:
-        for index in range(len(receivers)):
-            sub = _sub_project(project, index)
-            if project.calc_method == "image" and not os.path.exists(sub.paths_cache()):
-                if verbose:
-                    print(f"[run] 受音点 {index + 1} の経路が無いので"
-                          f"音線追跡から回します")
-                return False
+        backtrace_points = 0
         model = _model_for(project)
         source = _source_of(project, model)
         if source is None:
@@ -857,17 +851,25 @@ def _paths_ready(project, receivers, verbose=True):
                      "receiver": list(model.receiver_points or [])}
             if pc.load(sub.paths_cache(), mark, verbose=False,
                        points=known) is None:
+                # procedure.process と同じ優先順。虚像法では最後の入射方向は不要。
+                if getattr(sub, "_keep_ray_hits", False) and pc.load_ray_hits(
+                        sub.existing_result_path("ray_paths"), mark, verbose=verbose,
+                        check_only=True, require_direction=False) is not None:
+                    backtrace_points += 1
+                    continue
                 if verbose:
                     # 理由は `pc.compare` が出す。もう一度呼んで表示させる
                     pc.load(sub.paths_cache(), mark, verbose=True, points=known)
+                    print(f"[run] 受音点 {index + 1} の経路が不足するため共有追跡します")
                 return False
     except Exception as error:      # 判定に失敗したら安全側（追跡からやり直す）
         print(f"[run] 経路の使い回しを判定できませんでした: "
               f"{type(error).__name__}: {error}")
         return False
     if verbose:
-        print(f"[run] ★保存した経路を使います（{len(receivers)} 点ぶん）。"
-              f"音線追跡とバックトレースの幾何は省いて、吸音率だけ当て直します")
+        print(f"[run] 保存した経路で音線追跡を省きます（{len(receivers)} 点）")
+        if backtrace_points:
+            print(f"[run] うち {backtrace_points} 点は受音履歴からバックトレースします")
     return True
 
 
