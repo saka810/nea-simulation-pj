@@ -11698,6 +11698,28 @@ def test_numba_trace():
     except ValueError as error:
         check("長さ 0 の音線は理由を告げて止まる", "不正" in str(error))
 
+    # ── 変換結果を保存できない環境（保存先に書けない EXE など）でも止まらない
+    real_njit = nt.njit
+
+    def no_cache(*args, **options):
+        if options.get("cache"):
+            raise RuntimeError("cannot cache function: no locator available（試験用）")
+        return real_njit(*args, **options)
+
+    def add_one(x):
+        return x + 1
+
+    with patch.object(nt, "njit", no_cache), patch.object(nt, "_CACHE_ERROR", None), \
+            patch.object(nt, "_told", False):
+        compiled = nt._compiled(add_one)
+        log = StringIO()
+        with redirect_stdout(log):
+            nt.loop(source, receivers, dirs[:6], 2, box, .25)
+            nt.loop(source, receivers, dirs[:6], 2, box, .25)
+        check("変換結果を保存できなくても変換して動き、理由を 1 回告げる",
+              compiled(41) == 42 and nt._CACHE_ERROR is not None
+              and log.getvalue().count("変換結果を保存できない") == 1)
+
     # ── どの実装を使うか
     flagged = SimpleNamespace(_keep_ray_hits=True)
     with patch.dict(os.environ, GEOSIM_CPP_TRACE="0", GEOSIM_NUMBA_TRACE="1"):

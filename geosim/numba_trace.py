@@ -36,6 +36,24 @@ except Exception as error:       # 入っていない・版が合わない。理
     def njit(*_args, **_kwargs):
         return lambda function: function
 
+_CACHE_ERROR = None      # 変換結果を保存できなかった理由（保存できていれば None）
+
+
+def _compiled(function):
+    """Numba で機械語にする。変換結果は保存して次回の起動を速くする（`cache=True`）。
+
+    保存先は、ふだんはソースの隣の `__pycache__`、EXE にまとめたときは
+    `%LOCALAPPDATA%\\numba\\Cache`（2026-12-21 に PyInstaller の onedir で確認）。
+    ★どこにも書けない環境では Numba が変換の時点で例外を出すので、保存をあきらめて
+      毎回変換する（数秒）。追跡そのものは止めない。理由は `loop` が 1 回告げる。
+    """
+    global _CACHE_ERROR
+    try:
+        return njit(nogil=True, cache=True, error_model="numpy")(function)
+    except Exception as error:
+        _CACHE_ERROR = error
+        return njit(nogil=True, error_model="numpy")(function)
+
 RAY_CHUNK = 20000        # 一度に追跡する本数。`loop_reflectionmesh.loop` の既定と同じ
 _told = False
 
@@ -104,7 +122,7 @@ def _scene(mesh, faces):
                                  dtype=np.float64))
 
 
-@njit(nogil=True, cache=True, error_model="numpy")
+@_compiled
 def _entry(node_lo, node_hi, n, ox, oy, oz, ix, iy, iz):
     """音線が箱 n に入るまでの距離。通らなければ inf。"""
     near = 0.0
@@ -127,7 +145,7 @@ def _entry(node_lo, node_hi, n, ox, oy, oz, ix, iy, iz):
     return near if near <= far else np.inf
 
 
-@njit(nogil=True, cache=True, error_model="numpy")
+@_compiled
 def _trace_rays(node_lo, node_hi, node_start, node_end, node_left, node_right,
                 p_orig, p_n, p_u, p_v, p_lo, p_hi, p_d, p_start, p_count, p_idx, p_face,
                 edges, both, dirs, source, rec, limit, radius, maxlen, out, walls, stats):
@@ -331,6 +349,11 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
     rows = [[] for _ in rec]
     workers = max(1, int(workers))
     print(f"[Numba] 共有追跡 {len(rays):,} 本、{len(rec)} 点、{workers} スレッド")
+    global _told
+    if _CACHE_ERROR is not None and not _told:
+        _told = True
+        print(f"[Numba] 変換結果を保存できないので、起動のたびに変換します（数秒。結果は同じ）: "
+              f"{type(_CACHE_ERROR).__name__}: {_CACHE_ERROR}")
 
     def chunk(start, stop):
         directions = np.ascontiguousarray(rays[start:stop] / lengths[start:stop, None])

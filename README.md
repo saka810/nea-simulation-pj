@@ -316,6 +316,8 @@ python procedure.py ..\test.dxf --absorption ..\absorption.csv --absorption-kind
 結果は従来の追跡とビット単位で同じ（`tests\test_geosim.py` の試験 [96]）。
 初回だけ変換に数秒かかり、2 回目以降は保存した変換結果（`geosim/__pycache__`）を使う。
 Numba が無い環境では、その旨を表示して従来の追跡で計算する（結果は同じで、時間がかかる）。
+PyInstaller の EXE（onedir）でも追加の指定なしで動く。確かめ方は `tools/numba_exe_check.py` の冒頭を参照
+（EXE は llvmlite のぶん約 115 MB 大きくなり、変換結果は `%LOCALAPPDATA%\numba\Cache\` に保存される）。
 単一受音点、受音点格子、開口、反射上限・音線数を決める試し追跡、音線エコーグラムは従来どおり。
 
 従来の追跡に戻して比べたいときは、環境変数 `GEOSIM_NUMBA_TRACE` を `0` にする。
