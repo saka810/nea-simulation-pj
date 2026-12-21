@@ -309,6 +309,38 @@ python procedure.py ..\test.dxf --absorption ..\absorption.csv --absorption-kind
 `結果/recN/` に受音点ごとの CSV、`結果/` 直下に受音点に依らないものが入り、
 あわせて `図/recN/` に PNG が出る。名前の頭にはプロジェクト名が付く）
 
+### C++ で複数受音点の共有追跡を行う（任意）
+
+既定の Python 版はそのまま使える。C++ 版は、通常の受音点が複数あり、保存経路を使わずに追跡する場合に選べる。
+単一受音点、受音点格子、開口、散乱を含む別計算の音線エコーグラムは従来どおり。
+Windows では 64 ビット版の g++（C++17）を用意し、リポジトリ直下で実行する。
+
+```powershell
+.venv\Scripts\python.exe tools\build_cpp_trace.py
+.venv\Scripts\python.exe tests\test_cpp_trace.py
+$env:GEOSIM_CPP_TRACE = '1'
+try {
+    .venv\Scripts\python.exe geosim\run_project.py "C:\...\プロジェクト" --no-figures
+} finally {
+    Remove-Item Env:GEOSIM_CPP_TRACE
+}
+```
+
+ビルド先は `build/geosim_trace.dll`。ソースを更新したら実行中のアプリを閉じて再ビルドする。
+PyInstaller で追跡機能を同梱するときは、対象の spec の `Analysis` に
+`binaries=[(str(ROOT / "build" / "geosim_trace.dll"), ".")]` を指定する。
+DLL は配布先でのコンパイル不要。吸音楔計算の EXE には使わない。
+経路の照合と再利用は両実装で共通。計算情報 CSV の「本追跡の実装」と「追跡の実行回数」を確認する。
+比較では同じ入力を別の空のプロジェクトフォルダに複製して、それぞれ初回から実行する。
+結果フォルダを共用すると出力が上書きされる。
+
+```powershell
+.venv\Scripts\python.exe tools\compare_trace.py "C:\...\Python版\結果" "C:\...\C++版\結果" "C:\...\照合"
+```
+
+照合対象は npz の配列、CSV・WAV の内容、計算情報の主要条件と工程別時間。
+時間差は許容し、経路や結果の相違があれば終了コード 1 と相違一覧を返す。Excel は対象外。
+
 ## 検証
 
 ```powershell

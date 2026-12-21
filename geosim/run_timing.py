@@ -18,6 +18,8 @@ class StageTimes:
         self.calls = dict.fromkeys(STAGES, 0)
         self.cache_hits = 0
         self.image_cache_hits = 0
+        self.trace_backend = "Python"
+        self.trace_threads = 0
         self.echogram_seconds = 0.0
         self.echogram_rays = 0
         self.opening_seconds = 0.0
@@ -41,7 +43,7 @@ class StageTimes:
         self.calls[stage] += 1
 
     def rows(self, project, sources, elapsed):
-        used = max(1, self.pool.used_workers) if self.pool is not None else 1
+        used = max(1, self.trace_threads, self.pool.used_workers if self.pool is not None else 0)
         rows = [("計算モード", "直接音のみ" if project.direct_only else "反射あり"),
                 ("使ったコア数", used),
                 ("実行時に選んだコア数", self.workers),
@@ -51,6 +53,7 @@ class StageTimes:
                 ("虚像経路再利用の組数", self.image_cache_hits),
                 ("バックトレースの実行回数", self.calls["バックトレース"]),
                 ("追跡の実行回数", self.calls["追跡"]),
+                ("本追跡の実装", self.trace_backend if self.calls["追跡"] else "未実行"),
                 ("本計算前の準備 [s]", self.preparation)]
         if self.estimate is not None:
             rows.extend(self.estimate.rows())
@@ -113,7 +116,7 @@ def _previous(project, info_file):
         try:
             with open(path, encoding="utf-8-sig", newline="") as stream:
                 rows = dict(csv.reader(stream))
-            if rows.get("計算モード") == mode:
+            if rows.get("計算モード") == mode and rows.get("本追跡の実装") != "C++":
                 return rows
         except (ValueError, OSError, csv.Error) as error:
             print(f"[見積もり] 前回の計算情報を使用できません: {error}")

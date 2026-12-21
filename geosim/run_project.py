@@ -464,6 +464,12 @@ def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, r
     return result
 
 
+def _cpp_shared_trace(project):
+    """任意の高速化は通常の複数受音点だけ。格子と開口は従来の経路を使う。"""
+    return (os.environ.get("GEOSIM_CPP_TRACE") == "1"
+            and getattr(project, "_keep_ray_hits", False))
+
+
 def _estimate_run(project, model, sources, progress):
     """結果の消去や本計算の前に、対象モデルで追跡時間を測る。"""
     receivers = _receivers(project)
@@ -471,6 +477,13 @@ def _estimate_run(project, model, sources, progress):
     if openings is not None:
         receivers.extend(point for patch in openings.patches for point in patch.points)
     count = len(receivers)
+    if count > 1 and _cpp_shared_trace(project):
+        # Python の試し追跡時間を C++ の予測として出さない。
+        message = "[C++] 共有追跡の概算を省略します。実測値を計算情報に記録します"
+        print(message)
+        if progress:
+            progress(message, None)
+        return
     sample = None
     timing = project._timing
     if not project.direct_only:
@@ -1379,7 +1392,12 @@ def _trace_once(project, receivers, verbose=True, progress=None):
         # ★伝搬距離が「音速 × 応答の長さ」を超えた音線は追跡をやめる（2026-10-21。
         #   修正版の改善 3）。`procedure.process(limit_length=True)` と揃える
         trace_stats = {}
-        histories = timing.call("追跡", lr.loop, np.asarray(source, dtype=float),
+        trace = lr.loop
+        if _cpp_shared_trace(project):
+            from cpp_trace import RAY_CHUNK, loop as trace
+            timing.trace_backend = "C++"
+            timing.trace_threads = min(timing.workers, (len(rays) + RAY_CHUNK - 1) // RAY_CHUNK)
+        histories = timing.call("追跡", trace, np.asarray(source, dtype=float),
                             np.asarray(receivers, dtype=float), rays,
                             project.nref, _tracing_mesh(project, model), project.radius,
                             recorder=recorder, two_sided=project.two_sided,
@@ -1398,7 +1416,7 @@ def _trace_once(project, receivers, verbose=True, progress=None):
     except parallel.ParallelError:
         raise
     except Exception as error:      # 何かあっても従来どおり受音点ごとに追跡できる
-        if project.calc_method != "image":
+        if project.calc_method != "image" or _cpp_shared_trace(project):
             raise
         print(f"[run] 音線追跡の共有に失敗したので受音点ごとに追跡します: "
               f"{type(error).__name__}: {error}")
