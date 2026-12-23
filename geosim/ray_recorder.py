@@ -40,7 +40,12 @@ MAX_RAYS_DEFAULT = 2000
 RAY_SELECTION_SEED = 0
 
 
-def reweight_log(source, destination, mesh, model, sound_velocity, emission_weight=None):
+def _correct_nodes(data, energies, scattering):
+    scattering.correct(energies, data["mesh_ids"], data["mesh_offsets"], data["ray_indexes"],
+                       node_offsets=data["node_offsets"])
+
+
+def reweight_log(source, destination, mesh, model, sound_velocity, emission_weight=None, *, scattering=None):
     """各音線の記録済み交点を使い、現在の条件で節点エネルギーだけを作り直す。"""
     with np.load(source, allow_pickle=False) as archive:
         data = dict(archive)
@@ -56,6 +61,8 @@ def reweight_log(source, destination, mesh, model, sound_velocity, emission_weig
         cosine = np.abs(np.einsum("ij,ij->i", segments, normals[walls])) / lengths
         ratios = sr.reflection_energy(cosine[:, None], alpha[walls], model)
         energies[start + 1:stop] = np.cumprod(ratios, axis=0)
+    if scattering is not None:
+        _correct_nodes(data, energies, scattering)
     if emission_weight is not None:
         weights = np.broadcast_to(emission_weight(data["directions"]), (len(data["directions"]), alpha.shape[1]))
         energies *= np.repeat(weights, np.diff(data["node_offsets"]), axis=0)
@@ -157,6 +164,7 @@ class RayRecorder:
         self.band_number = int(band_number)
         self.emission_weight = emission_weight
         self.record_energy = bool(record_energy)
+        self.scattering = None
         self.model = model
 
         self._selected = None
@@ -303,6 +311,8 @@ class RayRecorder:
         if self.trajectories[0].energies is not None:
             payload["energies"] = np.concatenate([t.energies for t in self.trajectories])
 
+        if self.scattering is not None and "energies" in payload:
+            _correct_nodes(payload, payload["energies"], self.scattering)
         if original_faces is not None:
             payload["original_faces"] = np.asarray(original_faces, dtype=np.int64)
         np.savez_compressed(filename, **payload)

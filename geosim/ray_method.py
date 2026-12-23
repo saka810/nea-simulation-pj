@@ -241,7 +241,7 @@ class Source:
 
     def __init__(self, mesh, faces, placement, emitter, ray_count, frequencies,
                  band_width, atmosphere, reflection_model, fs, *, directions=None,
-                 ray_ir_method="envelope", direct_only=False, waveform=True):
+                 ray_ir_method="envelope", direct_only=False, waveform=True, scattering=None):
         from project import validate_ray_ir_method
 
         validate_ray_ir_method(ray_ir_method)
@@ -262,6 +262,7 @@ class Source:
         if reflection_model == "impedance" and not direct_only:
             print("[音線法] 反射履歴に入射角が無いため、計算用の垂直入射吸音率を乱入射へ変換して使います")
             alpha = ab.normal_to_random(alpha)
+        self.scattering = scattering
         self.reflection = 1 - alpha
         lower, upper = ab.band_edges(frequencies, band_width)
         if waveform and np.any(upper >= fs / 2):
@@ -292,6 +293,8 @@ class Source:
                                 dtype=np.int32, count=int(counts.sum()))
             offsets = np.r_[0, np.cumsum(counts[:-1])]
             power = np.multiply.reduceat(self.reflection[walls], offsets, axis=0)
+            if self.scattering is not None:
+                self.scattering.correct(power, walls, offsets, hits.ray_id[indices])
             launch = (self.launch if np.ndim(self.launch) == 0 else self.launch[hits.ray_id[indices]])
             power *= launch / (self.ray_count * self.surface_q)
             received[start:end] = (power * np.exp(-distance[start:end, None] * self.air_loss)

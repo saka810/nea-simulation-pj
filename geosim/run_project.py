@@ -310,8 +310,9 @@ def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, r
         raise ValueError("音線法のエコーグラムの時間刻みは正の値にしてください")
     if verbose:
         print(f"[run] 計算方法 {pj.CALC_METHODS[project.calc_method]}")
-    if project.calc_method != "image" and os.path.isfile(project.path("散乱係数.csv")):
-        print("[音線法] 散乱係数.csv は別追跡の音線エコーグラム用です。今回の音線法は鏡面反射で計算します")
+    scatter_file = os.path.isfile(project.path("散乱係数.csv"))
+    if scatter_file and project.calc_method != "ray":
+        print("[散乱] 虚像法・両方の共有追跡は鏡面反射です。散乱を使うには音線法単独を選んでください")
     for name, default in pj.DEFAULTS.items():
         value = getattr(project, name)
         if type(default) is bool and type(value) is not bool:
@@ -375,12 +376,25 @@ def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, r
             project._openings.retained = [i for i in project._openings.retained
                                           if model.face_layers[i] != seat_layer]
             project._opening_layers = [*getattr(project, "_opening_layers", []), seat_layer]
-    if project.ray_echogram and not project.direct_only:
+    project._ray_scatter = None
+    if (project.ray_echogram or (scatter_file and project.calc_method == "ray")) and not project.direct_only:
         import absorption as ab
         import ray_echogram as echo
         frequencies = ab.frequency_bands(project.band_number, project.band_width, project.band_start)
         project._scattering = echo.scattering_table(project.folder, set(_model_for(project).face_layers),
                                                      frequencies)
+        if project.calc_method == "ray" and project._scattering:
+            import numba_trace as nt
+            project._ray_scatter = nt.Scattering.prepare(
+                model.face_layers, project._scattering, frequencies, project.ray_echogram_seed)
+            if project._ray_scatter is not None:
+                if not project._keep_ray_hits or _shared_trace_backend(project) != "Numba":
+                    raise ValueError("散乱係数の指定には通常受音点の Numba 音線法が必要です"
+                                     "（格子・開口・C++・従来の追跡は非対応）")
+                print(f"[音線法] ランバート散乱を適用。乱数の種 {project.ray_echogram_seed}")
+                if project.nref_mode == "auto":
+                    print("[散乱] 自動反射上限は鏡面試行に基づきます。上限到達本数も確認してください")
+    if project.ray_echogram and not project.direct_only:
         echo.validate(project.rays if project.ray_echogram_rays is None else project.ray_echogram_rays,
                       project.ray_echogram_seed, project.radius, project.max_time, project.ray_echogram_bin_ms)
     timing.cpu_label = parallel.CPU_LABELS[project.cpu_mode]
@@ -443,6 +457,11 @@ def _run(project, verbose, make_figures, progress, reuse_paths, save_settings, r
             grid_ray_seconds = perf_counter() - started
     elapsed = perf_counter() - timing.start
     rows = timing.rows(project, len(sources), elapsed)
+    if project._ray_scatter is not None:
+        rows.extend([("音線法の散乱", "ランバート"), ("散乱の乱数の種", project.ray_echogram_seed),
+                     ("散乱係数の帯域 [Hz]", " / ".join(map(str, project._ray_scatter.frequencies)))])
+        rows.extend(("散乱係数 " + layer, " / ".join(map(str, values)))
+                    for layer, values in project._scattering.items())
     if grid_enabled and project.calc_method != "image":
         rows.extend([("音線法の格子点数", len(project._grid)),
                      ("音線法の格子分布出力 [s]", grid_ray_seconds),
@@ -507,7 +526,8 @@ def _estimate_run(project, model, sources, progress):
     sample = None
     timing = project._timing
     # ★本追跡と同じ実装で試す（従来の追跡で測ると Numba の時間を数十倍長く見積もる）
-    backend = _shared_trace_backend(project) if count > 1 else "Python"
+    scatter = getattr(project, "_ray_scatter", None)
+    backend = _shared_trace_backend(project) if count > 1 or scatter is not None else "Python"
     if not project.direct_only:
         import loop_reflectionmesh as lr
         import mesh_method as mm
@@ -529,9 +549,12 @@ def _estimate_run(project, model, sources, progress):
         nref = rc.NREF_CAP if project.nref_mode == rc.NREF_AUTO else project.nref
         if backend == "Numba":
             import numba_trace as nt
+            if scatter is not None:
+                faces = scatter.faces(model.mesh, project.two_sided)
             sample = nt.timed_sample(placement.point, receivers, directions, nref,
                                      _tracing_mesh(project, model), faces,
-                                     project.radius, air.sound_velocity * project.max_time)
+                                     project.radius, air.sound_velocity * project.max_time,
+                                     scattering=scatter)
         else:
             sample = lr.timed_sample(placement.point, receivers, directions, nref, faces,
                                      project.radius, air.sound_velocity * project.max_time)
@@ -642,6 +665,7 @@ def _sub_source(project, order, point):
     sub._reflection_model = getattr(project, "_reflection_model", None)
     sub._ray_statistics = getattr(project, "_ray_statistics", None)
     sub._scattering = getattr(project, "_scattering", None)
+    sub._ray_scatter = getattr(project, "_ray_scatter", None)
     sub._keep_ray_hits = getattr(project, "_keep_ray_hits", False)
     sub.source = np.asarray(point, dtype=float).tolist()
     sub._emitter = getattr(project, "_source_attributes", {}).get(f"src{order + 1}")
@@ -688,6 +712,10 @@ def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths,
     receivers = _receivers(project)
     if project.calc_method != "image":
         project._ray_context = {}
+        if getattr(project, "_ray_scatter", None) is not None:
+            project._ray_context.update(scattering=project._ray_scatter,
+                                        faces=project._ray_scatter.faces(_model_for(project).mesh,
+                                                                         project.two_sided))
     openings = getattr(project, "_openings", None)
     if openings is not None:
         project.ensure_dirs()
@@ -707,7 +735,7 @@ def _run_source_receivers(project, verbose, make_figures, progress, reuse_paths,
     if os.path.isfile(old_map):
         os.remove(old_map)
     has_opening_points = openings is not None and bool(openings.patches)
-    if not has_opening_points and len(receivers) <= 1:
+    if not has_opening_points and len(receivers) <= 1 and getattr(project, "_ray_scatter", None) is None:
         # 1 点でも `結果/rec1/` に入れる（点数によって置き場が変わらないように）
         result = _run_one(_sub_project(project, 0),
                           receivers[0] if receivers else None,
@@ -867,7 +895,9 @@ def _paths_ready(project, receivers, verbose=True):
         if source is None:
             return False
         mesh = _tracing_mesh(project, model)
-        faces = mm.collision_arrays(mesh, two_sided=project.two_sided)
+        scatter = getattr(project, "_ray_scatter", None)
+        faces = (project._ray_context["faces"] if scatter is not None
+                 else mm.collision_arrays(mesh, two_sided=project.two_sided))
         # ★**面の上に置いた音源は置き直した位置で指紋を取る**（2026-08-24）。
         #   `procedure` 側は置き直してから指紋を取るので、ここで合わせないと
         #   「経路が無い」と判断してしまい、条件を変えるたびに追跡し直しになる
@@ -880,7 +910,7 @@ def _paths_ready(project, receivers, verbose=True):
             sub = _sub_project(project, index)
             mark = pc.fingerprint(mesh, faces, source, point, project.rays,
                                   project.nref, project.radius, project.two_sided,
-                                  air.sound_velocity * project.max_time, placement)
+                                  air.sound_velocity * project.max_time, placement, scattering=scatter)
             if project.calc_method != "image":
                 if pc.load_ray_hits(sub.existing_result_path("ray_paths"), mark,
                                     legacy=sub.paths_cache(), verbose=verbose, check_only=True) is None:
@@ -1421,11 +1451,14 @@ def _trace_once(project, receivers, verbose=True, progress=None):
         #   修正版の改善 3）。`procedure.process(limit_length=True)` と揃える
         trace_stats = {}
         trace = lr.loop
+        trace_options = {}
         backend = _shared_trace_backend(project)
         if backend == "C++":
             from cpp_trace import RAY_CHUNK, loop as trace
         elif backend == "Numba":
             from numba_trace import RAY_CHUNK, loop as trace
+            if getattr(project, "_ray_scatter", None) is not None:
+                trace_options["scattering"] = project._ray_scatter
         if backend != "Python":
             timing.trace_backend = backend
             timing.trace_threads = min(timing.workers, (len(rays) + RAY_CHUNK - 1) // RAY_CHUNK)
@@ -1439,7 +1472,8 @@ def _trace_once(project, receivers, verbose=True, progress=None):
                             workers=timing.workers, pool=timing.pool,
                             receive_hits=(project.calc_method != "image" or
                                           getattr(project, "_keep_ray_hits", False)),
-                            arrival_directions=project.calc_method != "image")
+                            arrival_directions=project.calc_method != "image",
+                            **trace_options)
         lr.report_stats(trace_stats, project.nref)
         print("音線軌跡:", recorder.summary())
         # ★軌跡の保存は**呼び出し側が `_run_one` のあとで**行う。

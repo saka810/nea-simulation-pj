@@ -10,7 +10,7 @@ Python の書き方のまま Numba で機械語にするので、C++ 版（`cpp_
      従来は音線 1 本ごとに全パッチを調べていた（`mesh_method.PatchArrays.nearest_hit`）。
   2. **音線 1 本ずつのループを機械語で回す**。GIL を放すのでスレッドで並列に回せる。
 
-結果を従来と**ビット単位で揃える**ための約束（変えるときは試験 [96] で照合する）:
+散乱なしの結果を従来と**ビット単位で揃える**ための約束（変えるときは試験 [96] で照合する）:
   - 交差判定の入れ物は従来と同じ `mesh_method.collision_arrays`（同一平面パッチ）。
     履歴に書くのは `face_of_patch` の代表面番号（`nearest_hit` の戻り値と同じ番号）
   - 同じ距離で当たったら**元のパッチ番号が若いほう**を採る（箱の木で並べ替えても変えない）
@@ -146,9 +146,115 @@ def _entry(node_lo, node_hi, n, ox, oy, oz, ix, iy, iz):
 
 
 @_compiled
+def _mix64(value):
+    # SplitMix64 の出力変換。状態を共有せず、同じ反射の抽選を後段でも再現する。
+    z = np.uint64(value)
+    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94d049bb133111eb)
+    return z ^ (z >> np.uint64(31))
+
+
+@_compiled
+def _draw(seed, ray, step, component):
+    key = _mix64(np.uint64(seed) + np.uint64(0x9e3779b97f4a7c15) * np.uint64(ray + 1))
+    value = _mix64(np.uint64(key) ^ np.uint64(3 * step + component))
+    return (np.uint64(value) >> np.uint64(11)) * (1.0 / 9007199254740992.0)
+
+
+@_compiled
+def _lambert(nx, ny, nz, dot, seed, ray, step):
+    # 入射側を向く法線と直交基底を作り、単位円板の一様分布を半球に持ち上げる。
+    if dot > 0.0:
+        nx, ny, nz = -nx, -ny, -nz
+    if abs(nz) < 0.9:
+        tx, ty, tz = -ny, nx, 0.0
+    else:
+        tx, ty, tz = 0.0, -nz, ny
+    length = np.sqrt(tx * tx + ty * ty + tz * tz)
+    tx, ty, tz = tx / length, ty / length, tz / length
+    u = _draw(seed, ray, step, 1)
+    phi = (2.0 * np.pi) * _draw(seed, ray, step, 2)
+    a, b, c = np.sqrt(u) * np.cos(phi), np.sqrt(u) * np.sin(phi), np.sqrt(1.0 - u)
+    return (a * tx + b * (ny * tz - nz * ty) + c * nx,
+            a * ty + b * (nz * tx - nx * tz) + c * ny,
+            a * tz + b * (nx * ty - ny * tx) + c * nz)
+
+
+@_compiled
+def _correct(power, walls, offsets, rays, values, probability, seed, node_offsets=None):
+    # 選ばれた枝の帯域別の比率を選択確率で割る。履歴ごとの補正配列は保存しない。
+    # 表示用の節点には各反射までの累積補正、受音には最後の補正だけを掛ける。
+    factor = np.empty(power.shape[1])
+    for i in range(len(rays)):
+        factor[:] = 1.0
+        end = offsets[i + 1] if i + 1 < len(rays) else len(walls)
+        for j in range(offsets[i], end):
+            face = walls[j]
+            p = probability[face]
+            if 0.0 < p < 1.0:
+                diffuse = _draw(seed, rays[i], j - offsets[i], 0) < p
+                for band in range(power.shape[1]):
+                    s = values[face, band]
+                    factor[band] *= s / p if diffuse else (1.0 - s) / (1.0 - p)
+            if node_offsets is not None:
+                power[node_offsets[i] + 1 + j - offsets[i]] *= factor
+        if node_offsets is None:
+            power[i] *= factor
+
+
+class Scattering:
+    """DXF の面順に確定した散乱条件。全て 0 なら従来と同じ None を渡す。"""
+
+    @classmethod
+    def prepare(cls, layers, table, frequencies, seed):
+        if not table:
+            return None
+        zero = np.zeros(len(frequencies))
+        values = np.array([table.get(layer, zero) for layer in layers], dtype=float)
+        if (values.shape != (len(layers), len(frequencies)) or not np.isfinite(values).all()
+                or np.any((values < 0) | (values > 1))):
+            raise ValueError("散乱係数は各帯域について 0〜1 の有限値で指定してください")
+        if not values.any():
+            return None
+        if type(seed) is not int or not 0 <= seed < 2**63:
+            raise ValueError("散乱の乱数の種は 0〜2^63−1 の整数で指定してください")
+        return cls(values, frequencies, seed)
+
+    def __init__(self, values, frequencies, seed):
+        self.values = values
+        self.frequencies = np.asarray(frequencies)
+        self.seed = seed
+        self.probability = values.mean(axis=1)
+        self.varying = bool(np.any(values != values[:, :1]))
+
+    def faces(self, mesh, two_sided):
+        import mesh_method as mm
+        # 同じ材料でも散乱が異なる境界を越えてパッチにまとめない。
+        keys = [(face.material, tuple(row)) for face, row in zip(mesh, self.values)]
+        if len(mesh) != len(self.values):
+            raise ValueError("散乱係数と追跡面の数が一致しません")
+        return mm.collision_arrays(mesh, two_sided=two_sided, patch_keys=keys)
+
+    def correct(self, power, walls, offsets, rays, node_offsets=None):
+        if self.varying:
+            _correct(power, walls, offsets, rays, self.values, self.probability, self.seed, node_offsets)
+            if not np.isfinite(power).all():
+                raise ArithmeticError("散乱の帯域補正が有限値になりません。散乱係数と反射上限を確認してください")
+
+    def replay(self, directions, normals, incoming, faces, rays, step):
+        """間引き表示用の音線も、本追跡と同じ抽選と反射方向にする。"""
+        for j in np.flatnonzero(self.probability[faces]):
+            ray = int(rays[j])
+            if _draw(self.seed, ray, step, 0) < self.probability[faces[j]]:
+                v = np.array(_lambert(*normals[j], incoming[j] @ normals[j], self.seed, ray, step))
+                directions[j] = v / np.linalg.norm(v)
+
+
+@_compiled
 def _trace_rays(node_lo, node_hi, node_start, node_end, node_left, node_right,
                 p_orig, p_n, p_u, p_v, p_lo, p_hi, p_d, p_start, p_count, p_idx, p_face,
-                edges, both, dirs, source, rec, limit, radius, maxlen, out, walls, stats):
+                edges, both, dirs, source, rec, limit, radius, maxlen, out, walls, stats,
+                probability=None, seed=0, first_ray=0):
     """音線の塊 1 つを追跡する。戻り値は受音件数。入れ物が足りなければ -1。
 
     out の 1 行 = [音線番号, 受音点, 反射回数, walls 内の位置, 到達距離, 球内の通過距離, 入射方向 xyz]
@@ -302,6 +408,10 @@ def _trace_rays(node_lo, node_hi, node_start, node_end, node_left, node_right,
             nx, ny, nz = p_n[best_id, 0], p_n[best_id, 1], p_n[best_id, 2]
             twice = 2.0 * ((dx * nx + dz * nz) + dy * ny)
             rx, ry, rz = dx - nx * twice, dy - ny * twice, dz - nz * twice
+            if probability is not None:
+                p = probability[path[k]]
+                if p > 0.0 and _draw(seed, first_ray + i, k, 0) < p:
+                    rx, ry, rz = _lambert(nx, ny, nz, twice, seed, first_ray + i, k)
             length = np.sqrt((rx * rx + ry * ry) + rz * rz)
             dx, dy, dz = rx / length, ry / length, rz / length
     return total
@@ -323,7 +433,7 @@ def _check(source, rec, rays, lengths, nref, sphere_radius, ray_chunk, mesh):
 def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_radius,
          recorder=None, ray_chunk=RAY_CHUNK, two_sided=False, progress=None,
          max_length=None, stats=None, workers=1, pool=None, *, receive_hits=False,
-         arrival_directions=True):
+         arrival_directions=True, scattering=None):
     """1 音源 × 複数受音点の音線追跡。引数と戻り値は `loop_reflectionmesh.loop` と同じ。
 
     戻り値は受音点ごとの反射面 ID 履歴（塊別・反射次数別・音線番号順）。
@@ -340,7 +450,10 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
     rays = np.asarray(soundray_list, dtype=np.float64)
     lengths = np.linalg.norm(rays, axis=1) if rays.ndim == 2 else np.empty(0)
     _check(source, rec, rays, lengths, nref, sphere_radius, ray_chunk, mesh)
-    faces = pool.faces if pool is not None else mm.collision_arrays(mesh, two_sided=two_sided)
+    if scattering is not None:
+        faces = scattering.faces(mesh, two_sided)
+    else:
+        faces = pool.faces if pool is not None else mm.collision_arrays(mesh, two_sided=two_sided)
     if faces.face_count != len(mesh) or faces.two_sided != two_sided:
         raise ValueError("共有した交差判定と面数または両面判定の設定が異なります")
     scene = _scene(mesh, faces)
@@ -365,7 +478,9 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
             walls = np.empty(wall_capacity, dtype=np.int32)
             counts = np.zeros(4, dtype=np.int64)
             n = _trace_rays(*scene, bool(faces.two_sided), directions, source, rec, int(nref),
-                            float(sphere_radius), limit_length, buf, walls, counts)
+                            float(sphere_radius), limit_length, buf, walls, counts,
+                            None if scattering is None else scattering.probability,
+                            0 if scattering is None else scattering.seed, start)
             if n == -1:
                 capacity *= 2
                 wall_capacity *= 2
@@ -400,12 +515,14 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
 
     # 表示用に間引いた軌跡だけは従来の記録処理で作る。受音履歴・集計には混ぜない
     if recorder is not None:
+        recorder.scattering = scattering
         ids = np.flatnonzero(recorder.recording_mask(np.arange(len(rays))))
         for start in range(0, len(ids), 512):
             selected = ids[start:start+512]
             lr._trace_chunk(np.broadcast_to(source, (len(selected), 3)), rec, rays[selected],
                             selected, np.zeros(len(selected), dtype=int), nref, mesh, faces,
-                            sphere_radius, [[[] for _ in rec]], recorder, max_length=max_length)
+                            sphere_radius, [[[] for _ in rec]], recorder, max_length=max_length,
+                            scattering=scattering)
     if not receive_hits:
         return paths
     hits = []
@@ -415,7 +532,7 @@ def loop(soundsource_point, receiver_point, soundray_list, nref, mesh, sphere_ra
     return paths, hits
 
 
-def timed_sample(source, receivers, directions, nref, mesh, faces, radius, max_length):
+def timed_sample(source, receivers, directions, nref, mesh, faces, radius, max_length, scattering=None):
     """計算時間の見積もり用に少しだけ追跡する。→ (1 本あたりの秒数, 1 本あたりの区間数)
 
     `loop_reflectionmesh.timed_sample` の Numba 版。従来の追跡で測った時間を
@@ -436,7 +553,9 @@ def timed_sample(source, receivers, directions, nref, mesh, faces, radius, max_l
             counts = np.zeros(4, dtype=np.int64)
             start = perf_counter()
             n = _trace_rays(*scene, bool(faces.two_sided), part, source, rec, int(nref),
-                            float(radius), float(max_length), buf, walls, counts)
+                            float(radius), float(max_length), buf, walls, counts,
+                            None if scattering is None else scattering.probability,
+                            0 if scattering is None else scattering.seed, 0)
             if n != -1:
                 return perf_counter() - start, int(counts[3])
             capacity *= 2

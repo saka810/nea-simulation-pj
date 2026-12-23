@@ -73,7 +73,7 @@ def _digest(*arrays):
 
 
 def fingerprint(mesh, faces, source, receiver, rays, nref, radius, two_sided,
-                max_length=None, placement=None):
+                max_length=None, placement=None, scattering=None):
     """経路が決まる条件の指紋。**吸音率の値は入れない**（変えても経路は同じ）。
 
     入れるもの:
@@ -85,9 +85,14 @@ def fingerprint(mesh, faces, source, receiver, rays, nref, radius, two_sided,
     normals = np.array([np.asarray(m.normal, dtype=float) for m in mesh])
     patches = np.asarray(getattr(faces, "patch_of_face",
                                  np.arange(len(mesh))), dtype=np.int64)
+    patch_key = _digest(patches)
+    if scattering is not None:
+        # 旧版も照合する既存の欄に含め、旧版の虚像法への流用も防ぐ。
+        patch_key += ":scatter1:" + _digest(scattering.values, scattering.frequencies,
+                                             np.array([scattering.seed], dtype=np.int64))
     return {
         "geometry": _digest(vertices, normals),
-        "patches": _digest(patches),
+        "patches": patch_key,
         "source": np.round(np.asarray(source, dtype=float), 9).tolist(),
         "receiver": np.round(np.asarray(receiver, dtype=float), 9).tolist(),
         "rays": int(rays),
@@ -125,6 +130,8 @@ def compare(saved, current, points=None):
     }
     for key in FINGERPRINT_KEYS:
         a, b = saved.get(key), current.get(key)
+        if key == "patches" and a != b and ":scatter" in (str(a) + str(b)):
+            return "散乱係数・帯域・乱数の種または面の分け方が異なります"
         if key in ("max_length", "surface_normal"):
             same = a == b
         elif isinstance(b, float):

@@ -382,8 +382,11 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
     reused = None
     mark = None
     faces_for_mark = None
+    scattering = ray_context.get("scattering") if use_ray else None
     if paths_filename is not None or ray_paths_filename is not None or reuse_paths or use_ray:
-        if pool is not None:
+        if scattering is not None:
+            faces_for_mark = ray_context["faces"]
+        elif pool is not None:
             faces_for_mark = pool.faces
         elif use_ray and "faces" in ray_context:
             faces_for_mark = ray_context["faces"]
@@ -394,7 +397,8 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         mark = pc.fingerprint(mesh, faces_for_mark, soundsource_point,
                               receiver_point, soundray_number, nref,
                               sphere_radius, two_sided,
-                              sound_velocity * max_time if limit_length else None, source_placement)
+                              sound_velocity * max_time if limit_length else None, source_placement,
+                              scattering=scattering)
     saved_hits = None
     if reuse_paths and traced_history is None:
         if use_ray and save_hits:
@@ -409,7 +413,8 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         folder = os.path.dirname(raylog_filename)
         saved_log = os.path.join(folder, saved_hits[2]) if saved_hits[2] else None
         if saved_log and os.path.isfile(saved_log):
-            reweight_log(saved_log, raylog_filename, mesh, reflection_model, sound_velocity, ray_weight)
+            reweight_log(saved_log, raylog_filename, mesh, reflection_model, sound_velocity, ray_weight,
+                         scattering=scattering)
     elif reused is not None and raylog_filename:
         # 経路と同じ追跡で記録した軌跡を選ぶ。従来の経路には名前が無いので旧名も探す。
         source = (os.path.join(os.path.dirname(raylog_filename), reused.raylog_name)
@@ -445,6 +450,8 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
         pulses = reused
         recorder = None
     elif traced_history is None:
+        if scattering is not None:
+            raise RuntimeError("散乱経路の読込に失敗しました。経路再利用を外して再実行してください")
         # 音線ベクトルを作成
         report("音線を生成中")
         soundray_list = ray_directions()
@@ -499,7 +506,8 @@ def process(soundsource_point, receiver_point, dxf_filename, sphere_radius, nref
                 mesh, faces_for_mark, source_placement, emitter, soundray_number,
                 frequencies, band_width, atmosphere, reflection_model, sampling_frequency,
                 directions=ray_directions() if emitter.pattern is not None and not direct_only else None,
-                ray_ir_method=ray_ir_method, direct_only=direct_only, waveform=ray_waveform)
+                ray_ir_method=ray_ir_method, direct_only=direct_only, waveform=ray_waveform,
+                scattering=scattering)
     if use_ray and not direct_only:
         ray_result = timing.call(
             "音線法後段", ray_method.calculate, ray_context["source"], receiver_point,

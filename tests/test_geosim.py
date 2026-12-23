@@ -11809,6 +11809,92 @@ def test_numba_trace():
               f"追跡 {again.get('追跡の実行回数')} 回 / 再利用 {again.get('経路再利用の組数')} 組")
 
 
+def test_numba_scattering():
+    print("\n[97] Numba 音線法の散乱・周波数補正・保存経路")
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    import numba_trace as nt
+    import project as pj
+    import run_project as rp
+    import path_cache as pc
+    from ray_recorder import RayRecorder
+
+    model = rd.read_model(TEST_DXF, verbose=False)
+    box = model.mesh
+    layers = model.face_layers
+    freq = [500, 1000]
+    def settings(values, seed=22):
+        return nt.Scattering.prepare(layers, {x: values for x in layers}, freq, seed)
+
+    check("散乱全ゼロなら旧経路を使う", settings([0, 0]) is None)
+    sc = settings([0, 1])
+    n = 12000
+    w = np.ones((n, 2))
+    sc.correct(w, np.zeros(n, int), np.arange(n), np.arange(n))
+    check("鏡面・散乱の枝の補正と帯域別エネルギー保存",
+          np.all(w.sum(1) == 2) and np.allclose(w.mean(0), 1, atol=.03))
+    v = np.array([nt._lambert(0., 0., 1., 1., 22, i, 0) for i in range(n)])
+    check("裏面からは裏側の余弦分布へ反射",
+          np.all(v[:, 2] <= 0) and np.allclose(np.linalg.norm(v, axis=1), 1.)
+          and np.allclose(v.mean(0), [0, 0, -2/3], atol=.015))
+    src = np.array([.5, 1.2, .4])
+    rec = np.array([[1., 1., .5], [1.2, 2., .5]])
+    directions = sr.soundray_generator(640)
+    def trace(s, workers):
+        log = RayRecorder(total_rays=len(directions), max_rays=15, band_number=8)
+        paths, hits = nt.loop(src, rec, directions, 12, box, .28, recorder=log, workers=workers,
+                              ray_chunk=80, receive_hits=True, scattering=s)
+        return paths, hits, log
+    a, h, log = trace(sc, 1)
+    b, g, _ = trace(sc, 3)
+    check("スレッド数に依らず経路・距離・方向が一致",
+          a == b and all(np.array_equal(vars(x)[k], vars(y)[k]) for x, y in zip(h, g)
+                         for k in vars(x)))
+    check("乱数の種を変えると経路も変わる", trace(settings([0, 1], 23), 2)[0] != a)
+    tracks = {t.ray_index: t.mesh_ids for t in log.trajectories}
+    common = [(path, tracks[i]) for paths, hits in zip(a, h) for path, i in zip(paths, hits.ray_id)
+              if i in tracks and len(path) >= 2]
+    check("間引き表示の反射面も本計算と一致", bool(common) and all(np.array_equal(x, y[:len(x)]) for x, y in common))
+    def mark(s):
+        return pc.fingerprint(box, mm.collision_arrays(box), src, rec[0], 640, 12, .28, False,
+                              scattering=s)
+    check("鏡面・乱数種・帯域別係数の取り違えを防ぐ",
+          all(pc.compare(mark(sc), mark(other)) for other in
+              (None, settings([0, 1], 23), settings([1, 0]))))
+    with TemporaryDirectory() as root:
+        path = Path(root, "箱.dxf")
+        path.write_bytes(Path(TEST_DXF).read_bytes())
+        p = pj.Project(root, dxf=str(path), band_number=8, rays=850, nref=12, radius=.3, max_time=.06,
+                       calc_method="ray", cpu_mode="manual", cpu_count=1, raylog_max_rays=20)
+        csv_file = Path(root, "散乱係数.csv")
+        csv_file.write_text("レイヤー名,s_63Hz,s_125Hz,s_250Hz,s_500Hz,s_1000Hz,s_2000Hz,s_4000Hz,s_8000Hz\n"
+                            + "".join(f"{name},0,0.2,0.3,0.5,0.6,0.7,0.8,1\n"
+                                      for name in sorted(set(layers))), encoding="utf-8-sig")
+        def run():
+            with redirect_stdout(StringIO()):
+                rp.run(p, verbose=False, make_figures=False)
+            return rp.saved_info(p)
+        first = run()
+        check("単一受音点も散乱指定時は Numba", first.get("本追跡の実装") == "Numba"
+              and first.get("音線法の散乱") == "ランバート")
+        log_file = Path(p.result_path("raylog"))
+        with np.load(log_file) as log:
+            energy = log["energies"]
+        again = run()
+        with np.load(log_file) as log:
+            check("再利用した軌跡も節点ごとの散乱補正が一致",
+                  np.allclose(energy, log["energies"], atol=1e-10, rtol=1e-10))
+        check("帯域別散乱の受音履歴から再開", again["追跡の実行回数"] == "0")
+        p.ray_echogram_seed = 8
+        check("乱数種で再追跡", run()["追跡の実行回数"] == "1")
+        p.calc_method = "both"
+        info = run()
+        check("両方の共有追跡は散乱履歴を使わない",
+              info["追跡の実行回数"] == "1" and "音線法の散乱" not in info)
+
+
 def main():
     print("geosim 数値検証")
     print(f"  Python {sys.version.split()[0]} / numpy {np.__version__}")
@@ -11849,7 +11935,7 @@ def main():
                test_single_point_setting, test_shared_ray_method, test_ray_ir_envelope,
                test_ray_ir_low_frequency, test_ray_ir_dense_after_direct, test_ray_source_mix,
                test_ray_sti, test_ray_direct, test_ray_grid, test_ray_conditions,
-               test_face_builder, test_snap_tools, test_underlay_filter, test_numba_trace):
+               test_face_builder, test_snap_tools, test_underlay_filter, test_numba_trace, test_numba_scattering):
         fn()
 
     failed = [name for name, ok in _results if not ok]

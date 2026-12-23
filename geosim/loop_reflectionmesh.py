@@ -421,7 +421,8 @@ def report_stats(stats, nref, limited=True):
 
 def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
                  nref, mesh, faces, sphere_radius, results, recorder,
-                 max_length=None, stats=None, probe=None, hits=None, arrival_directions=False):
+                 max_length=None, stats=None, probe=None, hits=None, arrival_directions=False,
+                 scattering=None):
     """音線の塊 1 つぶんを追跡する。処理の順序は元コードと同じ。
 
     `receivers` は (R,3)、`ray_origins` は音線ごとの出発点 (A,3)、
@@ -568,7 +569,10 @@ def _trace_chunk(ray_origins, receivers, soundray_list, ray_ids, ray_source,
         normal_hit = faces.normal[hit_id]
         reflected = direction_hit - 2.0 * np.einsum(
             "ij,ij->i", direction_hit, normal_hit)[:, None] * normal_hit
-        directions[alive_next] = reflected / np.linalg.norm(reflected, axis=1)[:, None]
+        outgoing = reflected / np.linalg.norm(reflected, axis=1)[:, None]
+        if scattering is not None:
+            scattering.replay(outgoing, normal_hit, direction_hit, hit_id, ray_ids[alive_next], k)
+        directions[alive_next] = outgoing
 
         alive = alive_next
 
