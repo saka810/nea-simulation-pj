@@ -77,8 +77,8 @@ procedure.process()
 | `receiver_sphere.py` | 受音球の通過判定 | 649〜663 行 | 実装済（2026-08-12 に転記ミス修正・動作確認済） |
 | `read_dxffile.py` | DXF ファイルの読み込み | 132〜283 行 | **実装済**（2026-08-12。実 DXF で動作確認済） |
 | `loop_reflectionmesh.py` | 音線追跡、受音距離・弦長、反射上限と計算時間の試し追跡 | 524〜717 行 | 並列の受音履歴・距離・弦長・音線番号を直列と同じ順に復元する |
-| `ray_method.py` | 鏡面音線法の受音エネルギーと到来方向、到来時刻からの STI、その他の指標と波形、CSV・WAV・Excel | （移植元なし） | 実装済 |
-| `path_cache.py` | 虚像法の経路幾何と鏡面追跡の全受音履歴を指紋付きで保存 | （移植元なし） | 吸音率の値に依存せず再利用する |
+| `ray_method.py` | 音線法の受音エネルギー（散乱の帯域補正を含む）と到来方向、到来時刻からの STI、その他の指標と波形、CSV・WAV・Excel | （移植元なし） | 実装済 |
+| `path_cache.py` | 虚像法の経路幾何と音線の全受音履歴を指紋付きで保存 | （移植元なし） | 吸音率の値に依存せず再利用する |
 | `ray_count.py` | 計算方法別の推奨音線数と警告、試し追跡から反射回数上限を決定 | （移植元の方法を拡張） | 虚像法は品質 3 段階、音線法の自動は指標用、両方は大きいほう |
 | `parallel.py` | コア数の解決、実行中のプロセスプール管理 | （移植元なし・新規） | Windows の spawn 方式。交差判定用の形状を初期化時に渡し、吸音率を共有する |
 | `ray_recorder.py` | 可視化用の音線軌跡レコーダ | （移植元なし・新規） | 実装済（2026-08-12 新設） |
@@ -2142,6 +2142,8 @@ STI は IEC 60268-16。**インパルス応答を帯域分割して積分する�
 `tests/test_geosim.py` [31][32]。
 
 ### path_cache.py ― 経路の使い回し（F-9。依頼 2026-08-21）
+
+**音線法単独の散乱（2026-12-23、試験 [97]）**　通常受音点の `ray` で `散乱係数.csv` に非ゼロ値を設定すると、単一受音点も含め `numba_trace.Scattering` を共有する。元コード 697〜706 行の反射方向を選ぶ位置で入射側の余弦分布を抽選。`ray_method.Source.received` と `ray_recorder` は同じ抽選結果を使い帯域ごとに補正する。保存経路は `path_cache.fingerprint` で帯域・各面の散乱係数・種を照合する。独立追跡の `ray_echogram` は別系統。以下の従来追跡との一致は散乱なしの場合。
 
 **共有追跡の Numba 実装（2026-12-21。既定）**　通常の複数受音点では `run_project._trace_once` が `numba_trace.loop` を呼ぶ（選び方は `_shared_trace_backend`。`GEOSIM_NUMBA_TRACE=0` で従来、`GEOSIM_CPP_TRACE=1` で C++）。元コード 545～717 行の反射回数ループ・壁面ループ・受音判定を、パッチの外接箱の階層で候補を絞ったうえで Numba で機械語にして回す。対応：`path` = `tractmp`、`walls` = `traceff`、`dist` = 修正版の `plen`、`p_face` = `face_of_patch`（履歴に書く代表面番号）、`p_idx` = 元のパッチ番号（同距離の決着）。戻り値は `loop_reflectionmesh.loop` と同じ形で、結果はビット単位で一致（`tests/test_geosim.py` の [96]）。`loop_reflectionmesh.loop` は参照実装として残す。時間の見積もり用の試し追跡は `numba_trace.timed_sample`、`run_timing._efficiency` は実装ごとに並列効率を分ける。Numba が無ければ `available()` が理由を告げて従来の追跡に戻る。
 
